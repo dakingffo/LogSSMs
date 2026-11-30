@@ -43,6 +43,12 @@ class Workload:
         self.prefill_manager = PrefillManager(self.table.token_pool)
         self.rng = torch.Generator(device="cpu").manual_seed(521)
         self.uid = 0
+        pool = engine.linear_state
+        assert isinstance(pool, MHALogStatePool)
+        slots = pool.reserve(works=2)
+        if slots is None:
+            raise RuntimeError("Could not reserve two construction work states")
+        self.construction_slots = slots[2]
 
     def prompt(self, length: int) -> torch.Tensor:
         vocab_size = self.engine.config.model_config.vocab_size
@@ -135,24 +141,14 @@ class Workload:
         }
         if self.engine.config.tp_info.is_primary():
             print(f"Context {length} verified reuse: {json.dumps(audit)}", flush=True)
-        slots = pool.reserve(works=2)
-        if slots is None:
-            raise RuntimeError("Could not reserve two temporary construction work states")
-        work, destination = slots[2]
-        deps = [slot for slot, _, _ in logs]
-        if recovery.base_checkpoint_slot is not None:
-            deps.append(recovery.base_checkpoint_slot)
-        pool.wait_slots_on_current_stream(deps)
+        work, destination = self.construction_slots
         chains = [(recovery.base_checkpoint_slot, logs, work)]
 
         def construct() -> None:
             restore_log_state_chains(pool, chains)
             pool.copy_states([work], [destination])
 
-        try:
-            samples = [self.timed(construct)[1] for _ in range(warmup + iters)]
-        finally:
-            pool.release_slots([work, destination])
+        samples = [self.timed(construct)[1] for _ in range(warmup + iters)]
         self.forward(Batch([continuation], "prefill"))
         return audit, samples[warmup:]
 

@@ -1,15 +1,11 @@
-"""CPU coverage of release IDs, deferred ownership, and pool event ordering."""
+"""CPU coverage of release IDs and cache eviction."""
 
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import pytest
 import torch
-from logssms.core import Batch, SamplingParams
-from logssms.message import UserMsg
-from logssms.scheduler.prefill import PrefillAdder, PrefillManager
-from logssms.scheduler.table import TableManager
-from tests.core.test_logstate_cache_manager import make_manager, run_prefill_and_cache
+from tests.core.test_logstate_cache_manager import make_manager
 
 
 @pytest.mark.parametrize("lazy", [False, True])
@@ -77,165 +73,17 @@ def test_cpu_ids_need_no_tensor_construction_or_concatenation():
         release_slots.assert_not_called()
 
 
-class _PendingEvent:
-    def __init__(self):
-        self.ready = False
-        self.waits = 0
-        self.queries = 0
-
-    def synchronize(self):
-        self.waits += 1
-        self.ready = True
-
-    def query(self):
-        self.queries += 1
-        return self.ready
-
-    def record(self, _stream):
-        pass
-
-
-@contextmanager
-def _enqueue_cuda_events(pool, *events):
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(
-            type(pool), "device", property(lambda _: torch.device("cuda")),
-        ))
-        stack.enter_context(patch("torch.cuda.Event", side_effect=events))
-        stack.enter_context(patch("torch.cuda.current_stream", return_value=None))
-        stack.enter_context(patch.object(pool, "_write_descriptors"))
-        yield
-
-
-def test_reserve_waits_only_for_enough_retired_capacity():
-    pool = make_manager().logstate_pool
-    _, _, works = pool.reserve(works=2)
+def test_pure_eviction_releases_slots_immediately():
+    manager = make_manager()
+    pool = manager.logstate_pool
+    _, logs, _ = pool.reserve(logs=1)
     pool.reserve(kv=pool.allocator.free_frames)
-    first, second = _PendingEvent(), _PendingEvent()
-    pool._retiring_slots.update(works)
-    pool._retired_releases.extend(((first, (works[0],)), (second, (works[1],))))
-    assert pool.reserve(kv=1) is not None
-    assert first.waits == 1 and second.waits == 0
-    assert works[1] in pool.allocator.allocated_slots
-    assert pool._retired_releases == [(second, (works[1],))]
-    second.synchronize()
-    pool.poll_reclamation()
+    with patch.object(pool, "construct_checkpoint") as construct:
+        manager._execute_eviction_gpu_cmds({
+            "retired_slots": torch.tensor(logs, dtype=torch.int32),
+            "has_materialization": False,
+            "has_active": False,
+        })
+        construct.assert_not_called()
+    assert pool.reserve(logs=1) is not None
     pool.allocator.check_integrity()
-
-
-def test_rebinding_batch_queries_one_event_and_releases_all_records():
-    pool = make_manager().logstate_pool
-    event = _PendingEvent()
-    records = tuple(object() for _ in range(128))
-    pool._retired_rebindings.append((event, records))
-    with patch.object(pool.allocator, "release_retirement") as release:
-        pool.poll_reclamation()
-        assert event.queries == 1
-        release.assert_not_called()
-        event.synchronize()
-        pool.poll_reclamation()
-        assert event.queries == 2
-        assert release.call_count == 128
-        assert not pool._retired_rebindings
-
-
-def test_tp_reclamation_allocates_identical_frames_with_different_event_progress():
-    def setup(ready):
-        pool = make_manager().logstate_pool
-        pool.deterministic_reclamation = True
-        _, _, works = pool.reserve(works=3)
-        pool.reserve(kv=pool.allocator.free_frames)
-        events = [_PendingEvent() for _ in works]
-        for slot, event, complete in zip(works, events, ready, strict=True):
-            event.ready = complete
-            pool.allocator.set_reclaimable(slot, True)
-            pool._retiring_slots.add(slot)
-            pool._retired_releases.append((event, (slot,)))
-        return pool, events
-
-    fast, fast_events = setup((True, True, True))
-    slow, slow_events = setup((False, False, False))
-    assert fast.reserve(kv=1) == slow.reserve(kv=1)
-    assert fast.retiring_slots == slow.retiring_slots
-    assert [e.waits for e in fast_events] == [e.waits for e in slow_events] == [1, 0, 0]
-    assert fast.reserve(logs=1) == slow.reserve(logs=1)
-    fast.allocator.check_integrity()
-    slow.allocator.check_integrity()
-
-
-@pytest.mark.parametrize("free_frames,expected_uids,expected_waits", [
-    (20, [687, 688], (0, 0)),
-    (1, [687], (1, 0)),
-    (0, [687], (1, 1)),
-])
-def test_tp_mixed_prefill_agrees_with_rebinding_and_release_pending(
-    free_frames, expected_uids, expected_waits,
-):
-    def schedule(binding_ready, release_ready):
-        manager = make_manager(granularity=32)
-        pool = manager.logstate_pool
-        pool.deterministic_reclamation = True
-        _, logs, works = pool.reserve(logs=2, works=3)
-        binding, release = _PendingEvent(), _PendingEvent()
-        binding.ready, release.ready = binding_ready, release_ready
-        pool.reserve(kv=pool.allocator.free_frames - free_frames)
-        with (
-            _enqueue_cuda_events(pool, binding, release),
-            patch("logssms.kernel.linear_attention.logstate.copy_states"),
-        ):
-            pool.materialize_groups([tuple(logs)], works[:1])
-            pool.retire_slots(works[1:])
-
-        table = TableManager(3, manager.page_table)
-        prefill = PrefillManager(table.token_pool)
-        for uid in (687, 688):
-            prefill.add_one_req(UserMsg(
-                uid, torch.arange(24, dtype=torch.int32) + uid * 32,
-                SamplingParams(max_tokens=1),
-            ))
-        adder = PrefillAdder(
-            token_budget=8192, cache_manager=manager, table_manager=table,
-            admission=manager.begin_prefill_admission((), ()),
-            mixed_token_budget=128, mixed_partitions=((32, 32), (128,)),
-        )
-        with patch.object(torch.Tensor, "pin_memory", lambda tensor: tensor):
-            batch = prefill.schedule_next_batch(adder, mixed_max_requests=2)
-        assert batch is not None and adder.use_mixed
-        assert [req.uid for req in batch.reqs] == expected_uids
-        if free_frames == 0:
-            manager.allocate(batch.reqs, phase="prefill")
-        assert (binding.waits, release.waits) == expected_waits
-        assert binding.queries == release.queries == 0
-        pool.allocator.check_integrity()
-        return (
-            [(req.uid, req.cached_len, req.extend_len, req.table_idx) for req in batch.reqs],
-            [req.uid for req in prefill.pending_list],
-            manager.admission_capacity,
-            pool.allocator.allocated_slots,
-            pool.allocator.free_frames,
-        )
-
-    assert schedule(True, False) == schedule(False, True) == schedule(False, False)
-
-
-@pytest.mark.parametrize("online", [False, True])
-def test_tp_eviction_agrees_after_draining_pending_releases(online):
-    def evict(ready):
-        manager = make_manager(granularity=32, num_pages=64, enable_merge_adjustment=online)
-        for idx in range(6):
-            tokens = torch.arange(idx * 500, idx * 500 + 128, dtype=torch.int32)
-            run_prefill_and_cache(manager, tokens, uid=idx, table_idx=idx % 4)
-        pool = manager.logstate_pool
-        pool.deterministic_reclamation = True
-        _, _, works = pool.reserve(works=1)
-        retirement = _PendingEvent()
-        retirement.ready = ready
-        with _enqueue_cuda_events(pool, retirement):
-            pool.retire_slots(works)
-        # Trigger additional prefill allocation under pressure so pending releases drain deterministically
-        extra = torch.arange(9000, 9000 + 256, dtype=torch.int32)
-        run_prefill_and_cache(manager, extra, uid=99, table_idx=0)
-        manager.check_integrity()
-        return manager.layout_snapshot(), manager.eviction_stats()
-
-    assert evict(True) == evict(False)

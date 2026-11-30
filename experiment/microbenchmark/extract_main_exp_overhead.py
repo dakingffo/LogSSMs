@@ -6,7 +6,6 @@ import json
 import math
 import sys
 from collections import defaultdict
-from itertools import pairwise
 from pathlib import Path
 from statistics import median, quantiles
 
@@ -87,21 +86,39 @@ def audit_prefixes(records: list[dict]) -> dict:
     }
 
 
-def decode_stats(records: list[dict]) -> dict:
-    tpot, itl = [], []
-    for row in records:
-        count = len(row["generated_token_ids"])
-        times = row["tics"]
-        if len(times) != count + 3 or any(not math.isfinite(t) for t in times) or any(
-            later < earlier for earlier, later in pairwise(times)
-        ):
-            raise ValueError(f"{row['uid']}: invalid start/token/finish/DONE timestamps")
-        if count > 1:
-            tpot.append(1000 * (times[-1] - times[1]) / (count - 1))
-            itl.extend(1000 * (later - earlier) for earlier, later in pairwise(times[1:1 + count]))
-    if not tpot:
-        warn("No responses with at least two generated tokens; TPOT and ITL are unavailable.")
-    return {"tpot_ms": percentiles(tpot), "itl_ms": percentiles(itl)}
+def measured_batch(sample: dict, tags: set[str]) -> bool:
+    request_tags = sample.get("request_tags", [])
+    return bool(request_tags) and all(tag in tags for tag in request_tags)
+
+
+def forward_gpu_stats(profile: dict, tags: set[str]) -> tuple[dict, list[dict]]:
+    samples = defaultdict(list)
+    decode_groups = defaultdict(list)
+    forward = profile.get("engine_forward", {})
+
+    def add(key: str, elapsed) -> bool:
+        if not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or elapsed < 0:
+            return False
+        samples[key].append(elapsed)
+        return True
+
+    for phase in ("prefill", "decode"):
+        for sample in forward.get(f"{phase}_batches", []):
+            if sample.get("phase") != phase or not measured_batch(sample, tags):
+                continue
+            total = sample.get("gpu_total_ms")
+            if not add(f"{phase}.total", total):
+                continue
+            for name, elapsed in sample.get("gpu_stages_ms", {}).items():
+                add(f"{phase}.{name}", elapsed)
+            if phase == "decode":
+                key = (sample["batch_size"], sample["padded_size"], bool(sample.get("graph_used")))
+                decode_groups[key].append(total)
+    return (
+        {name: percentiles(values) for name, values in sorted(samples.items())},
+        [dict(batch_size=size, padded_size=padded, graph_used=graph, **percentiles(values))
+         for (size, padded, graph), values in sorted(decode_groups.items())],
+    )
 
 
 def scheduler_profile(run_dir: Path, report: dict) -> tuple[dict | None, str | None]:
@@ -149,10 +166,6 @@ def cpu_stats(profile: dict, tags: set[str]) -> dict:
             if isinstance(elapsed, (int, float)) and math.isfinite(elapsed) and elapsed >= 0:
                 samples[f"{scope}.{name}"].append(1000 * elapsed)
 
-    def measured_batch(sample: dict) -> bool:
-        request_tags = sample.get("request_tags", [])
-        return bool(request_tags) and all(tag in tags for tag in request_tags)
-
     def add_requests(detail: dict) -> None:
         for req in detail.get("requests", []):
             if req.get("tag") in tags:
@@ -165,15 +178,15 @@ def cpu_stats(profile: dict, tags: set[str]) -> dict:
         for sample in profile.get(f"{phase}_prepare_batches", []):
             detail = sample.get("schedule_detail", {})
             add_requests(detail)
-            if measured_batch(sample):
+            if measured_batch(sample, tags):
                 add("schedule", detail.get("exclusive_stages_ms", {}))
         for sample in profile.get(f"{phase}_process_batches", []):
-            if measured_batch(sample):
+            if measured_batch(sample, tags):
                 add("process", {key.removesuffix("_ms"): sample[key]
                                 for key in ("ar_process_ms", "send_result_ms", "release_ms")
                                 if key in sample})
         for sample in profile.get("engine_prepare", {}).get(f"{phase}_batches", []):
-            if measured_batch(sample):
+            if measured_batch(sample, tags):
                 add("prepare", sample.get("cpu_stages_ms", {}))
     return {name: percentiles(values) for name, values in sorted(samples.items())}
 
@@ -190,14 +203,29 @@ def extract(run_dir: Path) -> dict:
     print(f"Prefix reuse: {json.dumps(prefix)}", flush=True)
 
     profile, source = scheduler_profile(run_dir, report)
-    cpu = {}
+    mixed_batches = None
+    if profile is not None:
+        mixed_batches = profile.get("phases", {}).get("mixed", {}).get("batches")
+    if mixed_batches:
+        raise ValueError(
+            f"{source} recorded {mixed_batches} mixed batches. "
+            "Run this measurement with --scheduling-policy prefill-first."
+        )
+    if mixed_batches is None:
+        warn("Run-level mixed batch count is unavailable. GPU extraction uses pure phases only.")
+    gpu, decode_groups, cpu = {}, [], {}
     if profile is not None:
         tags = {row.get("tag") or row["uid"] for row in records}
+        gpu, decode_groups = forward_gpu_stats(profile, tags)
+        if not decode_groups:
+            warn(f"No completed pure decode GPU samples in {source} matched the measured request tags")
         cpu = cpu_stats(profile, tags)
         if not cpu:
             warn(f"No CPU stage samples in {source} matched the measured request tags")
         if any(profile.get("dropped_batch_samples", {}).values()) or profile["schedule_profile"].get("dropped_no_batch_samples"):
             warn(f"{source} dropped older scheduler samples; CPU percentiles use retained samples only.")
+        if any(phase.get("dropped_samples") for phase in profile.get("engine_forward", {}).get("phases", {}).values()):
+            warn(f"{source} dropped older engine forward samples; GPU percentiles use retained samples only.")
 
     missing_stages = [
         name for name in ("insert", "evict", "merge", "descriptor")
@@ -222,11 +250,13 @@ def extract(run_dir: Path) -> dict:
         "engine": engine,
         "model": report.get("model"),
         "concurrency": concurrency,
+        "mixed_batches": mixed_batches,
         "output_tokens_per_request_limit": output_tokens,
         "requests": len(records),
         "prefix_reuse": prefix,
         "report_cache": stats.get("cache"),
-        "decode": decode_stats(records),
+        "forward_gpu_ms": gpu,
+        "decode_forward_by_batch": decode_groups,
         "scheduler_cpu_us": cpu,
         "unavailable_scheduler_stages": missing_stages,
         "scheduler_profile": {

@@ -12,13 +12,12 @@ def make_pool():
     return SimpleNamespace(
         device=torch.device("cpu"),
         copy_states=Mock(),
-        wait_slots_on_current_stream=Mock(),
         kernels=SimpleNamespace(restore=Mock(), copy_conv=Mock()),
     )
 
 
 @pytest.mark.parametrize("mode", ["empty", "direct", "replay", "mixed"])
-def test_restore_submits_independent_tasks_and_waits_on_dependencies(mode):
+def test_restore_submits_independent_tasks(mode):
     pool = make_pool()
     construction = LogStateConstruction(pool)
     direct = RestoreTask(20, 10, (), 10, 2, 0)
@@ -44,18 +43,6 @@ def test_restore_submits_independent_tasks_and_waits_on_dependencies(mode):
         patch.object(pool.kernels, "copy_conv") as conv,
     ):
         construction.restore(tasks)
-
-    if tasks:
-        pool.wait_slots_on_current_stream.assert_called_once()
-        deps = set(pool.wait_slots_on_current_stream.call_args.args[0])
-        for t in tasks:
-            assert t.source_conv_slot in deps
-            if t.base_slot is not None:
-                assert t.base_slot in deps
-            for e in t.logs:
-                assert e.slot in deps
-    else:
-        pool.wait_slots_on_current_stream.assert_not_called()
 
     if expected:
         restore.assert_called_once_with(pool, expected)

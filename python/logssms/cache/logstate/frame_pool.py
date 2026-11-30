@@ -18,7 +18,6 @@ class MHALogStatePool:
         num_linear_layers: int, num_key_heads: int, num_value_heads: int,
         head_k_dim: int, head_v_dim: int, conv_dim: int, state_len: int,
         device: torch.device, dtype: torch.dtype, recurrent_type: str = "gdn",
-        deterministic_reclamation: bool = False,
         state_dtype: torch.dtype | None = None,
     ) -> None:
         resolved_state_dtype = dtype if state_dtype is None else state_dtype
@@ -57,16 +56,10 @@ class MHALogStatePool:
         self._k_buffer = [self._kv_view(l * layer_bytes) for l in range(num_attention_layers)]
         self._v_buffer = [self._kv_view(l * layer_bytes + k_bytes) for l in range(num_attention_layers)]
 
-        self._retired_releases: list[tuple[torch.cuda.Event, tuple[int, ...]]] = []
-        self._retiring_slots: set[int] = set()
-        self._retired_rebindings: list[tuple[torch.cuda.Event, tuple[RetiredResources, ...]]] = []
-        self.deterministic_reclamation = deterministic_reclamation
-
         is_cuda = self._device.type == "cuda"
-        self._maint_stream: torch.cuda.Stream | None = torch.cuda.Stream(device=self._device) if is_cuda else None
-        self._event_pool: list[torch.cuda.Event] = []
-        self._aux_events: list[torch.cuda.Event] = []
-        self._slot_ready_event: dict[int, torch.cuda.Event] = {}
+        self._maint_stream = torch.cuda.Stream(device=self._device) if is_cuda else None
+        self._maint_input_ready = torch.cuda.Event() if is_cuda else None
+        self._maint_done = torch.cuda.Event() if is_cuda else None
         self._desc_ring: list[list[object]] = [[None, None, torch.cuda.Event(), False] for _ in range(8)] if is_cuda else []
         self._rel_ring: list[list[object]] = [[None, None, torch.cuda.Event(), False] for _ in range(8)] if is_cuda else []
         self._desc_ring_idx = self._rel_ring_idx = 0
@@ -79,32 +72,8 @@ class MHALogStatePool:
     def state_dtype(self) -> torch.dtype: return self._state_dtype
     @property
     def num_layers(self) -> int: return len(self._k_buffer)
-    @property
-    def retiring_slots(self) -> frozenset[int]: return frozenset(self._retiring_slots)
     def k_cache(self, layer: int) -> torch.Tensor: return self._k_buffer[layer]
     def v_cache(self, layer: int) -> torch.Tensor: return self._v_buffer[layer]
-
-    def _acquire_event(self) -> torch.cuda.Event:
-        return self._event_pool.pop() if (self._maint_stream is not None and self._event_pool) else torch.cuda.Event()
-
-    def _recycle_event(self, ev: torch.cuda.Event) -> None:
-        if self._maint_stream is not None and len(self._event_pool) < 64:
-            self._event_pool.append(ev)
-
-    def wait_slots_on_current_stream(self, slots: Sequence[int]) -> None:
-        ready = self._slot_ready_event
-        if not ready or self._maint_stream is None:
-            return
-        cur = torch.cuda.current_stream(self._device)
-        for s in slots:
-            ev = ready.get(s)
-            if ev is None:
-                continue
-            if ev.query():
-                ready.pop(s, None)
-                self._recycle_event(ev)
-            else:
-                cur.wait_event(ev)
 
     def _kv_view(self, byte_offset: int) -> torch.Tensor:
         sz = self.dtype.itemsize
@@ -123,8 +92,6 @@ class MHALogStatePool:
         self._v_buffer[layer_id][pages, offsets] = v.reshape(shape)
 
     def conv_view(self, slot: int, granule: int) -> torch.Tensor:
-        if self._slot_ready_event:
-            self.wait_slots_on_current_stream((slot,))
         rec = self.allocator.slot(slot)
         if rec.kind == "work":
             assert granule == 0
@@ -158,8 +125,6 @@ class MHALogStatePool:
         return frames * fe + logical[None, :, :] % self.frame_bytes // itemsize
 
     def read_states(self, slots: torch.Tensor, layer: int) -> torch.Tensor:
-        if self._slot_ready_event:
-            self.wait_slots_on_current_stream(slots.tolist())
         return self.storage.view(self.state_dtype).flatten()[self._state_indices(slots, layer)].view(
             len(slots), self.layout.num_value_heads, self.layout.head_k_dim, self.layout.head_v_dim,
         )
@@ -190,8 +155,6 @@ class MHALogStatePool:
         return frames * fe + logical[None, :] % fe
 
     def read_conv(self, slots: torch.Tensor, granules: torch.Tensor, layer: int) -> torch.Tensor:
-        if self._slot_ready_event:
-            self.wait_slots_on_current_stream(slots.tolist())
         return self.storage.view(self.dtype).flatten()[self._conv_indices(slots, granules, layer)].view(
             len(slots), self.layout.conv_dim, self.layout.state_len,
         )
@@ -206,8 +169,6 @@ class MHALogStatePool:
         self.storage.view(self.dtype).flatten()[self._conv_indices(slots[active], granules[active], layer)] = values[active].to(self.dtype).flatten(1)
 
     def copy_conv_snapshot(self, src_slot: int, src_granule: int, dst_slot: int, dst_granule: int = 0) -> None:
-        if self._slot_ready_event:
-            self.wait_slots_on_current_stream((src_slot,))
         if self.allocator.conv_frames == 1:
             self.conv_view(dst_slot, dst_granule).copy_(self.conv_view(src_slot, src_granule))
             return
@@ -282,45 +243,13 @@ class MHALogStatePool:
         self.conv_frame_table.index_copy_(0, idx_l, conv.to(self.device).reshape(n, self.layout.num_granules, self.allocator.conv_frames))
         self.decay_frame_table.index_copy_(0, idx_l, decay.to(self.device).reshape(n, 2))
 
-    def wait_one_reclamation(self) -> bool:
-        if self._retired_rebindings:
-            ev = self._retired_rebindings[0][0]
-        elif self._retired_releases:
-            ev = self._retired_releases[0][0]
-        else:
-            return False
-        ev.synchronize()
-        self.poll_reclamation(completed_event=ev if self.deterministic_reclamation else None)
-        return True
-
     def reserve(
         self, *, kv: int = 0, logs: int = 0, works: int = 0, timings: dict[str, float] | None = None,
     ) -> tuple[list[int], list[int], list[int]] | None:
         t0 = perf_counter_ns() if timings is not None else 0
-        self.poll_reclamation(timings)
-        if timings is not None:
-            t1 = perf_counter_ns(); timings["poll_reclamation_ms"] = (t1 - t0) / 1e6; t0 = t1
         allocated = self.allocator.reserve(kv=kv, logs=logs, states=works)
         if timings is not None:
             t1 = perf_counter_ns(); timings["allocator_reserve_ms"] = (t1 - t0) / 1e6; t0 = t1
-        while allocated is None and (self._retired_releases or self._retired_rebindings):
-            if timings is not None:
-                timings.setdefault("waited_merge_slots", 0)
-            if self._retired_rebindings:
-                ev = self._retired_rebindings[0][0]
-            else:
-                ev, slots = self._retired_releases[0]
-                if timings is not None:
-                    timings["waited_merge_slots"] += len(slots)
-            ev.synchronize()
-            if timings is not None:
-                t1 = perf_counter_ns(); timings["wait_materialization_ms"] = timings.get("wait_materialization_ms", 0.0) + (t1 - t0) / 1e6; t0 = t1
-            self.poll_reclamation(timings, completed_event=ev if self.deterministic_reclamation else None)
-            if timings is not None:
-                t1 = perf_counter_ns(); timings["retry_poll_reclamation_ms"] = timings.get("retry_poll_reclamation_ms", 0.0) + (t1 - t0) / 1e6; t0 = t1
-            allocated = self.allocator.reserve(kv=kv, logs=logs, states=works)
-            if timings is not None:
-                t1 = perf_counter_ns(); timings["retry_allocator_reserve_ms"] = timings.get("retry_allocator_reserve_ms", 0.0) + (t1 - t0) / 1e6; t0 = t1
         if allocated is None:
             if timings is not None:
                 timings["failed"] = 1
@@ -333,150 +262,50 @@ class MHALogStatePool:
 
     def copy_states(self, sources: Sequence[int], destinations: Sequence[int]) -> None:
         from logssms.kernel.linear_attention.logstate import copy_states
-        if self._slot_ready_event and (self._maint_stream is None or torch.cuda.current_stream(self._device) != self._maint_stream):
-            self.wait_slots_on_current_stream(sources)
         copy_states(self, sources, destinations)
 
     def construct_checkpoint(
         self, base: int | None, logs: Sequence[tuple[int, int, int]], work: int,
         slots: tuple[int, ...], *, absorb: bool = False,
     ) -> None:
-        if self._maint_stream is not None:
-            ms = self._maint_stream
-            dep_ev = self._acquire_event()
-            dep_ev.record(torch.cuda.current_stream(self._device))
-            ms.wait_event(dep_ev)
-            self._aux_events.append(dep_ev)
-            with torch.cuda.stream(ms):
-                self.kernels.restore(self, [(base, logs, work)])
-                if absorb:
-                    assert base is not None
-                    self.copy_states([work], [base])
-                    self.copy_conv_snapshot(slots[-1], 0, base)
-                    dest = base
-                else:
-                    self._materialize_groups_on_stream([slots], [work], ms)
-                    dest = slots[-1]
-                done_ev = self._acquire_event()
-                done_ev.record(ms)
-                if (old_ev := self._slot_ready_event.get(dest)) is not None:
-                    self._aux_events.append(old_ev)
-                self._slot_ready_event[dest] = done_ev
-            return
-        self.kernels.restore(self, [(base, logs, work)])
-        if absorb:
-            assert base is not None
-            self.copy_states([work], [base])
-            self.copy_conv_snapshot(slots[-1], 0, base)
-        else:
-            self.materialize_groups([slots], [work])
+        def construct() -> list[RetiredResources]:
+            self.kernels.restore(self, [(base, logs, work)])
+            if absorb:
+                assert base is not None
+                self.copy_states([work], [base])
+                self.copy_conv_snapshot(slots[-1], 0, base)
+                return []
+            return self._write_materialized_groups([slots], [work])
 
-    def _materialize_groups_on_stream(
-        self, groups: Sequence[tuple[int, ...]], works: Sequence[int], stream: torch.cuda.Stream,
-    ) -> None:
-        from logssms.kernel.linear_attention.logstate import copy_states
-        rets = [self.allocator.materialize_group(s) for s in groups]
-        dests = [s[-1] for s in groups]
-        self._write_descriptors(dests)
-        copy_states(self, works, dests)
-        ev = self._acquire_event()
-        ev.record(stream)
-        self._retired_rebindings.append((ev, tuple(rets)))
+        if self._maint_stream is None:
+            retired = construct()
+        else:
+            scheduler_stream = torch.cuda.current_stream(self.device)
+            self._maint_input_ready.record(scheduler_stream)
+            self._maint_stream.wait_event(self._maint_input_ready)
+            with torch.cuda.stream(self._maint_stream):
+                retired = construct()
+                self._maint_done.record(self._maint_stream)
+            # Released frames can be reserved immediately. GPU reuse stays behind construction.
+            scheduler_stream.wait_event(self._maint_done)
+
+        for resources in retired:
+            self.allocator.release_retirement(resources)
+
+    def _write_materialized_groups(
+        self, groups: Sequence[tuple[int, ...]], works: Sequence[int],
+    ) -> list[RetiredResources]:
+        retired = [self.allocator.materialize_group(slots) for slots in groups]
+        destinations = [slots[-1] for slots in groups]
+        self._write_descriptors(destinations)
+        self.copy_states(works, destinations)
+        return retired
 
     def materialize_groups(self, groups: Sequence[tuple[int, ...]], works: Sequence[int]) -> None:
-        from logssms.kernel.linear_attention.logstate import copy_states
         assert len(groups) == len(works)
-        if not groups:
-            return
-        rets = [self.allocator.materialize_group(s) for s in groups]
-        dests = [s[-1] for s in groups]
-        self._write_descriptors(dests)
-        copy_states(self, works, dests)
-        if self.device.type == "cuda":
-            ev = self._acquire_event()
-            ev.record(torch.cuda.current_stream(self.device))
-            self._retired_rebindings.append((ev, tuple(rets)))
-        else:
-            for ret in rets:
-                self.allocator.release_retirement(ret)
-
-    def retire_slots(self, slots: Sequence[int], *, on_maint: bool = False) -> None:
-        if not slots:
-            return
-        assert len(slots) == len(set(slots)) and not self._retiring_slots.intersection(slots)
-        if self.device.type != "cuda":
-            self.release_slots(slots)
-            return
-        ms = self._maint_stream
-        if ms is not None:
-            has_maint = on_maint
-            for s in slots:
-                if (old_ev := self._slot_ready_event.pop(s, None)) is not None:
-                    has_maint = True
-                    self._aux_events.append(old_ev)
-            if has_maint:
-                dep_ev = self._acquire_event()
-                dep_ev.record(torch.cuda.current_stream(self._device))
-                ms.wait_event(dep_ev)
-                self._aux_events.append(dep_ev)
-                ev = self._acquire_event()
-                ev.record(ms)
-            else:
-                ev = self._acquire_event()
-                ev.record(torch.cuda.current_stream(self._device))
-        else:
-            ev = torch.cuda.Event()
-            ev.record(torch.cuda.current_stream(self.device))
-        self._retiring_slots.update(slots)
-        for s in slots:
-            self.allocator.set_reclaimable(s, True)
-        self._retired_releases.append((ev, tuple(slots)))
-
-    def poll_reclamation(
-        self, timings: dict[str, float] | None = None, *, completed_event: torch.cuda.Event | None = None,
-    ) -> None:
-        if completed_event is None and (
-            self.deterministic_reclamation
-            or (not self._retired_rebindings and not self._retired_releases and not self._aux_events)
-        ):
-            return
-        if completed_event is not None:
-            assert any(q and q[0][0] is completed_event for q in (self._retired_rebindings, self._retired_releases)), (
-                "Reclamation must complete the selected queue head"
-            )
-        if completed_event is None and self._aux_events:
-            still = []
-            for ev in self._aux_events:
-                if ev.query():
-                    self._recycle_event(ev)
-                else:
-                    still.append(ev)
-            self._aux_events = still
-
-        ready = lambda ev: completed_event is not None or ev.query()
-        select = lambda q: (q, []) if completed_event is None else (([q.pop(0)], q) if q and q[0][0] is completed_event else ((), q))
-
-        b_ev, rem_b = select(self._retired_rebindings)
-        for ev, recs in b_ev:
-            if ready(ev):
-                for rec in recs:
-                    self.allocator.release_retirement(rec)
-                self._recycle_event(ev)
-            else:
-                rem_b.append((ev, recs))
-        self._retired_rebindings = rem_b
-
-        r_ev, rem_r = select(self._retired_releases)
-        for ev, slots in r_ev:
-            if ready(ev):
-                self._release_slots(slots, timings=timings)
-                self._retiring_slots.difference_update(slots)
-                self._recycle_event(ev)
-                if timings is not None:
-                    timings["merge_reclamation_count"] = timings.get("merge_reclamation_count", 0) + len(slots)
-            else:
-                rem_r.append((ev, slots))
-        self._retired_releases = rem_r
+        if groups:
+            for retired in self._write_materialized_groups(groups, works):
+                self.allocator.release_retirement(retired)
 
     def release_kv(self, frames: list[int] | tuple[int, ...]) -> None:
         self.allocator.release_kv(frames)
@@ -484,20 +313,7 @@ class MHALogStatePool:
     def release_slots(self, slots: Sequence[int], timings: dict[str, float] | None = None) -> None:
         if not slots:
             return
-        assert len(slots) == len(set(slots)) and not self._retiring_slots.intersection(slots), "Slot already queued for reclamation"
-        t0 = perf_counter_ns() if timings is not None else 0
-        self.poll_reclamation(timings)
-        if timings is not None:
-            timings["poll_reclamation_ms"] = timings.get("poll_reclamation_ms", 0.0) + (perf_counter_ns() - t0) / 1e6
-        self._release_slots(slots, timings=timings)
-
-    def _release_slots(self, slots: Sequence[int], timings: dict[str, float] | None = None) -> None:
-        if self._slot_ready_event:
-            for s in slots:
-                if (ev := self._slot_ready_event.pop(s, None)) is not None:
-                    if not ev.query():
-                        ev.synchronize()
-                    self._recycle_event(ev)
+        assert len(slots) == len(set(slots))
         t0 = perf_counter_ns() if timings is not None else 0
         self.allocator.release_slots(list(slots))
         if timings is not None:

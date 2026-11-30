@@ -20,6 +20,16 @@ CPU_PANEL = {
     "process.ar_process": "AR process",
     "process.release": "Release",
 }
+GPU_PANEL = {
+    "decode.total": "Total forward",
+    "decode.graph_copy_inputs": "Graph input copy",
+    "decode.graph_attention_metadata": "Attention metadata",
+    "decode.graph_linear_metadata": "Linear metadata",
+    "decode.graph_replay": "Graph replay",
+    "decode.model": "Eager model",
+    "decode.sampling": "Sampling",
+    "decode.output_copy": "Output copy",
+}
 
 
 def context_label(length: int) -> str:
@@ -66,10 +76,9 @@ def write_tables(out_dir: Path, results: list[dict], overhead: dict | None) -> N
     markdown, latex = tabular(columns, rows)
     if overhead is not None:
         serving_rows = []
-        for items, unit in ((overhead["decode"], "ms"), (overhead["scheduler_cpu_us"], "µs")):
+        for items, unit in ((overhead["forward_gpu_ms"], "ms"), (overhead["scheduler_cpu_us"], "µs")):
             for key, entry in items.items():
-                label = {"tpot_ms": "TPOT", "itl_ms": "ITL"}.get(key, key)
-                serving_rows.append([label, unit, str(entry["count"])] +
+                serving_rows.append([key, unit, str(entry["count"])] +
                                     [number(entry[f"p{tail}"]) for tail in (50, 95, 99)])
         serving_rows.extend(
             [stage, "µs", "0", "—", "—", "—"] for stage in overhead["unavailable_scheduler_stages"]
@@ -82,6 +91,8 @@ def write_tables(out_dir: Path, results: list[dict], overhead: dict | None) -> N
                     f'including {reuse["cached_generated_prefix_tokens"]:,} parent-generated tokens.')
         else:
             note = "Prefix reuse unverified."
+        if overhead.get("mixed_batches") is None:
+            note += " Mixed batch count unverified."
         markdown += f"\n\n### {heading}\n\n{note}\n\n" + extra_md
         latex += f"\n\n% {heading}\n% {note}\n" + extra_tex
     for extension, content in (("md", markdown), ("tex", latex)):
@@ -107,40 +118,33 @@ def plot_kernel(axis, results: list[dict], decode_bs: int) -> None:
     axis.legend(ncols=3, loc="lower center", bbox_to_anchor=(0.5, 1))
 
 
-def plot_serving(decode_axis, cpu_axis, overhead: dict) -> None:
-    decode_axis.set_title(f'Serving Decode (concurrency {overhead["concurrency"]})')
-    decode_axis.set_ylabel("Latency (ms)")
-    decode_axis.set_xticks((0, 1), ("TPOT", "ITL"))
-    if not overhead["prefix_reuse"]["verified_reuse"]:
-        decode_axis.set_title(decode_axis.get_title() + "\nPrefix reuse unverified")
-    for offset, (tail, color) in enumerate(((50, "#b3d1e3"), (95, "#5d98bd"), (99, "#28638c")), start=-1):
-        for position, key in enumerate(("tpot_ms", "itl_ms")):
-            value = overhead["decode"][key][f"p{tail}"]
-            if value is not None:
-                decode_axis.bar(position + offset * 0.24, value, 0.21, color=color,
-                                label=f"P{tail}" if position == 0 else None)
-    if overhead["decode"]["tpot_ms"]["count"]:
-        decode_axis.legend(ncols=3, loc="upper left")
-        decode_axis.margins(y=0.30)
-
-    cpu_axis.set(title="CPU scheduler stages", xlabel="Host time (µs)")
-    samples = overhead["scheduler_cpu_us"]
-    rows = [(label, samples[key]) for key, label in CPU_PANEL.items() if key in samples]
+def plot_stage_times(axis, samples: dict, labels: dict) -> None:
+    rows = [(label, samples[key]) for key, label in labels.items() if key in samples]
     if not rows:
-        cpu_axis.text(0.5, 0.5, "No matching scheduler samples", ha="center", va="center",
-                      transform=cpu_axis.transAxes)
-        cpu_axis.set_xticks([])
-        cpu_axis.set_yticks([])
+        axis.text(0.5, 0.5, "No matching profile samples", ha="center", va="center",
+                  transform=axis.transAxes)
+        axis.set_xticks([])
+        axis.set_yticks([])
         return
     labels, stats = zip(*rows, strict=True)
     positions = range(len(rows))
-    median_bar = cpu_axis.barh(positions, [row["p50"] for row in stats], color="#287d66", height=0.55)
-    p95_marker = cpu_axis.scatter([row["p95"] for row in stats], positions, marker="|", color="#242b32")
-    p99_marker = cpu_axis.scatter([row["p99"] for row in stats], positions, marker="o", s=12, color="#242b32")
-    cpu_axis.set_yticks(positions, labels)
-    cpu_axis.invert_yaxis()
-    cpu_axis.legend((median_bar, p95_marker, p99_marker), ("P50", "P95", "P99"),
-                    ncols=3, loc="lower center", bbox_to_anchor=(0.5, -0.45))
+    median_bar = axis.barh(positions, [row["p50"] for row in stats], color="#287d66", height=0.55)
+    p95_marker = axis.scatter([row["p95"] for row in stats], positions, marker="|", color="#242b32")
+    p99_marker = axis.scatter([row["p99"] for row in stats], positions, marker="o", s=12, color="#242b32")
+    axis.set_yticks(positions, labels)
+    axis.invert_yaxis()
+    axis.legend((median_bar, p95_marker, p99_marker), ("P50", "P95", "P99"),
+                ncols=3, loc="lower center", bbox_to_anchor=(0.5, -0.45))
+
+
+def plot_serving(decode_axis, cpu_axis, overhead: dict) -> None:
+    title = f'Pure decode GPU (concurrency {overhead["concurrency"]})'
+    if not overhead["prefix_reuse"]["verified_reuse"]:
+        title += "\nPrefix reuse unverified"
+    decode_axis.set(title=title, xlabel="CUDA event time (ms)")
+    plot_stage_times(decode_axis, overhead["forward_gpu_ms"], GPU_PANEL)
+    cpu_axis.set(title="CPU scheduler stages", xlabel="Host time (µs)")
+    plot_stage_times(cpu_axis, overhead["scheduler_cpu_us"], CPU_PANEL)
 
 
 def render(out_dir: Path, kernel: dict, overhead: dict | None) -> None:
@@ -166,7 +170,7 @@ def render(out_dir: Path, kernel: dict, overhead: dict | None) -> None:
             axis = figure.add_subplot(grid[0, :])
             decode_axis = figure.add_subplot(grid[1, 0])
             cpu_axis = figure.add_subplot(grid[1, 1])
-            decode_axis.grid(axis="y")
+            decode_axis.grid(axis="x")
             cpu_axis.grid(axis="x")
             plot_serving(decode_axis, cpu_axis, overhead)
         axis.grid(axis="y")

@@ -131,7 +131,6 @@ def test_reserve_profile_separates_allocator_and_descriptor_work():
     timings = {}
     assert pool.reserve(logs=1, works=1, timings=timings) is not None
     assert timings["descriptor_count"] == 2
-    assert timings["poll_reclamation_ms"] >= 0
     assert timings["allocator_reserve_ms"] >= 0
     assert timings["descriptor_write_ms"] >= 0
 
@@ -288,52 +287,38 @@ def test_linear_descriptors_change_when_log_becomes_checkpoint():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_merged_slots_retire_without_reusing_inflight_frames(monkeypatch):
+def test_materialization_orders_frame_reuse_across_streams(monkeypatch):
     pool = make_pool(torch.device("cuda"))
-    actual_event = torch.cuda.Event
-    events = []
+    _, logs, works = pool.reserve(logs=3, works=1)
+    shape = (1, pool.layout.num_value_heads, pool.layout.head_k_dim, pool.layout.head_v_dim)
+    expected = torch.full(shape, 5, device=pool.device, dtype=pool.state_dtype)
+    work = torch.tensor(works, device=pool.device)
+    destination = torch.tensor(logs[-1:], device=pool.device)
+    original_restore = pool.kernels
+    pool.kernels = type("Kernels", (), {
+        "restore": staticmethod(lambda p, _: p.write_states(work, 0, expected)),
+    })()
+    scheduler = torch.cuda.current_stream(pool.device)
+    with monkeypatch.context() as patcher:
+        wait_event = torch.cuda.Stream.wait_event
+        waits = []
 
-    class Event:
-        def __init__(self):
-            self.event = actual_event()
-            self.ready = False
-            self.waits = 0
-            events.append(self)
+        def track_wait(stream, event):
+            if stream == scheduler:
+                waits.append(event)
+            return wait_event(stream, event)
 
-        def record(self, stream): self.event.record(stream)
-        def query(self): return self.ready and self.event.query()
-        def synchronize(self):
-            self.waits += 1
-            self.event.synchronize()
-            self.ready = True
-
-    monkeypatch.setattr(torch.cuda, "Event", Event)
-    _, logs, works = pool.reserve(logs=4, works=1)
-    pool.materialize_groups([tuple(logs[:3])], works)
-    retired = logs[:2] + logs[3:]
-    pool.retire_slots(retired)
-    pool.poll_reclamation()
-    assert not any(event.waits for event in events)
-    assert pool.retiring_slots == frozenset(retired)
-    assert all(slot in pool.allocator.allocated_slots for slot in logs)
-    payload = pool.payload_frame_table[logs[2]].clone()
-    kv = pool.reserve(kv=pool.allocator.free_frames)[0]
-    # Rebinding and release are retired independently. Exhaust the frames
-    # returned by rebinding so both events are required for the next request.
-    remainder = pool.reserve(kv=1)
-    assert remainder is not None and events[0].waits == 1
-    used_before_release = pool.reserve(kv=pool.allocator.free_frames)[0]
-    replacement = pool.reserve(logs=1)
-    assert replacement is not None and events[1].waits == 1
-    assert not pool.retiring_slots
-    assert pool.allocator.slot(logs[2]).kind == "checkpoint"
-    torch.testing.assert_close(pool.payload_frame_table[logs[2]], payload)
-    kv.extend(remainder[0] + used_before_release)
-    pool.allocator.check_integrity()
+        patcher.setattr(torch.cuda.Stream, "wait_event", track_wait)
+        pool.construct_checkpoint(None, [(slot, 0, pool.page_size) for slot in logs],
+                                  works[0], tuple(logs))
+        assert waits == [pool._maint_done]
+        pool.release_slots(logs[:-1])
+        kv, _, _ = pool.reserve(kv=pool.allocator.free_frames)
+        pool.storage.index_fill_(0, torch.tensor(kv, device=pool.device), 0)
+        torch.testing.assert_close(pool.read_states(destination, 0), expected)
+    pool.kernels = original_restore
     pool.release_kv(kv)
-    pool.release_slots(replacement[1] + [logs[2]] + works)
-    torch.cuda.synchronize()
-    assert not pool.allocator.allocated_slots
+    pool.release_slots(logs[-1:] + works)
     pool.allocator.check_integrity()
 
 
@@ -373,7 +358,6 @@ def test_cuda_frame_descriptors_and_kv_views():
     )
     materialize_pool_log(pool, slot)
     torch.cuda.synchronize()
-    pool.poll_reclamation()
     assert torch.all(pool.conv_frame_table[slot, :-1] == -1)
 
 

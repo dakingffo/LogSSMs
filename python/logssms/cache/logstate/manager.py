@@ -56,13 +56,6 @@ class LogStateConstruction:
         if not restores:
             return
         pool = self.pool
-        if (wait_fn := getattr(pool, "wait_slots_on_current_stream", None)) is not None:
-            deps = [t.source_conv_slot for t in restores]
-            for t in restores:
-                if t.base_slot is not None:
-                    deps.append(t.base_slot)
-                deps.extend(e.slot for e in t.logs)
-            wait_fn(deps)
         direct = [t for t in restores if not t.logs]
         if direct:
             assert all(t.base_slot is not None for t in direct)
@@ -156,12 +149,10 @@ class LogStateCacheManager(BaseCacheManager):
 
     @property
     def admission_capacity(self) -> int:
-        self.logstate_pool.poll_reclamation()
         return int(self._core["admission_capacity"]())
 
     @property
     def available_size(self) -> int:
-        self.logstate_pool.poll_reclamation()
         return int(self._core["available_size"]())
 
     def plan_prefill_chunk(self, remain_len: int, token_budget: int) -> int:
@@ -200,7 +191,6 @@ class LogStateCacheManager(BaseCacheManager):
         if req.chunked_req is not None:
             return None
         self._sync_clock()
-        self.logstate_pool.poll_reclamation()
         peak = self._request_prefill_peak(req, handle)
         tr = handle.match_trace
         res = self._core["acquire_prefill"](
@@ -264,7 +254,7 @@ class LogStateCacheManager(BaseCacheManager):
     def _execute_eviction_gpu_cmds(self, ev) -> None:
         pool = self.logstate_pool
         if retired := torch.from_dlpack(ev["retired_slots"]).tolist():
-            pool.retire_slots(retired)
+            pool.release_slots(retired)
         if ev["has_materialization"]:
             m = ev["mat_cmd"]
             base, absorb = int(m["base"]), bool(m["absorb"])
@@ -275,7 +265,7 @@ class LogStateCacheManager(BaseCacheManager):
             self._core["finish_pressure_materialization"](
                 int(m["owner_nid"]), int(m["dest"]), int(m["begin"]), int(m["end"]), int(m["owner_ts"]),
             )
-            pool.retire_slots(slots if absorb else slots[:-1], on_maint=True)
+            pool.release_slots(slots if absorb else slots[:-1])
         if ev["has_active"]:
             a = ev["active_cmd"]
             sources = tuple(torch.from_dlpack(a["sources"]).tolist())
@@ -286,7 +276,7 @@ class LogStateCacheManager(BaseCacheManager):
                 pool.construct_checkpoint(None if base < 0 else base, logs, self._pressure_work_slot, (*sources, int(a["last_slot"])))
                 assert self.state_table is not None
                 self.state_table[int(a["table_idx"]), int(a["first_begin"]):int(a["last_end"])].fill_(-1)
-            pool.retire_slots(sources, on_maint=bool(log_slots))
+            pool.release_slots(sources)
 
     def allocate(self, reqs: list[Request], *, phase: str | None = None) -> None:
         if not reqs:
@@ -304,7 +294,6 @@ class LogStateCacheManager(BaseCacheManager):
 
         dev_lens, max_lens, cached_lens = [r.device_len for r in reqs], [r.max_device_len for r in reqs], [r.cached_len for r in reqs]
         pt_width = self.page_table.shape[1]
-        pool.poll_reclamation()
         res = self._core["try_allocate_batch"](rows, dev_lens, max_lens, cached_lens, pt_width)
         if fresh_works := torch.from_dlpack(res["fresh_work_slots"]).tolist():
             pool.zero_work_slots(fresh_works)
@@ -320,17 +309,12 @@ class LogStateCacheManager(BaseCacheManager):
         dec_can = [int(r.can_decode and r.extend_len == 1) for r in reqs] if phase == "decode" else []
 
         while not res["ok"]:
-            if pool.wait_one_reclamation():
-                res = self._core["try_allocate_batch"](rows, dev_lens, max_lens, cached_lens, pt_width)
-                if res["ok"]:
-                    break
             ev = self._core["plan_and_apply_eviction"](needed, needed, 0, dec_rows, dec_conf, dec_can)
             if not ev["ok"]:
                 raise LogStateCapacityError(
                     f"Insufficient evictable LogState capacity: need={needed}, free={self._allocator.free_frames}."
                 )
             self._execute_eviction_gpu_cmds(ev)
-            pool.poll_reclamation()
             res = self._core["try_allocate_batch"](rows, dev_lens, max_lens, cached_lens, pt_width)
 
         pool.write_descriptors_packed(*(torch.from_dlpack(res[k]) for k in ("slot_indices", "payload", "conv", "decay")))
@@ -407,7 +391,7 @@ class LogStateCacheManager(BaseCacheManager):
                 if accepted := [tuple(int(s) for s in g) for g in self._core["commit_hit_materializations"](wave)]:
                     acc_set = set(accepted)
                     pool.materialize_groups(accepted, [works[i] for i, g in enumerate(wave) if tuple(g) in acc_set])
-                    pool.retire_slots([s for g in accepted for s in g[:-1]])
+                    pool.release_slots([s for g in accepted for s in g[:-1]])
 
         ti = self._core["get_restore_tasks"](rows, True)
         trows, ws, bs, cs, cgs, fls, fll, lo, po = (
@@ -426,9 +410,6 @@ class LogStateCacheManager(BaseCacheManager):
         for req in batch.reqs:
             if (pins := row_to_pins.get(req.table_idx)) is not None and isinstance(req.cache_handle, LogStateCacheHandle):
                 object.__setattr__(req.cache_handle, "recovery_slots_t", pins)
-
-    def after_forward(self, batch: Batch) -> None:
-        self.logstate_pool.poll_reclamation()
 
     def cache_req(self, req: Request, *, finished: bool) -> None:
         self._sync_clock()
@@ -491,8 +472,7 @@ class LogStateCacheManager(BaseCacheManager):
         raise NotImplementedError("LogState speculative commit requires the LogState verify backend.")
 
     def check_integrity(self) -> None:
-        self.logstate_pool.poll_reclamation()
-        self._core["check_integrity"](list(self.logstate_pool.retiring_slots))
+        self._core["check_integrity"]([])
 
     @contextmanager
     def lazy_free_region(self):
@@ -615,7 +595,7 @@ class LogStateCacheFactory(BaseCacheFactory):
             num_value_heads=num_v_heads, head_k_dim=head_k_dim, head_v_dim=head_v_dim,
             conv_dim=conv_dim, state_len=state_len, device=device, dtype=dtype,
             granularity=config.cache_config.granularity, recurrent_type=spec.recurrent_type,
-            deterministic_reclamation=tp_info.size > 1, state_dtype=config.state_dtype,
+            state_dtype=config.state_dtype,
         )
         page_table = torch.zeros((config.max_running_req + 1, plan.aligned_max_seq_len), dtype=torch.int32, device=device)
         page_table[-1].fill_(plan.num_tokens)
