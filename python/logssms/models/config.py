@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING
 
 from transformers import PretrainedConfig
@@ -17,10 +17,11 @@ class LinearCacheSpec:
     state_shape   : tuple[int, int, int]
     conv_shape    : tuple[int, int]
 
-    def slot_bytes(self, itemsize: int) -> int:
+    def slot_bytes(self, itemsize: int, state_itemsize: int | None = None) -> int:
         heads, rows, columns = self.state_shape
         channels, history = self.conv_shape
-        return self.num_layers * (heads * rows * columns + channels * history) * itemsize
+        state_bytes = itemsize if state_itemsize is None else state_itemsize
+        return self.num_layers * (heads * rows * columns * state_bytes + channels * history * itemsize)
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ class ModelConfig:
     rotary_config      : RotaryConfig
     tie_word_embeddings: bool
     architectures      : list[str]
+    default_state_dtype: str | None = field(default=None, kw_only=True)
 
     @property
     def is_moe(self) -> bool:
@@ -68,6 +70,17 @@ class ModelConfig:
 
     def make_linear_cache_spec(self, tp_size: int) -> LinearCacheSpec | None:
         return None
+
+    def resolved_state_dtype(self, model_dtype: torch.dtype) -> torch.dtype:
+        if self.default_state_dtype is None:
+            return model_dtype
+        import torch
+        dtype_map = {
+            "float16": torch.float16,
+            "bfloat16": torch.bfloat16,
+            "float32": torch.float32,
+        }
+        return dtype_map[self.default_state_dtype]
 
     def shard_weight(
         self, name: str, tensor: torch.Tensor, rank: int, tp_size: int,
@@ -123,6 +136,10 @@ def make_common_config_kwargs(
         ),
         "tie_word_embeddings" : getattr(text, "tie_word_embeddings", False),
         "architectures"       : list(architectures),
+        "default_state_dtype" : (
+            getattr(text, "mamba_ssm_dtype", None)
+            or getattr(top, "mamba_ssm_dtype", None)
+        ),
     }
 
 

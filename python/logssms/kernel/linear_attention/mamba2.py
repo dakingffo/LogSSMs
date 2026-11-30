@@ -220,7 +220,7 @@ def _mamba2_decode_kernel(
     if LOGSTATE:
         payload = Storage.to(tl.pointer_type(XBC.dtype.element_ty))
         state_head = state_pointer(
-            payload, Payload, read, LAYER, head, 0,
+            State, Payload, read, LAYER, head, 0,
             H, HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES,
         )
         log_slot = tl.load(LogSlots + req)
@@ -285,9 +285,9 @@ def _mamba2_decode_kernel(
         if not LOGSTATE or EAGER:
             updated = state * decay + key[:, None] * update[None, :]
             if LOGSTATE:
-                tl.store(state_head + k[:, None] * V + v[None, :], updated, mask)
+                tl.store(state_head + k[:, None] * V + v[None, :], updated.to(state_head.dtype.element_ty), mask)
             else:
-                tl.store(destination + k[:, None] * V + v[None, :], updated, mask)
+                tl.store(destination + k[:, None] * V + v[None, :], updated.to(destination.dtype.element_ty), mask)
     y = decay * state_q + kq * update + x * tl.load(D + head).to(tl.float32)
     tl.store(Output + (req * H + head) * V + v, y, v < V)
     if LOGSTATE:
@@ -312,7 +312,7 @@ def _mamba2_decode_kernel(
                     state = reconstruct_tile(state_head, key_rows, scaled, valid, k, v, total_decay, K, V)
                     key = tl.load(key_head + k, k < K, other=0).to(tl.float32)
                     updated = state * decay + key[:, None] * update[None, :]
-                    tl.store(state_head + k[:, None] * V + v[None, :], updated, mask)
+                    tl.store(state_head + k[:, None] * V + v[None, :], updated.to(state_head.dtype.element_ty), mask)
 
 
 def mamba2_decode(xbc, dt, A_log, dt_bias, D, config, metadata, pool, *, logstate, eager=False, out=None):
@@ -321,7 +321,9 @@ def mamba2_decode(xbc, dt, A_log, dt_bias, D, config, metadata, pool, *, logstat
     if logstate:
         read = write = metadata.work_slots
         log_slots, offsets, counts = metadata.log_slots, metadata.token_offsets, metadata.replay_counts
-        state, storage, payload, decay = pool.storage, pool.storage, pool.payload_frame_table, pool.decay_frame_table
+        state, storage, payload, decay = (
+            pool.storage.view(pool.state_dtype), pool.storage, pool.payload_frame_table, pool.decay_frame_table
+        )
         layers, frame_bytes, frames = pool.layout.num_linear_layers, pool.frame_bytes, pool.payload_frame_table.shape[1]
         head_bytes, decay_bytes, page = pool.head_payload_bytes, pool.layout.log_decay_bytes, pool.page_size
     else:

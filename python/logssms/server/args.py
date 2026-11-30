@@ -74,6 +74,17 @@ def parse_args(args: list[str]) -> ServerArgs:
     )
 
     parser.add_argument(
+        "--state-cache-dtype",
+        type=str,
+        default="auto",
+        choices=["auto", "float16", "bfloat16", "float32"],
+        help=(
+            "Data type for recurrent linear attention / SSM states. 'auto' uses the model config's "
+            "mamba_ssm_dtype (float32 for Qwen3-Next/3.5/3.6, model dtype otherwise)."
+        ),
+    )
+
+    parser.add_argument(
         "--tensor-parallel-size",
         "--tp-size",
         type=int,
@@ -323,6 +334,10 @@ def parse_args(args: list[str]) -> ServerArgs:
         "float32": torch.float32,
     }
     kwargs["dtype"] = DTYPE_MAP[dtype_str] if isinstance(dtype_str, str) else dtype_str
+    state_dtype_str = kwargs["state_cache_dtype"]
+    kwargs["state_cache_dtype"] = (
+        None if state_dtype_str == "auto" else DTYPE_MAP[state_dtype_str]
+    )
     kwargs["tp_info"] = DistributedInfo(0, kwargs["tensor_parallel_size"])
     del kwargs["tensor_parallel_size"]
 

@@ -93,13 +93,14 @@ def _store_chunk_log(
     slot = tl.load(slots + rows, token_mask, other=-1)
     position = tl.load(token_offsets + rows, token_mask, other=0).to(tl.int64)
     active = token_mask & (slot >= 0)
+    log_storage = storage.to(tl.pointer_type(key.dtype.element_ty))
     tl.store(
         log_pointer(
-            storage, payload_frames, slot[:, None], LAYER, head,
+            log_storage, payload_frames, slot[:, None], LAYER, head,
             position[:, None], value_offsets[None, :], LAYERS, HV, K, V, GRANULARITY,
             PAGE_SIZE, HEAD_PAYLOAD_BYTES, FRAME_BYTES, FRAMES_PER_SLOT, True, LOG_KEY_HEADS,
         ),
-        residual, active[:, None] & (value_offsets[None, :] < V),
+        residual.to(key.dtype.element_ty), active[:, None] & (value_offsets[None, :] < V),
     )
 
     if value_tile == 0:
@@ -110,7 +111,7 @@ def _store_chunk_log(
                 token_mask[:, None] & (columns[None, :] < K), other=0,
             )
             tl.store(log_pointer(
-                storage, payload_frames, slot[:, None], LAYER, head,
+                log_storage, payload_frames, slot[:, None], LAYER, head,
                 position[:, None], columns[None, :], LAYERS, HV, K, V, GRANULARITY,
                 PAGE_SIZE, HEAD_PAYLOAD_BYTES, FRAME_BYTES, FRAMES_PER_SLOT, False, LOG_KEY_HEADS,
             ), keys, active[:, None] & (columns[None, :] < K))

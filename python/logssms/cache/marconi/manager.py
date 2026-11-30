@@ -30,10 +30,13 @@ def marconi_layout(config):
     if not model.is_hybrid:
         raise ValueError("Marconi requires a hybrid model")
     spec = model.make_linear_cache_spec(config.tp_info.size)
+    state_dtype = getattr(config, "state_dtype", config.dtype)
     return HybridBlockLayout.make(
         model.num_attention_layers, spec,
         max(1, model.num_kv_heads // config.tp_info.size), model.head_dim,
         config.cache_config.block_size,
+        itemsize=config.dtype.itemsize,
+        state_itemsize=state_dtype.itemsize,
     )
 
 
@@ -369,7 +372,8 @@ class MarconiCacheFactory(BaseCacheFactory):
                                 layout, blocks, table_bytes + blocks * 8 * layout.state_groups)
 
     def allocate(self, config, plan, device, dtype):
-        pool = HybridBlockPool(plan.layout, plan.num_blocks, device, dtype)
+        state_dtype = getattr(config, "state_dtype", dtype)
+        pool = HybridBlockPool(plan.layout, plan.num_blocks, device, dtype, state_dtype=state_dtype)
         dummy_page, = pool.allocator.allocate(1)
         dummy_state = pool.allocate_state()
         pool.zero_state(dummy_state)

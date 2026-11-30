@@ -115,7 +115,7 @@ def _fused_recurrent_gated_delta_kernel(
     elif DIRECT_STORE:
         work_slot = tl.load(work_slots + batch_idx)
         state_ptr = state_pointer(
-            initial_state.to(tl.pointer_type(query.dtype.element_ty)), key_log_pool,
+            initial_state, key_log_pool,
             work_slot, LAYER, value_head, k_offset[:, None] * HEAD_V_DIM + v_offset[None, :],
             NUM_V_HEADS, HEAD_PAYLOAD_BYTES, FRAME_BYTES, FRAMES_PER_SLOT,
         )
@@ -133,7 +133,7 @@ def _fused_recurrent_gated_delta_kernel(
         current_offset = tl.load(token_offsets + batch_idx)
         decay_frame = tl.load(value_log_pool + log_slot * 2)
         decay_index = tl.load(value_log_pool + log_slot * 2 + 1)
-        decay_head = (initial_state
+        decay_head = (initial_state.to(tl.pointer_type(tl.uint8))
             + _frame_byte_offset(decay_frame, FRAME_BYTES)
             + decay_index * DECAY_RECORD_BYTES
         ).to(tl.pointer_type(tl.float32))
@@ -245,7 +245,7 @@ def _fused_recurrent_gated_delta_kernel(
             )
             decay_frame = tl.load(value_log_pool + log_slot * 2)
             decay_index = tl.load(value_log_pool + log_slot * 2 + 1)
-            decay_ptr = (initial_state
+            decay_ptr = (initial_state.to(tl.pointer_type(tl.uint8))
                 + _frame_byte_offset(decay_frame, FRAME_BYTES)
                 + decay_index * DECAY_RECORD_BYTES
             ).to(tl.pointer_type(tl.float32)) + (
@@ -276,9 +276,9 @@ def _fused_recurrent_gated_delta_kernel(
         if REPLAY_WORK:
             if (current_offset + 1) % REPLAY_WINDOW == 0:
                 updated_state = state * decay + k[:, None] * delta[None, :]
-                tl.store(snapshot_ptr, updated_state, mask=state_mask)
+                tl.store(snapshot_ptr, updated_state.to(snapshot_ptr.dtype.element_ty), mask=state_mask)
         else:
-            tl.store(snapshot_ptr, state, mask=state_mask)
+            tl.store(snapshot_ptr, state.to(snapshot_ptr.dtype.element_ty), mask=state_mask)
 
         query_ptr += NUM_K_HEADS * HEAD_K_DIM
         key_ptr += NUM_K_HEADS * HEAD_K_DIM
@@ -329,12 +329,13 @@ def fused_recurrent_gated_delta_rule_to_logstate(
     if not enable_eager_state:
         block_v = max(block_v, 16)
     grid = (triton.cdiv(head_v_dim, block_v), batch_size * num_v_heads)
+    state_dtype = getattr(pool, "state_dtype", query.dtype)
     if block_k is not None:
         from .gdn_replay import _gdn_replay_kernel
 
         _gdn_replay_kernel[grid](
             query.contiguous(), key.contiguous(), value.contiguous(),
-            gate, beta, A_log, dt_bias, pool.storage, output,
+            gate, beta, A_log, dt_bias, pool.storage.view(state_dtype), output,
             work_slots, log_slots, token_offsets, replay_counts,
             pool.payload_frame_table, pool.decay_frame_table,
             GATE_BATCH_STRIDE=gate.stride(0), GATE_HEAD_STRIDE=gate.stride(2),
@@ -356,7 +357,7 @@ def fused_recurrent_gated_delta_rule_to_logstate(
     _fused_recurrent_gated_delta_kernel[grid](
         query.contiguous(), key.contiguous(), value.contiguous(),
         gate, beta, A_log, dt_bias,
-        pool.storage, output, None, log_slots, token_offsets, work_slots, None, None,
+        pool.storage.view(state_dtype), output, None, log_slots, token_offsets, work_slots, None, None,
         pool.payload_frame_table, pool.decay_frame_table, replay_counts,
         head_k_dim ** -0.5, 1,
         NUM_K_HEADS=num_k_heads,

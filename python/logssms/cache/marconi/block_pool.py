@@ -11,14 +11,19 @@ from .layout import HybridBlockLayout
 
 
 class HybridBlockPool:
-    def __init__(self, layout: HybridBlockLayout, num_blocks: int, device, dtype):
+    def __init__(self, layout: HybridBlockLayout, num_blocks: int, device, dtype, state_dtype=None):
         self.layout = layout
         self.allocator = BlockAllocator(num_blocks)
-        self._device, self._dtype = torch.device(device), dtype
+        resolved_state_dtype = dtype if state_dtype is None else state_dtype
+        self._device, self._dtype, self._state_dtype = torch.device(device), dtype, resolved_state_dtype
         self.kv_page_size = layout.block_size
+        layer_bytes = layout.layer_elements * dtype.itemsize
+        assert layer_bytes % resolved_state_dtype.itemsize == 0
+        state_bytes = prod(layout.state_shape) * resolved_state_dtype.itemsize
+        assert state_bytes % dtype.itemsize == 0
         self.storage = torch.empty(
-            layout.layers_per_group, num_blocks, layout.layer_elements,
-            device=device, dtype=dtype,
+            layout.layers_per_group, num_blocks, layer_bytes,
+            device=device, dtype=torch.uint8,
         )
         self.num_blocks = num_blocks
         if num_blocks < layout.state_blocks:
@@ -27,17 +32,21 @@ class HybridBlockPool:
         self.state_refs: dict[int, int] = {}
         self._state_ids = deque(range(num_blocks))
         self.group_table = torch.zeros(num_blocks, layout.state_groups, device=device, dtype=torch.int64)
-        lane_stride, block_stride, _ = self.storage.stride()
+
+        state_storage = self.storage.view(resolved_state_dtype)
+        state_lane_stride, state_block_stride, _ = state_storage.stride()
+        conv_storage = self.storage.view(dtype)
+        conv_lane_stride, conv_block_stride, _ = conv_storage.stride()
         state_starts = num_blocks - layout.state_blocks_per_group + 1
-        self.recurrent_state = self.storage.as_strided(
+        self.recurrent_state = state_storage.as_strided(
             (state_starts, layout.layers_per_group, *layout.state_shape),
-            (block_stride, lane_stride, layout.state_shape[1] * layout.state_shape[2],
+            (state_block_stride, state_lane_stride, layout.state_shape[1] * layout.state_shape[2],
              layout.state_shape[2], 1),
         )
-        self.conv_state = self.storage.as_strided(
+        self.conv_state = conv_storage.as_strided(
             (state_starts, layout.layers_per_group, *layout.conv_shape),
-            (block_stride, lane_stride, layout.conv_shape[1], 1),
-            storage_offset=prod(layout.state_shape),
+            (conv_block_stride, conv_lane_stride, layout.conv_shape[1], 1),
+            storage_offset=state_bytes // dtype.itemsize,
         )
 
     @property
@@ -49,17 +58,23 @@ class HybridBlockPool:
         return self._dtype
 
     @property
+    def state_dtype(self):
+        return self._state_dtype
+
+    @property
     def num_layers(self):
         return self.layout.layers_per_group
 
     def k_cache(self, index):
         l = self.layout
-        return self.storage[index, :, :l.layer_elements // 2].view(
+        half_bytes = (l.layer_elements // 2) * self._dtype.itemsize
+        return self.storage[index, :, :half_bytes].view(self._dtype).view(
             self.num_blocks, l.block_size, l.kv_heads, l.head_dim)
 
     def v_cache(self, index):
         l = self.layout
-        return self.storage[index, :, l.layer_elements // 2:].view(
+        half_bytes = (l.layer_elements // 2) * self._dtype.itemsize
+        return self.storage[index, :, half_bytes:].view(self._dtype).view(
             self.num_blocks, l.block_size, l.kv_heads, l.head_dim)
 
     def store_kv(self, k, v, out_loc, layer_id):

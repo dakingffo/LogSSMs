@@ -15,7 +15,7 @@ from logssms.cache.logstate.layout import LOG_STATE_GRANULARITY, LOG_STATE_REPLA
 from logssms.cache.logstate.metadata import LogStateCacheMetadata
 from logssms.cache.logstate.native import load_logstate_core
 from logssms.cache.logstate.prefix_cache import (
-    LogStateCacheHandle, LogStateEntry, LogStateKind, LogStatePrefixProxy, LogStateRecovery,
+    LogStateCacheHandle, LogStateEntry, LogStateKind, LogRadixTree, LogStateRecovery,
 )
 from logssms.cache.prefix_cache import BaseCacheHandle, MatchResult
 from logssms.core import Request
@@ -114,7 +114,7 @@ class LogStateCacheManager(BaseCacheManager):
         self._lazy_free_pages: list[int] | None = None
         self._lazy_free_states: list[int] | None = None
 
-        proxy = LogStatePrefixProxy(self._core, resources.page_table.device, self._sync_clock)
+        proxy = LogRadixTree(self._core, resources.page_table.device, self._sync_clock)
         super().__init__(page_size=page_size, resources=resources, prefix_cache=proxy)
 
         reserved = pool.reserve(kv=1, logs=1, works=2)
@@ -571,7 +571,8 @@ class LogStateCacheFactory(BaseCacheFactory):
         layout = LogStateSlotLayout(
             page_size=config.page_size, granularity=config.cache_config.granularity,
             num_linear_layers=spec.num_layers, num_key_heads=spec.num_groups, num_value_heads=num_v_heads,
-            head_k_dim=head_k_dim, head_v_dim=head_v_dim, conv_dim=conv_dim, state_len=state_len, dtype=config.dtype,
+            head_k_dim=head_k_dim, head_v_dim=head_v_dim, conv_dim=conv_dim, state_len=state_len,
+            dtype=config.dtype, state_dtype=config.state_dtype,
         )
         num_work_states = config.max_running_req + 1
         reserved_work = num_work_states + 1
@@ -614,7 +615,7 @@ class LogStateCacheFactory(BaseCacheFactory):
             num_value_heads=num_v_heads, head_k_dim=head_k_dim, head_v_dim=head_v_dim,
             conv_dim=conv_dim, state_len=state_len, device=device, dtype=dtype,
             granularity=config.cache_config.granularity, recurrent_type=spec.recurrent_type,
-            deterministic_reclamation=tp_info.size > 1,
+            deterministic_reclamation=tp_info.size > 1, state_dtype=config.state_dtype,
         )
         page_table = torch.zeros((config.max_running_req + 1, plan.aligned_max_seq_len), dtype=torch.int32, device=device)
         page_table[-1].fill_(plan.num_tokens)
@@ -622,7 +623,8 @@ class LogStateCacheFactory(BaseCacheFactory):
         work_state_table = torch.full((config.max_running_req + 1, 1), -1, dtype=torch.int32, device=device)
         logger.info(
             f"Allocating {plan.num_pages + 1} shared cache frames, "
-            f"up to {plan.num_work_states} work states = {shared_pool.storage.numel() / (1 << 30):.2f} GiB"
+            f"up to {plan.num_work_states} work states (state_dtype={config.state_dtype}) = "
+            f"{shared_pool.storage.numel() / (1 << 30):.2f} GiB"
         )
         return CacheResources(shared_pool, page_table, shared_pool, state_table, work_state_table)
 

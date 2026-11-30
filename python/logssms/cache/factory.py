@@ -74,7 +74,9 @@ def make_linear_cache_spec(model_config: ModelConfig) -> LinearCacheSpec:
 def linear_state_slot_bytes_for_config(
     model_config: ModelConfig,
     dtype       : torch.dtype,
+    state_dtype : torch.dtype | None = None,
 ) -> int:
     if not model_config.is_hybrid:
         return 0
-    return make_linear_cache_spec(model_config).slot_bytes(dtype.itemsize)
+    state_bytes = dtype.itemsize if state_dtype is None else state_dtype.itemsize
+    return make_linear_cache_spec(model_config).slot_bytes(dtype.itemsize, state_bytes)

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -12,6 +13,11 @@
 #include <logssms/utils.hpp>
 
 namespace logssms {
+
+template <std::size_t kAlignment>
+LOGSSMS_DEVICE bool state_pointer_aligned(const void *pointer) {
+  return reinterpret_cast<std::uintptr_t>(pointer) % kAlignment == 0;
+}
 
 struct LogStateKernelParams {
   std::uint8_t *frame_storage;
@@ -236,6 +242,9 @@ __device__ void write_state_tiles(
   constexpr int tiles_v = kTileV / 16, tile_count = kTileK / 16 * tiles_v;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   auto *destination = state_pointer<T, kHeadKDim, kHeadVDim>(params, slot, layer, head);
+  const bool vectorized = std::is_same_v<T, float> && kHeadVDim % 4 == 0
+    && params.head_payload_bytes <= params.frame_bytes && state_pointer_aligned<16>(destination);
+  const bool direct = vectorized && state_pointer_aligned<32>(destination);
 #pragma unroll
   for (int step = 0; step < kTileSteps; ++step) {
     const int tile = step * kWarps + warp;
@@ -244,6 +253,29 @@ __device__ void write_state_tiles(
     }
     const int tile_k = k_begin + tile / tiles_v * 16;
     const int tile_v = v_begin + tile % tiles_v * 16;
+    if constexpr (std::is_same_v<T, float> && kHeadVDim % 4 == 0) {
+      // WMMA requires 32-byte alignment. Tile origins preserve the head pointer's alignment.
+      const bool full_tile = (kHeadKDim % 16 == 0 || tile_k + 16 <= kHeadKDim)
+        && (kHeadVDim % 16 == 0 || tile_v + 16 <= kHeadVDim);
+      if (direct && full_tile) {
+        nvcuda::wmma::store_matrix_sync(destination + tile_k * kHeadVDim + tile_v,
+          state[step], kHeadVDim, nvcuda::wmma::mem_row_major);
+        continue;
+      }
+      if (vectorized && full_tile) {
+        float *warp_tile = tiles + warp * 256;
+        nvcuda::wmma::store_matrix_sync(warp_tile, state[step], 16, nvcuda::wmma::mem_row_major);
+        __syncwarp();
+        const auto *vectors = reinterpret_cast<const float4 *>(warp_tile);
+        auto *rows = reinterpret_cast<float4 *>(destination + tile_k * kHeadVDim + tile_v);
+#pragma unroll
+        for (int index = lane; index < 64; index += 32) {
+          rows[index / 4 * (kHeadVDim / 4) + index % 4] = vectors[index];
+        }
+        __syncwarp();
+        continue;
+      }
+    }
     nvcuda::wmma::store_matrix_sync(tiles + warp * 256, state[step],
       16, nvcuda::wmma::mem_row_major);
     __syncwarp();
@@ -262,7 +294,7 @@ __device__ void write_state_tiles(
   }
 }
 
-template <typename T, int kHeadKDim, int kHeadVDim>
+template <typename LogT, typename StateT, int kHeadKDim, int kHeadVDim>
 __global__ __launch_bounds__(128)
 void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
   using namespace nvcuda;
@@ -289,8 +321,8 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   union Scratch {
     struct {
-      T key[kBuffers][kChunk * kTileK];
-      T value[kBuffers][kChunk * kTileV];
+      LogT key[kBuffers][kChunk * kTileK];
+      LogT value[kBuffers][kChunk * kTileV];
     } log;
     float tiles[kWarps * 256];
   };
@@ -301,8 +333,11 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
   Accumulator state[steps];
   const int base_slot = params.base_slots[task];
   const auto *base = base_slot >= 0
-    ? state_pointer<T, kHeadKDim, kHeadVDim>(params, base_slot, layer, head)
+    ? state_pointer<StateT, kHeadKDim, kHeadVDim>(params, base_slot, layer, head)
     : nullptr;
+  const bool vectorized_base = std::is_same_v<StateT, float> && kHeadVDim % 4 == 0
+    && params.head_payload_bytes <= params.frame_bytes && state_pointer_aligned<16>(base);
+  const bool direct_base = vectorized_base && state_pointer_aligned<32>(base);
 #pragma unroll
   for (int step = 0; step < steps; ++step) {
     const int tile = step * kWarps + warp;
@@ -312,12 +347,36 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
     if (base == nullptr) {
       wmma::fill_fragment(state[step], 0.f);
     } else {
+      if constexpr (std::is_same_v<StateT, float> && kHeadVDim % 4 == 0) {
+        const int tile_k = k_begin + tile / tiles_v * 16;
+        const int tile_v = v_begin + tile % tiles_v * 16;
+        const bool full_tile = (kHeadKDim % 16 == 0 || tile_k + 16 <= kHeadKDim)
+          && (kHeadVDim % 16 == 0 || tile_v + 16 <= kHeadVDim);
+        if (direct_base && full_tile) {
+          wmma::load_matrix_sync(state[step], base + tile_k * kHeadVDim + tile_v,
+            kHeadVDim, wmma::mem_row_major);
+          continue;
+        }
+        if (vectorized_base && full_tile) {
+          float *warp_tile = scratch.tiles + warp * 256;
+          auto *vectors = reinterpret_cast<float4 *>(warp_tile);
+          const auto *rows = reinterpret_cast<const float4 *>(base + tile_k * kHeadVDim + tile_v);
+#pragma unroll
+          for (int index = lane; index < 64; index += 32) {
+            vectors[index] = rows[index / 4 * (kHeadVDim / 4) + index % 4];
+          }
+          __syncwarp();
+          wmma::load_matrix_sync(state[step], warp_tile, 16, wmma::mem_row_major);
+          __syncwarp();
+          continue;
+        }
+      }
       for (int index = lane; index < 256; index += 32) {
         const int k = k_begin + tile / tiles_v * 16 + index / 16;
         const int v = v_begin + tile % tiles_v * 16 + index % 16;
         scratch.tiles[warp * 256 + index] = k < kHeadKDim && v < kHeadVDim
           ? to_float(params.head_payload_bytes <= params.frame_bytes ? base[k * kHeadVDim + v]
-                     : *state_pointer<T, kHeadKDim, kHeadVDim>(params, base_slot, layer, head, k * kHeadVDim + v)) : 0.f;
+                     : *state_pointer<StateT, kHeadKDim, kHeadVDim>(params, base_slot, layer, head, k * kHeadVDim + v)) : 0.f;
       }
       __syncwarp();
       wmma::load_matrix_sync(state[step], scratch.tiles + warp * 256,
@@ -351,7 +410,7 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
       }
     }
     if (length > 0) {
-      prefetch_log_chunk<T, kHeadKDim, kHeadVDim, kTileK, kTileV, kChunk>(
+      prefetch_log_chunk<LogT, kHeadKDim, kHeadVDim, kTileK, kTileV, kChunk>(
         params, slot, layer, head, begin, 0, length, k_begin, v_begin,
         scratch.log.key[0], scratch.log.value[0]
       );
@@ -361,14 +420,14 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
       asm volatile("cp.async.wait_group 0;" ::: "memory");
       __syncthreads();
       if (chunk + kChunk < length) {
-        prefetch_log_chunk<T, kHeadKDim, kHeadVDim, kTileK, kTileV, kChunk>(
+        prefetch_log_chunk<LogT, kHeadKDim, kHeadVDim, kTileK, kTileV, kChunk>(
           params, slot, layer, head, begin, chunk + kChunk, length, k_begin, v_begin,
           scratch.log.key[1 - buffer], scratch.log.value[1 - buffer]
         );
       }
       for (int index = threadIdx.x; index < kChunk * kTileV; index += blockDim.x) {
         const int token = chunk + index / kTileV;
-        scratch.log.value[buffer][index] = from_float<T>(token < length
+        scratch.log.value[buffer][index] = from_float<LogT>(token < length
           ? to_float(scratch.log.value[buffer][index]) * suffix[token] : 0.f);
       }
       __syncthreads();
@@ -380,8 +439,8 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
           if (tile >= tile_count) {
             continue;
           }
-          wmma::fragment<wmma::matrix_a, 16, 16, 16, T, wmma::col_major> key_fragment;
-          wmma::fragment<wmma::matrix_b, 16, 16, 16, T, wmma::row_major> value_fragment;
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, LogT, wmma::col_major> key_fragment;
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, LogT, wmma::row_major> value_fragment;
           wmma::load_matrix_sync(key_fragment, scratch.log.key[buffer] + sub * kTileK + tile / tiles_v * 16, kTileK);
           wmma::load_matrix_sync(value_fragment, scratch.log.value[buffer] + sub * kTileV + tile % tiles_v * 16, kTileV);
           wmma::mma_sync(state[step], key_fragment, value_fragment, state[step]);
@@ -391,7 +450,7 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
     }
     __syncthreads();
   }
-  write_state_tiles<T, kHeadKDim, kHeadVDim, kTileK, kTileV, kWarps, steps>(params,
+  write_state_tiles<StateT, kHeadKDim, kHeadVDim, kTileK, kTileV, kWarps, steps>(params,
     params.output_slots[task], layer, head, k_begin, v_begin, state, scratch.tiles);
 }
 
@@ -403,6 +462,20 @@ __global__ void copy_log_state_kernel(const __grid_constant__ LogStateRestorePar
   const auto task = blockIdx.x / params.num_heads / params.num_layers;
   auto *source = state_pointer<T, kHeadKDim, kHeadVDim>(params, params.base_slots[task], layer, head);
   auto *target = state_pointer<T, kHeadKDim, kHeadVDim>(params, params.output_slots[task], layer, head);
+  constexpr auto state_bytes = kHeadKDim * kHeadVDim * sizeof(T);
+  if constexpr (std::is_same_v<T, float> && state_bytes % sizeof(uint4) == 0) {
+    if (params.head_payload_bytes <= params.frame_bytes
+        && params.head_payload_bytes % sizeof(uint4) == 0
+        && state_pointer_aligned<alignof(uint4)>(source)
+        && state_pointer_aligned<alignof(uint4)>(target)) {
+      const auto *source_vectors = reinterpret_cast<const uint4 *>(source);
+      auto *target_vectors = reinterpret_cast<uint4 *>(target);
+      for (auto index = threadIdx.x; index < state_bytes / sizeof(uint4); index += blockDim.x) {
+        target_vectors[index] = source_vectors[index];
+      }
+      return;
+    }
+  }
   for (auto index = threadIdx.x; index < kHeadKDim * kHeadVDim; index += blockDim.x) {
     if (params.head_payload_bytes <= params.frame_bytes) {
       target[index] = source[index];

@@ -44,6 +44,13 @@ def _construction_args(pool: MHALogStatePool) -> tuple:
     )
 
 
+_DTYPE_CODES = {
+    torch.float16: 0,
+    torch.bfloat16: 1,
+    torch.float32: 2,
+}
+
+
 def _construction_dims(pool: MHALogStatePool) -> tuple:
     return (
         pool.layout.num_linear_layers,
@@ -51,7 +58,8 @@ def _construction_dims(pool: MHALogStatePool) -> tuple:
         pool.head_payload_bytes,
         pool.layout.log_decay_bytes,
         pool.layout.num_key_heads,
-        pool.dtype == torch.bfloat16,
+        _DTYPE_CODES[pool.dtype],
+        _DTYPE_CODES[pool.state_dtype],
     )
 
 

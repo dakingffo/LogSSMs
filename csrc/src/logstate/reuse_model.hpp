@@ -145,7 +145,7 @@ class ReuseModelCore {
 
   const HitChain& chain(int32_t id) const { return chains_[id]; }
 
-  void record_query(const RadixTreeCore& tree, int32_t trace_node_id, int32_t matched_len, int64_t group_id) {
+  void record_query(const LogRadixTree& tree, int32_t trace_node_id, int32_t matched_len, int64_t group_id) {
     prepare_geometry_(tree);
     std::vector<std::pair<int32_t, int32_t>> targets;
     if (matched_len > 0 && trace_node_id >= 0) {
@@ -163,7 +163,7 @@ class ReuseModelCore {
     record_(std::move(targets), matched_len);
   }
 
-  void refresh(const RadixTreeCore* tree = nullptr, int32_t extra_chain = -1) {
+  void refresh(const LogRadixTree* tree = nullptr, int32_t extra_chain = -1) {
     if (query_count == fit_epoch_ && (extra_chain <= 0 || !std::isnan(chains_[extra_chain].log_amplitude))) return;
     flush_();
     std::vector<uint8_t> live(chains_.size(), 0);
@@ -214,7 +214,7 @@ class ReuseModelCore {
     ++model_version;
   }
 
-  const DensityModel& density_for_node(const RadixTreeCore& tree, int32_t node_id) {
+  const DensityModel& density_for_node(const LogRadixTree& tree, int32_t node_id) {
     const auto& n = tree.node(node_id);
     int32_t cid = enabled ? n.analysis_owner : -1;
     if (cid <= 0) return default_density_(std::max(g, n.depth));
@@ -289,7 +289,7 @@ class ReuseModelCore {
     c.exposure_query = query_count;
   }
 
-  void prepare_geometry_(const RadixTreeCore& tree) {
+  void prepare_geometry_(const LogRadixTree& tree) {
     if (tree.topology_revision == geometry_topology_rev_) return;
     for (auto& [cid, widths] : rates_) settle_(chains_[cid], widths.data(), 32, 1.0);
     std::vector<int32_t> order, stack = {0};

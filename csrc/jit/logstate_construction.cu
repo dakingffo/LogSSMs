@@ -20,7 +20,8 @@ private:
     std::int64_t num_heads,
     std::int64_t head_payload_bytes,
     std::int64_t decay_record_bytes,
-    std::int64_t num_key_heads
+    std::int64_t num_key_heads,
+    std::int64_t state_dtype_code
   ) {
     using namespace host;
     auto num_frames = SymbolicSize{"num_frames"};
@@ -46,9 +47,13 @@ private:
     runtime_assert(num_layers > 0 && num_heads > 0);
     runtime_assert(head_k_dim % 16 == 0 && head_v_dim % 16 == 0);
     runtime_assert(page_size <= 64);
+    runtime_assert(state_dtype_code >= 0 && state_dtype_code <= 2);
+    const std::int64_t state_itemsize = state_dtype_code == 2 ? 4 : 2;
+    runtime_assert(frame_bytes.unwrap() % state_itemsize == 0);
+    runtime_assert(head_payload_bytes % state_itemsize == 0);
     runtime_assert(frame_bytes.unwrap() % head_payload_bytes == 0
       || head_payload_bytes % frame_bytes.unwrap() == 0);
-    runtime_assert(head_payload_bytes >= head_k_dim * head_v_dim * 2);
+    runtime_assert(head_payload_bytes >= head_k_dim * head_v_dim * state_itemsize);
     runtime_assert(num_layers * num_heads * head_payload_bytes
       <= num_payload_frames.unwrap() * frame_bytes.unwrap());
     runtime_assert(decay_record_bytes == num_layers * num_heads * page_size * 4);
@@ -81,6 +86,22 @@ private:
         .verify(tensor);
   }
 
+  template <typename LogT>
+  static void launch_restore(
+    std::size_t blocks, DLDevice device, const LogStateRestoreParams& params, std::int64_t state_dtype_code
+  ) {
+    if (state_dtype_code == 0) {
+      host::LaunchKernel(blocks, 128, device)(
+        log_state_kernel<LogT, __half, head_k_dim, head_v_dim>, params);
+    } else if (state_dtype_code == 1) {
+      host::LaunchKernel(blocks, 128, device)(
+        log_state_kernel<LogT, __nv_bfloat16, head_k_dim, head_v_dim>, params);
+    } else {
+      host::LaunchKernel(blocks, 128, device)(
+        log_state_kernel<LogT, float, head_k_dim, head_v_dim>, params);
+    }
+  }
+
 public:
   static void restore(
     const tvm::ffi::TensorView storage,
@@ -97,13 +118,16 @@ public:
     std::int64_t head_payload_bytes,
     std::int64_t decay_record_bytes,
     std::int64_t num_key_heads,
-    bool is_bfloat16
+    std::int64_t log_dtype_code,
+    std::int64_t state_dtype_code
   ) {
     using namespace host;
     auto views = verify_views(
       storage, payload_frames, decay_frames,
-      num_layers, num_heads, head_payload_bytes, decay_record_bytes, num_key_heads
+      num_layers, num_heads, head_payload_bytes, decay_record_bytes, num_key_heads,
+      state_dtype_code
     );
+    runtime_assert(log_dtype_code == 0 || log_dtype_code == 1);
     for (const auto tensor : {
            base_slots, task_segment_offsets, log_slots, log_begins,
            log_ends, output_slots
@@ -131,14 +155,10 @@ public:
     const auto macro_tiles = div_ceil(head_k_dim, std::size_t{64})
                            * div_ceil(head_v_dim, std::size_t{64});
     const auto blocks = num_tasks * num_layers * num_heads * macro_tiles;
-    if (is_bfloat16) {
-      LaunchKernel(blocks, 128, views.device)(
-        log_state_kernel<__nv_bfloat16, head_k_dim, head_v_dim>, params
-      );
+    if (log_dtype_code == 1) {
+      launch_restore<__nv_bfloat16>(blocks, views.device, params, state_dtype_code);
     } else {
-      LaunchKernel(blocks, 128, views.device)(
-        log_state_kernel<__half, head_k_dim, head_v_dim>, params
-      );
+      launch_restore<__half>(blocks, views.device, params, state_dtype_code);
     }
   }
 
@@ -150,10 +170,12 @@ public:
     const tvm::ffi::TensorView destinations,
     std::int64_t num_layers, std::int64_t num_heads,
     std::int64_t head_payload_bytes, std::int64_t decay_record_bytes,
-    std::int64_t num_key_heads, bool is_bfloat16
+    std::int64_t num_key_heads, std::int64_t log_dtype_code, std::int64_t state_dtype_code
   ) {
+    (void)log_dtype_code;
     auto views = verify_views(storage, payload_frames, decay_frames,
-      num_layers, num_heads, head_payload_bytes, decay_record_bytes, num_key_heads);
+      num_layers, num_heads, head_payload_bytes, decay_record_bytes, num_key_heads,
+      state_dtype_code);
     verify_vector(sources, views.device);
     verify_vector(destinations, views.device);
     host::runtime_assert(sources.size(0) == destinations.size(0));
@@ -166,12 +188,15 @@ public:
     params.output_slots = static_cast<const std::int32_t *>(destinations.data_ptr());
     params.num_tasks = sources.size(0);
     const auto blocks = params.num_tasks * num_layers * num_heads;
-    if (is_bfloat16) {
+    if (state_dtype_code == 0) {
+      host::LaunchKernel(blocks, 256, views.device)(
+        copy_log_state_kernel<__half, head_k_dim, head_v_dim>, params);
+    } else if (state_dtype_code == 1) {
       host::LaunchKernel(blocks, 256, views.device)(
         copy_log_state_kernel<__nv_bfloat16, head_k_dim, head_v_dim>, params);
     } else {
       host::LaunchKernel(blocks, 256, views.device)(
-        copy_log_state_kernel<__half, head_k_dim, head_v_dim>, params);
+        copy_log_state_kernel<float, head_k_dim, head_v_dim>, params);
     }
   }
 };

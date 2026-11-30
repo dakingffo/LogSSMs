@@ -15,11 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from datasets.parser import iter_dataset
-from experiment.random_multiturn.client import (
+from experiment.utils.serving_client import (
     stream_token_ids,
     summarize_response_cache,
 )
-from experiment.random_multiturn.metrics import save_json, summarize
+from experiment.utils.metrics import save_json, summarize
 
 
 _ROOT = Path(__file__).resolve().parents[2]

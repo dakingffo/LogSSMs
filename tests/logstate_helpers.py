@@ -28,10 +28,12 @@ def _head_indices(
     assert 0 <= layer < pool.layout.num_linear_layers
     assert 0 <= head < pool._num_value_heads
     layout = pool.layout
+    target_dtype = pool.state_dtype if state else pool.dtype
+    itemsize = target_dtype.itemsize
     if state:
         elements = torch.arange(layout.head_k_dim * layout.head_v_dim, device=pool.device)
         offsets = (layer * layout.num_value_heads + head) * pool.head_payload_bytes
-        offsets = offsets + elements * pool.dtype.itemsize
+        offsets = offsets + elements * itemsize
     else:
         positions = torch.arange(pool.page_size, device=pool.device)
         key = log_offsets(layout, positions[:, None], torch.arange(layout.head_k_dim, device=pool.device),
@@ -39,16 +41,17 @@ def _head_indices(
                           value=False, head_bytes=pool.head_payload_bytes)
         value = log_offsets(layout, positions[:, None], torch.arange(layout.head_v_dim, device=pool.device),
                             layer, head, value=True, head_bytes=pool.head_payload_bytes)
-        offsets = torch.cat((key.flatten(), value.flatten())) * pool.dtype.itemsize
+        offsets = torch.cat((key.flatten(), value.flatten())) * itemsize
     frames = pool.payload_frame_table[slot, offsets // pool.frame_bytes].long()
-    return frames * (pool.frame_bytes // pool.dtype.itemsize) + offsets % pool.frame_bytes // pool.dtype.itemsize
+    return frames * (pool.frame_bytes // itemsize) + offsets % pool.frame_bytes // itemsize
 
 
 def head_view(
     pool: MHALogStatePool, slot: int, layer: int, head: int, *, state: bool
 ) -> torch.Tensor:
     """Read a logical State or Log head."""
-    result = pool.storage.view(pool.dtype).flatten()[_head_indices(pool, slot, layer, head, state=state)]
+    target_dtype = pool.state_dtype if state else pool.dtype
+    result = pool.storage.view(target_dtype).flatten()[_head_indices(pool, slot, layer, head, state=state)]
     return result.view(pool.layout.head_k_dim, pool.layout.head_v_dim) if state else result
 
 
@@ -56,9 +59,10 @@ def write_head(
     pool: MHALogStatePool, slot: int, layer: int, head: int, values,
     *, state: bool, index=slice(None),
 ) -> None:
+    target_dtype = pool.state_dtype if state else pool.dtype
     indices = _head_indices(pool, slot, layer, head, state=state)[index]
-    values = torch.as_tensor(values, dtype=pool.dtype, device=pool.device)
-    pool.storage.view(pool.dtype).flatten()[indices] = values.flatten() if values.ndim else values
+    values = torch.as_tensor(values, dtype=target_dtype, device=pool.device)
+    pool.storage.view(target_dtype).flatten()[indices] = values.flatten() if values.ndim else values
 
 
 def materialize_log(allocator, slot):

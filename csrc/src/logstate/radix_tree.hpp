@@ -62,7 +62,7 @@ inline uint64_t hash_granule(const int32_t* data, int32_t g) {
   return h;
 }
 
-class RadixTreeCore {
+class LogRadixTree {
  public:
   int32_t granularity = 16, page_size = 16, checkpoint_log_count = 1;
   AllocatorCore* allocator = nullptr;
@@ -73,9 +73,9 @@ class RadixTreeCore {
   std::function<int64_t(int32_t)> chain_group_fn;
   std::function<bool(int32_t)> chain_unused_fn;
 
-  RadixTreeCore(int32_t g_, int32_t ps_, int32_t ckpt_cnt_, AllocatorCore* alloc_)
+  LogRadixTree(int32_t g_, int32_t ps_, int32_t ckpt_cnt_, AllocatorCore* alloc_)
       : granularity(g_), page_size(ps_), checkpoint_log_count(ckpt_cnt_), allocator(alloc_) {
-    check(granularity > 0 && page_size > 0 && checkpoint_log_count > 0, "Invalid RadixTreeCore config");
+    check(granularity > 0 && page_size > 0 && checkpoint_log_count > 0, "Invalid LogRadixTree config");
     const int32_t nf = allocator ? allocator->num_frames : 0;
     kv_frame_refs_.assign(nf, 0);
     locked_kv_refs_.assign(nf, 0);

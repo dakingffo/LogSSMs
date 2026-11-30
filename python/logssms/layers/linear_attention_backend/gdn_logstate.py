@@ -146,7 +146,7 @@ class GatedDeltaLogStateBackend(LogStateLinearAttnBackend, BaseGatedDeltaBackend
                 prepared_gate,
                 prepared_beta,
                 ChunkStateIO(
-                    storage=pool.storage.view(pool.dtype),
+                    storage=pool.storage.view(pool.state_dtype),
                     read_slots=metadata.work_slots,
                     chunk_write_slots=metadata.chunk_write_slots,
                     final_write_slots=metadata.work_slots,

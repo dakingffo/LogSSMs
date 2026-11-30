@@ -47,7 +47,7 @@ class Mamba2LogStateBackend(LogStateLinearAttnBackend, BaseMamba2Backend):
         return mamba2_prefill(
             convolved, keys, queries, values, decay, D,
             ChunkStateIO(
-                storage=pool.storage.view(pool.dtype), read_slots=metadata.work_slots,
+                storage=pool.storage.view(pool.state_dtype), read_slots=metadata.work_slots,
                 chunk_write_slots=metadata.chunk_write_slots, final_write_slots=metadata.work_slots,
                 payload_frames=pool.payload_frame_table, frame_bytes=pool.frame_bytes,
                 head_payload_bytes=pool.head_payload_bytes, layer=config.layer_idx,

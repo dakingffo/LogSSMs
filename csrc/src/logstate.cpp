@@ -166,10 +166,10 @@ struct PendingMatch {
   int64_t trace_rev = -1;
 };
 
-class LogStateCore {
+class OnlineAnalysisScheduler {
  public:
   std::shared_ptr<AllocatorCore> alloc;
-  RadixTreeCore tree;
+  LogRadixTree tree;
   ReuseModelCore reuse;
   EvictionPlannerCore planner;
   bool enable_hit_materialization = false;
@@ -183,7 +183,7 @@ class LogStateCore {
   int64_t stat_eviction_rounds = 0, stat_pressure_dropped_checkpoints = 0;
   int64_t stat_pressure_pruned_checkpoints = 0, stat_evicted_kv_tokens = 0, stat_released_slots_eviction = 0;
 
-  LogStateCore(std::shared_ptr<AllocatorCore> alloc_, int32_t g, int32_t ps,
+  OnlineAnalysisScheduler(std::shared_ptr<AllocatorCore> alloc_, int32_t g, int32_t ps,
                bool enable_merge_adj, int32_t min_sampling_len, double max_exp,
                int32_t half_life, bool enable_hit_mat)
       : alloc(std::move(alloc_)),
@@ -347,7 +347,7 @@ Result make_allocator_ffi(Int num_frames, Int frame_bytes, Int payload_bytes,
 
 Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min_sampling_len,
                      double max_exp, Int half_life, bool enable_hit_mat) {
-  auto core = std::make_shared<LogStateCore>(
+  auto core = std::make_shared<OnlineAnalysisScheduler>(
       alloc_registry().get(alloc_id), static_cast<int32_t>(g), static_cast<int32_t>(ps),
       enable_merge_adj, static_cast<int32_t>(min_sampling_len), max_exp,
       static_cast<int32_t>(half_life), enable_hit_mat);
@@ -487,8 +487,8 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
                         (core->tree.recovery_at(st.handle_node_id, st.handle_cached_len).position == st.handle_cached_len);
           if (rec_ok) res += core->decode_reservation(b, st.request_end, st.compacted_end > 0);
           else {
-            int32_t pages = std::max<int32_t>(0, LogStateCore::div_ceil(st.request_end, core->tree.page_size) -
-                                                     LogStateCore::div_ceil(b, core->tree.page_size));
+            int32_t pages = std::max<int32_t>(0, OnlineAnalysisScheduler::div_ceil(st.request_end, core->tree.page_size) -
+                                                     OnlineAnalysisScheduler::div_ceil(b, core->tree.page_size));
             res += core->alloc->required_frames(pages, pages, 0, 0);
           }
         }

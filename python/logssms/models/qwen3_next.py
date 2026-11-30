@@ -97,8 +97,12 @@ class Qwen3NextConfig(ModelConfig):
                 for i in range(text.num_hidden_layers)
             ]
 
+        common = make_common_config_kwargs(top, text)
+        if common["default_state_dtype"] is None:
+            common["default_state_dtype"] = "float32"
+
         return {
-            **make_common_config_kwargs(top, text),
+            **common,
             "layer_types"            : list(layer_types),
             "linear_num_key_heads"   : text.linear_num_key_heads,
             "linear_num_value_heads" : text.linear_num_value_heads,

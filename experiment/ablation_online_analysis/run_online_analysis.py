@@ -146,7 +146,7 @@ def plot(results, out, requests):
 
     u_num = 1.008
     u_gray = 1.055
-    u_orange = 1.150
+    u_orange = 1.185
     x_num = float(inv(u_num))
     x_gray = float(inv(u_gray))
     x_orange = float(inv(u_orange))
@@ -183,7 +183,7 @@ def plot(results, out, requests):
 
     ax.set(xlabel="Processed requests",
            ylabel="Historical recomputation (k tokens)",
-           xlim=(0, float(inv(1.28))), ylim=(0, ymax * 1.10))
+           xlim=(0, float(inv(1.31))), ylim=(0, ymax * 1.10))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y / 1000:g}"))
     ax.grid(alpha=0.25)
 
@@ -191,6 +191,64 @@ def plot(results, out, requests):
     fig.legend(handles, labels, loc="outside upper center", ncols=3, frameon=False)
     for suffix in ("pdf", "png"):
         fig.savefig(out / f"online_analysis.{suffix}", dpi=200)
+    plt.close(fig)
+
+
+def plot_checkpoint_spacing(results, out):
+    import numpy as np
+    from matplotlib import pyplot as plt
+
+    def extract_compacted(final_layout):
+        pts = []
+        for node in final_layout:
+            ckpts = [e for e in node["entries"] if e["kind"] == "checkpoint"]
+            if len(ckpts) < 3:
+                continue
+            spans = [e["end"] - e["begin"] for e in ckpts]
+            if max(spans) < 1024:
+                continue
+            end = node["end"]
+            for e in ckpts:
+                h = e["end"] - e["begin"]
+                a = end - 0.5 * (e["begin"] + e["end"])
+                if a > 0 and h > 0:
+                    pts.append((a, h))
+        return np.asarray(pts, dtype=float) if pts else np.empty((0, 2), dtype=float)
+
+    pts_d = extract_compacted(results["default"].get("final_layout", []))
+    pts_o = extract_compacted(results["online"].get("final_layout", []))
+    if len(pts_d) < 2 or len(pts_o) < 2:
+        return
+
+    fig, ax = plt.subplots(figsize=(5.6, 3.8), layout="constrained")
+    ax.scatter(pts_d[:, 0] / 1000, pts_d[:, 1] / 1000, s=42, alpha=0.82,
+               color="#66717d", marker="o", label="LogState Default", zorder=3)
+    ax.scatter(pts_o[:, 0] / 1000, pts_o[:, 1] / 1000, s=48, alpha=0.85,
+               color="#0072b2", marker="^", label="LogState Online", zorder=4)
+
+    for pts, col, ls, name in (
+        (pts_d, "#66717d", "--", "Default fit"),
+        (pts_o, "#0072b2", "-", "Online fit"),
+    ):
+        slope, intercept = np.polyfit(np.log(pts[:, 0]), np.log(pts[:, 1]), 1)
+        xs = np.geomspace(pts[:, 0].min(), pts[:, 0].max(), 100)
+        ys = np.exp(intercept + slope * np.log(xs))
+        ax.plot(xs / 1000, ys / 1000, color=col, linestyle=ls, linewidth=1.8,
+                label=f"{name}: $h \\propto a^{{{slope:.2f}}}$")
+
+    xs_ref = np.geomspace(max(1e3, pts_d[:, 0].min()), max(pts_d[:, 0].max(), pts_o[:, 0].max()), 50)
+    ax.plot(xs_ref / 1000, (xs_ref * 0.65) / 1000, color="#999999", linestyle=":",
+            linewidth=1.3, label="Theory ($k=2$): $h \\propto a^{1.0}$")
+
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set(xlabel="Distance from prefix tail $a$ (k tokens)",
+           ylabel="Checkpoint spacing $h$ (k tokens)")
+    ax.grid(True, which="major", alpha=0.25)
+    ax.legend(fontsize=8.2, frameon=True, framealpha=0.92, loc="upper left")
+
+    for suffix in ("pdf", "png"):
+        fig.savefig(out / f"checkpoint_spacing.{suffix}", dpi=200)
     plt.close(fig)
 
 
@@ -280,6 +338,7 @@ def main():
         "case": case, "history_sha256": digest, "session_ids": sessions, "policies": summary,
     }, indent=2) + "\n")
     plot(results, out, len(records))
+    plot_checkpoint_spacing(results, out)
     write_report(out, summary)
     print(out / "report.md")
 

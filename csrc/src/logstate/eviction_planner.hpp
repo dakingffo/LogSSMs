@@ -79,11 +79,11 @@ struct EvictionPlanResult {
 
 class EvictionPlannerCore {
  public:
-  RadixTreeCore& tree;
+  LogRadixTree& tree;
   AllocatorCore& alloc;
   ReuseModelCore& reuse;
 
-  EvictionPlannerCore(RadixTreeCore& tree_, AllocatorCore& alloc_, ReuseModelCore& reuse_)
+  EvictionPlannerCore(LogRadixTree& tree_, AllocatorCore& alloc_, ReuseModelCore& reuse_)
       : tree(tree_), alloc(alloc_), reuse(reuse_) {}
 
   std::vector<ActiveCompactionAction> compute_active_candidates(

@@ -362,7 +362,7 @@ class NaiveCacheFactory(BaseCacheFactory):
             * config.model_config.num_attention_layers
         )
         cache_per_state = linear_state_slot_bytes_for_config(
-            config.model_config, config.dtype
+            config.model_config, config.dtype, config.state_dtype
         )
         num_draft_states = (
             speculator_reserve.num_draft_slots
@@ -448,6 +448,7 @@ class NaiveCacheFactory(BaseCacheFactory):
                 num_slots=plan.num_states + plan.num_draft_states + 1,
                 device=device,
                 dtype=dtype,
+                state_dtype=config.state_dtype,
             )
             state_table = torch.full(
                 (config.max_running_req + 1, plan.aligned_max_seq_len),
@@ -475,7 +476,7 @@ class NaiveCacheFactory(BaseCacheFactory):
             state_cache_bytes = state_slots * plan.cache_per_state
             logger.info(
                 f"Allocating {state_slots} "
-                "linear state slots = "
+                f"linear state slots (state_dtype={config.state_dtype}) = "
                 f"{state_cache_bytes / (1 << 30):.2f} GiB"
             )
         return CacheResources(

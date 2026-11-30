@@ -40,7 +40,8 @@ def _gdn_replay_kernel(
     decay_frame = tl.load(decay_frames + log_slot * 2)
     decay_index = tl.load(decay_frames + log_slot * 2 + 1)
     decay_head = (
-        storage + _frame_byte_offset(decay_frame, FRAME_BYTES)
+        storage.to(tl.pointer_type(tl.uint8))
+        + _frame_byte_offset(decay_frame, FRAME_BYTES)
         + decay_index * DECAY_RECORD_BYTES
     ).to(tl.pointer_type(tl.float32))
     position = tl.load(token_offsets + batch_idx)
@@ -49,7 +50,7 @@ def _gdn_replay_kernel(
     prior_offsets = position - count + replay_index
     valid = replay_index < count
     state_head = state_pointer(
-        payload, payload_frames, work_slot, LAYER, value_head, 0,
+        storage, payload_frames, work_slot, LAYER, value_head, 0,
         NUM_V_HEADS, HEAD_PAYLOAD_BYTES, FRAME_BYTES, FRAMES_PER_SLOT,
     )
     key_rows = log_pointer(
@@ -143,6 +144,6 @@ def _gdn_replay_kernel(
             updated = state * decay + k[:, None] * delta[None, :]
             tl.store(
                 state_head + k_offset[:, None] * HEAD_V_DIM + v_offset[None, :],
-                updated,
+                updated.to(state_head.dtype.element_ty),
                 mask=(k_offset[:, None] < HEAD_K_DIM) & v_mask[None, :],
             )

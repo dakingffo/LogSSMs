@@ -21,6 +21,7 @@ class EngineConfig:
     model_path              : str
     tp_info                 : DistributedInfo
     dtype                   : torch.dtype
+    state_cache_dtype       : torch.dtype | None = None
     max_running_req         : int              = 128
     scheduling_policy       : str              = "prefill-first"
     mixed_prefill_tokens    : int              = 128
@@ -63,6 +64,12 @@ class EngineConfig:
     @property
     def page_size(self) -> int:
         return self.cache_config.page_size
+
+    @property
+    def state_dtype(self) -> torch.dtype:
+        if self.state_cache_dtype is not None:
+            return self.state_cache_dtype
+        return self.model_config.resolved_state_dtype(self.dtype)
 
     @cached_property
     def pretrained_config(self) -> PretrainedConfig:

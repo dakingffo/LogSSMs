@@ -72,8 +72,8 @@ class LogStateCacheHandle(BaseCacheHandle):
         return self.kv_indices
 
 
-class LogStatePrefixProxy(BasePrefixCache):
-    """Thin BasePrefixCache proxy delegating all operations to C++ LogStateCore."""
+class LogRadixTree(BasePrefixCache):
+    """Thin BasePrefixCache proxy delegating all operations to C++ OnlineAnalysisScheduler."""
 
     def __init__(self, core, device: torch.device, sync_clock) -> None:
         self._core = core
@@ -161,6 +161,6 @@ __all__ = [
     "LogStateCacheHandle",
     "LogStateEntry",
     "LogStateKind",
-    "LogStatePrefixProxy",
+    "LogRadixTree",
     "LogStateRecovery",
 ]

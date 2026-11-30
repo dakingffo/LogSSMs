@@ -15,10 +15,23 @@ class HybridBlockLayout:
     conv_shape: tuple[int, int]
 
     @classmethod
-    def make(cls, attention_layers, linear_spec, kv_heads, head_dim, block_size=128):
+    def make(
+        cls,
+        attention_layers,
+        linear_spec,
+        kv_heads,
+        head_dim,
+        block_size=128,
+        itemsize=2,
+        state_itemsize=None,
+    ):
         if attention_layers < 1:
             raise ValueError("Marconi requires at least one full-attention layer")
-        state_elements = prod(linear_spec.state_shape) + prod(linear_spec.conv_shape)
+        state_bytes_per_elem = itemsize if state_itemsize is None else state_itemsize
+        state_elements = (
+            (prod(linear_spec.state_shape) * state_bytes_per_elem + itemsize - 1) // itemsize
+            + prod(linear_spec.conv_shape)
+        )
         token_elements = 2 * kv_heads * head_dim
         minimum = ((state_elements + token_elements * 64 - 1) // (token_elements * 64)) * 64
         if block_size < 0 or block_size % 64:

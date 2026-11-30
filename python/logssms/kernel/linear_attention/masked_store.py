@@ -25,7 +25,7 @@ def _state_store(storage, frames, slots, values,
         HEADS, HEAD_BYTES, FRAME_BYTES, FRAMES_PER_SLOT,
     )
     value = tl.load(values + (row * HEADS + head) * WIDTH + offsets, offsets < WIDTH, other=0)
-    tl.store(destination, value, offsets < WIDTH)
+    tl.store(destination, value.to(destination.dtype.element_ty), offsets < WIDTH)
 
 
 @triton.jit(
@@ -53,7 +53,7 @@ def store_states(pool, slots, layer, values):
         return
     width = pool.layout.head_k_dim * pool.layout.head_v_dim
     _state_store[(len(slots), pool.layout.num_value_heads, triton.cdiv(width, 256))](
-        pool.storage.view(pool.dtype), pool.payload_frame_table, slots.contiguous(),
+        pool.storage.view(pool.state_dtype), pool.payload_frame_table, slots.contiguous(),
         values.contiguous(), pool.layout.num_value_heads, width, layer,
         pool.head_payload_bytes, pool.frame_bytes, pool.payload_frame_table.shape[1], 256,
     )

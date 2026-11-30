@@ -19,12 +19,14 @@ class MHALogStatePool:
         head_k_dim: int, head_v_dim: int, conv_dim: int, state_len: int,
         device: torch.device, dtype: torch.dtype, recurrent_type: str = "gdn",
         deterministic_reclamation: bool = False,
+        state_dtype: torch.dtype | None = None,
     ) -> None:
+        resolved_state_dtype = dtype if state_dtype is None else state_dtype
         layout = LogStateSlotLayout(
             page_size=page_size, granularity=granularity,
             num_linear_layers=num_linear_layers, num_key_heads=num_key_heads,
             num_value_heads=num_value_heads, head_k_dim=head_k_dim, head_v_dim=head_v_dim,
-            conv_dim=conv_dim, state_len=state_len, dtype=dtype,
+            conv_dim=conv_dim, state_len=state_len, dtype=dtype, state_dtype=resolved_state_dtype,
         )
         frame_bytes = 2 * num_attention_layers * page_size * num_kv_heads * head_dim * dtype.itemsize
         head_payload_bytes = layout.head_payload_bytes(frame_bytes)
@@ -37,7 +39,9 @@ class MHALogStatePool:
         )
         self.layout, self.kernels, self.allocator = layout, SUPPORTED_LOG_STATE_KERNELS[recurrent_type], allocator
         self.shared_keys = num_key_heads < num_value_heads
-        self._dtype, self.page_size, self.kv_page_size = dtype, page_size, granularity
+        self._dtype, self._state_dtype, self.page_size, self.kv_page_size = (
+            dtype, resolved_state_dtype, page_size, granularity
+        )
         self.frame_bytes, self.head_payload_bytes = frame_bytes, head_payload_bytes
         self._k_heads, self._head_dim, self._num_value_heads = num_kv_heads, head_dim, num_value_heads
 
@@ -71,6 +75,8 @@ class MHALogStatePool:
     def device(self) -> torch.device: return self._device
     @property
     def dtype(self) -> torch.dtype: return self._dtype
+    @property
+    def state_dtype(self) -> torch.dtype: return self._state_dtype
     @property
     def num_layers(self) -> int: return len(self._k_buffer)
     @property
@@ -141,19 +147,20 @@ class MHALogStatePool:
         slots = slots.to(torch.int64)
         heads = torch.arange(self.layout.num_value_heads, dtype=torch.int64, device=self.device)
         offs = torch.arange(self.layout.head_k_dim * self.layout.head_v_dim, dtype=torch.int64, device=self.device)
-        fe = self.frame_bytes // self.dtype.itemsize
+        itemsize = self.state_dtype.itemsize
+        fe = self.frame_bytes // itemsize
         if self.head_payload_bytes <= self.frame_bytes:
             logical = (layer * self.layout.num_value_heads + heads) * self.head_payload_bytes
             frames = self.payload_frame_table[slots[:, None], (logical // self.frame_bytes)[None, :]].to(torch.int64)
-            return (frames * fe + (logical % self.frame_bytes)[None, :] // self.dtype.itemsize)[:, :, None] + offs
-        logical = (layer * self.layout.num_value_heads + heads[:, None]) * self.head_payload_bytes + offs[None, :] * self.dtype.itemsize
+            return (frames * fe + (logical % self.frame_bytes)[None, :] // itemsize)[:, :, None] + offs
+        logical = (layer * self.layout.num_value_heads + heads[:, None]) * self.head_payload_bytes + offs[None, :] * itemsize
         frames = self.payload_frame_table[slots[:, None, None], logical[None, :, :] // self.frame_bytes].long()
-        return frames * fe + logical[None, :, :] % self.frame_bytes // self.dtype.itemsize
+        return frames * fe + logical[None, :, :] % self.frame_bytes // itemsize
 
     def read_states(self, slots: torch.Tensor, layer: int) -> torch.Tensor:
         if self._slot_ready_event:
             self.wait_slots_on_current_stream(slots.tolist())
-        return self.storage.view(self.dtype).flatten()[self._state_indices(slots, layer)].view(
+        return self.storage.view(self.state_dtype).flatten()[self._state_indices(slots, layer)].view(
             len(slots), self.layout.num_value_heads, self.layout.head_k_dim, self.layout.head_v_dim,
         )
 
@@ -164,11 +171,11 @@ class MHALogStatePool:
             store_states(self, slots.to(self.device, non_blocking=True), layer, values)
             return
         active = slots >= 0
-        self.storage.view(self.dtype).flatten()[self._state_indices(slots[active], layer)] = values[active].to(self.dtype).flatten(2)
+        self.storage.view(self.state_dtype).flatten()[self._state_indices(slots[active], layer)] = values[active].to(self.state_dtype).flatten(2)
 
     def zero_state(self, slot: int) -> None:
         slots = torch.tensor([slot], dtype=torch.int64, device=self.device)
-        vals = torch.zeros((1, self.layout.num_value_heads, self.layout.head_k_dim, self.layout.head_v_dim), dtype=self.dtype, device=self.device)
+        vals = torch.zeros((1, self.layout.num_value_heads, self.layout.head_k_dim, self.layout.head_v_dim), dtype=self.state_dtype, device=self.device)
         for layer in range(self.layout.num_linear_layers):
             self.write_states(slots, layer, vals)
 

@@ -20,8 +20,17 @@ class LogStateSlotLayout:
     state_len        : int
     dtype            : torch.dtype
     granularity      : int = LOG_STATE_GRANULARITY
+    state_dtype      : torch.dtype | None = None
 
     def __post_init__(self) -> None:
+        if self.state_dtype is None:
+            object.__setattr__(self, "state_dtype", self.dtype)
+        assert self.dtype in (torch.bfloat16, torch.float16, torch.float32), (
+            f"LogState payload dtype must be bfloat16, float16, or float32, got {self.dtype}."
+        )
+        assert self.state_dtype in (torch.bfloat16, torch.float16, torch.float32), (
+            f"LogState state_dtype must be bfloat16, float16, or float32, got {self.state_dtype}."
+        )
         assert self.page_size > 0
         assert self.granularity > 0
         assert self.page_size % self.granularity == 0, (
@@ -53,7 +62,8 @@ class LogStateSlotLayout:
 
     @property
     def head_recurrent_state_bytes(self) -> int:
-        return self.head_k_dim * self.head_v_dim * self.dtype.itemsize
+        assert self.state_dtype is not None
+        return self.head_k_dim * self.head_v_dim * self.state_dtype.itemsize
 
     @property
     def log_payload_bytes(self) -> int:

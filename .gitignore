@@ -13,7 +13,8 @@ __pycache__/
 !experiment/**/*.json
 !experiment/**/*.jsonl
 datasets/swe_bench/
-datasets/sharegpt/
+!datasets/sharegpt/ShareGPT_V3_unfiltered_cleaned_split.json
+datasets/sharegpt/.cache/
 datasets/lmsys_chat_1m/
 datasets/spec_bench/
 datasets/swe_agent/trajs/
@@ -22,7 +23,8 @@ datasets/agentic_coding_trajectories/sessions.parquet
 datasets/oasst2/.cache/
 datasets/oasst2/*.jsonl.gz
 datasets/oasst2/data/
-datasets/cc-traces-weka-062126/
+!datasets/cc-traces-weka-062126/traces.jsonl
+datasets/cc-traces-weka-062126/.cache/
 benchmark-results/
 benchmark-result/
 
