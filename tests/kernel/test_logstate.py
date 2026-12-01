@@ -9,6 +9,7 @@ from logssms.cache.logstate.frame_pool import MHALogStatePool
 from tests.logstate_helpers import head_view, write_head
 from logssms.kernel.linear_attention.logstate import (
     restore_log_state_chains,
+    store_log_states,
 )
 from logssms.kernel.linear_attention.vendor.fla.fused_recurrent import (
     _frame_byte_offset,
@@ -20,7 +21,8 @@ from tests.logstate_helpers import decay_view
 @pytest.mark.parametrize("batch_size", [1, 2, 4, 7, 8, 15, 16, 20, 23, 24, 27, 28, 31, 32, 48, 64, 128])
 @pytest.mark.parametrize("eager", [False, True])
 @pytest.mark.parametrize("dims", [(128, 128), (32, 32)])
-def test_logstate_decode_selects_launch_config(monkeypatch, batch_size, eager, dims):
+@pytest.mark.parametrize("state_dtype,page_size", [(torch.bfloat16, 64), (torch.float32, 16), (torch.float32, 32)])
+def test_logstate_decode_selects_launch_config(monkeypatch, batch_size, eager, dims, state_dtype, page_size):
     from logssms.kernel.linear_attention.vendor.fla import gdn_replay, fused_recurrent
 
     launches = []
@@ -43,9 +45,9 @@ def test_logstate_decode_selects_launch_config(monkeypatch, batch_size, eager, d
     slots = torch.zeros(batch_size, dtype=torch.int32)
     pool = SimpleNamespace(
         layout=SimpleNamespace(head_k_dim=K, head_v_dim=V, num_value_heads=6, log_decay_bytes=1536,
-                               num_linear_layers=1, granularity=32),
+                               num_linear_layers=1, granularity=page_size),
         frame_bytes=32768, head_payload_bytes=32768,
-        allocator=SimpleNamespace(payload_frames=6), page_size=64,
+        allocator=SimpleNamespace(payload_frames=6), page_size=page_size, state_dtype=state_dtype,
         storage=torch.empty(0, dtype=torch.uint8),
         payload_frame_table=torch.zeros(1, 6, dtype=torch.int32), decay_frame_table=slots,
     )
@@ -56,6 +58,16 @@ def test_logstate_decode_selects_launch_config(monkeypatch, batch_size, eager, d
     name, grid, config = launches.pop()
     tiled = not eager and dims == (128, 128)
     assert name == ("tiled" if tiled else "full")
+    if tiled and state_dtype == torch.float32 and page_size == 16 and batch_size <= 64:
+        if 8 <= batch_size < 16:
+            expected = (64, 64, 2, 2)
+        elif 16 <= batch_size < 24 or 32 <= batch_size <= 64:
+            expected = (32, 64, 2, 2)
+        else:
+            expected = (64, 16, 1, 2)
+        assert tuple(config[key] for key in ("BLOCK_K", "BLOCK_V", "num_warps", "num_stages")) == expected
+        assert grid == (V // expected[1], batch_size * 6)
+        return
     assert config["BLOCK_K"] == ((32 if batch_size < 8 else 64) if tiled else K)
     expected_v = 64 if tiled else (8 if V < 128 else (16 if batch_size == 1 else 32))
     if not eager:
@@ -80,6 +92,40 @@ def test_logstate_decode_frame_address_uses_64_bit_arithmetic():
     offsets = torch.empty(len(frames), dtype=torch.int64, device="cuda")
     _frame_byte_offset_test_kernel[(len(frames),)](frames, offsets, frame_bytes)
     torch.testing.assert_close(offsets, frames.to(torch.int64) * frame_bytes)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fp32_restore_prefetches_across_partial_and_empty_segments():
+    torch.manual_seed(43)
+    device = torch.device("cuda")
+    pool = MHALogStatePool(
+        num_frames=128, page_size=16, granularity=16,
+        num_attention_layers=8, num_kv_heads=2, head_dim=128,
+        num_linear_layers=1, num_key_heads=2, num_value_heads=6,
+        head_k_dim=128, head_v_dim=128, conv_dim=128, state_len=3,
+        device=device, dtype=torch.bfloat16, state_dtype=torch.float32,
+    )
+    _, logs, (base, output) = pool.reserve(logs=9, works=2)
+    base_id = torch.tensor([base], device=device)
+    initial = torch.randn(1, 6, 128, 128, device=device) * .02
+    pool.write_states(base_id, 0, initial)
+    ranges = [(2, 14), (0, 16), (4, 4), (1, 16), (9, 10),
+              (0, 16), (3, 12), (0, 16), (8, 16)]
+    expected = initial.clone()
+    positions = torch.arange(16, device=device, dtype=torch.int32)
+    for slot, (begin, end) in zip(logs, ranges, strict=True):
+        keys = torch.nn.functional.normalize(torch.randn(16, 2, 128, device=device), dim=-1).bfloat16()
+        values = (torch.randn(16, 6, 128, device=device) * .03).bfloat16()
+        decay = -torch.rand(16, 6, device=device) * .1
+        store_log_states(pool, torch.full_like(positions, slot), positions, keys, values, decay, 0)
+        expanded = keys.float().repeat_interleave(3, dim=1)
+        for pos in range(begin, end):
+            expected *= decay[pos].exp()[None, :, None, None]
+            expected += expanded[pos, :, :, None] * values[pos, :, None, :].float()
+    restore_log_state_chains(pool, [(base, [(s, b, e) for s, (b, e) in zip(logs, ranges)], output)])
+    actual = pool.read_states(torch.tensor([output], device=device), 0)
+    torch.testing.assert_close(actual, expected, atol=4e-4, rtol=.025)
+    torch.testing.assert_close(pool.read_states(base_id, 0), initial, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

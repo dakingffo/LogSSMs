@@ -140,6 +140,32 @@ def test_prefill_state_dispatch(monkeypatch, requests, chunk_size, dim):
     )
 
 
+@pytest.mark.parametrize("chunks,warps", [(1, 2), (2, 4), (3, 4), (4, 2)])
+def test_fp32_logstate_prefill_state_dispatch(monkeypatch, chunks, warps):
+    from logssms.kernel.linear_attention.vendor.fla import chunk_delta_h
+
+    recorder = LaunchRecorder()
+    monkeypatch.setattr(chunk_delta_h, "chunk_gated_delta_rule_fwd_kernel_h_blockdim64", recorder)
+    tokens = chunks * 16
+    key = torch.empty(1, tokens, 2, 128, dtype=torch.bfloat16)
+    value = torch.empty(1, tokens, 6, 128, dtype=key.dtype)
+    slot = torch.zeros(1, dtype=torch.int32)
+    io = ChunkStateIO(torch.empty(1, 1, dtype=torch.float32), slot,
+                      torch.full((chunks,), -1, dtype=torch.int32),
+                      payload_frames=torch.zeros(1, 1, dtype=torch.int32),
+                      frame_bytes=65536, head_payload_bytes=65536,
+                      granularity=16, page_size=16)
+    chunk_delta_h.chunk_gated_delta_rule_fwd_h(
+        key, value, value, torch.empty(1, tokens, 6), io,
+        torch.tensor([0, tokens]), chunk_size=16,
+        chunk_indices=torch.empty(chunks, 2, dtype=torch.int32),
+        chunk_offsets=torch.tensor([0, chunks]),
+    )
+    grid, config = recorder.calls[0]
+    assert (config["BV"], config["num_warps"], config["num_stages"]) == (32, warps, 2)
+    assert grid == (4, 6)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("lengths", [[31], [17, 31, 33, 65], [1] * 16])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

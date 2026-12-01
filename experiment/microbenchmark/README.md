@@ -13,26 +13,25 @@ export PATH="$CUDA_HOME/bin:$PATH"
 CUDA_VISIBLE_DEVICES=0,1 PYTHONPATH=.:python LOGSSMS_PROFILE_SCHEDULER=0 \
   conda run --no-capture-output -n daking python -m experiment.microbenchmark.run_kernel_microbench \
   --model-path /path/to/Qwen3.6-27B --tp-size 2 --dummy-weight --state-cache-dtype auto \
-  --lengths 1024,2048,4096,8192 --decode-bs 1 --warmup 3 --iters 10
+  --lengths 1024,2048,4096,8192 --warmup 3 --iters 10
 ```
 
 `auto` resolves to FP32 for these Qwen checkpoints. For each context length
-`L`, the harness sends an `L-1` token prompt and samples two tokens with the
-Engine. It appends both generated IDs and a suffix to the exact prompt IDs,
-checks the common prefix, and requires admission to hit `L` cached tokens,
-including the first generated token. The JSON records the observed hit and
-the number of log segments and tokens replayed.
+`L`, the harness prefills an `L-1` token prompt and samples one token. It
+extends the prompt with that token and uses a second prefill to cache the
+complete `L`-token prefix. The subsequent request extends both real generated
+IDs with a suffix. The harness checks the exact token prefix and requires
+admission to hit `L` cached tokens, including the first generated token.
+The JSON records the hit and the number of log segments and tokens replayed.
 
 - **Prefill** clocks a full cold forward of `L` new tokens at batch size 1.
-- **Decode** clocks one full forward at `--decode-bs` with `L` cached tokens
-  and one new token per row. Setup prefills supply the actual sampled inputs.
 - **ParallelConstructionKernel** clocks one call to `restore_log_state_chains`
   on the verified recovery chain, followed by one `copy_states` call into a
   second work slot. Both work slots are reserved during setup. The interval
   includes descriptor inputs passed by those
   wrappers. Hit materialization is disabled to preserve the measured chain.
 
-CUDA events enclose eager Engine forwards (including greedy sampling and output
+CUDA events enclose eager Engine prefills (including greedy sampling and output
 copy) or the two construction calls. Admission, batch preparation, request
 finalization, and JIT warmup are outside the reported samples. Each TP sample
 uses the maximum rank latency. `kernel_microbench.json` contains raw samples,
@@ -50,39 +49,42 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH=.:python LOGSSMS_PROFILE_SCHEDULER=0 \
 
 ## Step 2 · Concurrent serving overhead
 
-Use a completed [OASST2 multi-turn run](../multiturn_oassat/README.md) with
-LogState, 64 trees, and up to 1,024 output tokens per turn. The client stops
-generation on EOS. Start the server with
-`--scheduling-policy prefill-first` to exclude mixed batches while preserving
-scheduler overlap. Set `LOGSSMS_PROFILE_SCHEDULER=1` before starting the server
-and save the rank JSON alongside the run with the client’s `--save-profile`
-option. The extractor checks that the scheduler recorded zero mixed batches.
-A complete `Scheduler profile:` JSON block in `server.log` also works.
+Run [OASST2 multi-turn serving](../multiturn_oassat/README.md) on 2× A800
+GPUs with TP=2, LogState16, 64 trees, and up to 1,024 output tokens per turn.
+The client stops generation on EOS. The serving script enables mixed scheduling
+with a 128-token mixed prefill budget and an 8,192-token prefill budget. It
+shuts down the server after all requests complete and then extracts the final
+rank profiles.
 
 ```bash
-PYTHONPATH=.:python python -m experiment.multiturn_oassat \
-  --api logssms --base-url http://127.0.0.1:28300 --tokenizer "$MODEL" \
-  --dataset oasst2 --language en --num-trees 64 --seed 0 \
-  --output-len 1024 --max-seq-len 18432 --engine LogState \
-  --out-dir experiment/multiturn_oassat --name logstate-c64 \
-  --save-profile /tmp/oasst2-profile/scheduler.rank0.json
+CUDA_VISIBLE_DEVICES=0,1 bash experiment/microbenchmark/run_serving.sh /path/to/Qwen3.6-27B
 ```
 
-Set `MODEL` to the Qwen3.6-27B checkpoint and use the server's profile path.
+Scheduler profiling is enabled with `LOGSSMS_PROFILE_SCHEDULER=1`.
+The script passes `--profile-flush-interval 0` to write the profile only at
+graceful shutdown. For periodic cumulative snapshots on a separate run, pass
+`--profile-flush-interval N` with a positive number of AR forwards. With no
+flag, the server reads `LOGSSMS_PROFILE_FLUSH_INTERVAL` and defaults to 0.
+Set `LOGSSMS_PROFILE_SCHEDULER_PATH` to save rank JSON files.
+
+To re-extract a completed run, pass the directory containing `report.json`
+and `history.json`. A complete `Scheduler profile:` JSON block in
+`server.log` is also accepted.
 
 ```bash
-RUN_DIR=experiment/multiturn_oassat/logstate-c64
 PYTHONPATH=.:python python -m experiment.microbenchmark.extract_main_exp_overhead \
   --run-dir "$RUN_DIR"
 ```
 
 Set `RUN_DIR` to the completed run directory. The extractor compares each child
 prompt with the exact parent prompt and generated token IDs, and records
-admission hits. It reads CUDA event durations from the retained pure decode and
-pure prefill batches in `engine_forward` on the selected rank. It reports total
-forward, model execution or graph replay, graph input and metadata preparation,
-sampling, and output copy when those stages were recorded. Pure decode totals
-are also grouped by logical batch size, padded size, and graph use.
+admission hits. It reads CUDA event durations from pure decode and pure prefill
+batches in `engine_forward` on the selected rank. The GPU panel shows **Total
+forward**, **Prepare** (graph input copy, attention metadata, and linear
+metadata), and **Graph replay** for pure decode. Prepare and Graph replay use
+graph batches. The JSON also retains the pure prefill total and groups pure
+decode totals by logical batch size, padded size, and graph use. The report
+records the mixed batch count separately.
 
 The total GPU interval begins inside Engine forward, after the scheduler's
 pre-forward stream dependency. It includes forward, sampling, output copy, and
@@ -90,16 +92,13 @@ any contention within that interval. Stage percentiles describe individual
 stage samples and should be read independently. A GPU timeline is needed to
 identify which decode forwards overlapped reconstruction on another stream.
 
-Scheduler samples are matched against measured request tags to omit the client
-warmup. The latest primary-rank snapshot is preferred. `request.*` stages are
-exclusive per request attempt, `schedule.*` stages are exclusive per scheduling
-iteration, and `prepare.*` and `process.*` are host timings per batch.
-Insertion, eviction, merging, and descriptor work currently lack individual
-samples. The JSON lists those percentiles as unavailable and preserves broader
-timings such as allocation and cache preparation. With a missing profiler
-snapshot, `main_exp_overhead.json` still records the prefix audit and leaves
-GPU and CPU timings empty. The mixed batch count is unavailable if the profile
-omits it.
+Scheduler samples are matched against measured request tags to omit client
+warmup. The CPU panel reports **Match request** (match and handle
+initialization per admission attempt), **Allocate and evict** (allocation and
+cache preparation per batch), and **Process output** (AR result handling per
+batch). The extractor adds the component times within each sample before
+computing the percentiles. With a missing profiler snapshot,
+`main_exp_overhead.json` still records the prefix audit.
 
 ## Plot and tables
 

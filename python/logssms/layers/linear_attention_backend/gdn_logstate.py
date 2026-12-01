@@ -195,8 +195,8 @@ class GatedDeltaLogStateBackend(LogStateLinearAttnBackend, BaseGatedDeltaBackend
         pool = get_global_ctx().linear_state
         assert isinstance(pool, MHALogStatePool)
         layer_idx = config.layer_idx
-        query, key, value = conv_decode(
-            mixed_qkv, conv_weight, config, split_qkv=True,
+        conv_decode(
+            mixed_qkv, conv_weight, config, inplace=True,
             read_slots=metadata.conv_read_slots,
             read_granules=metadata.conv_read_granules,
             write_slots=metadata.log_slots,
@@ -204,6 +204,7 @@ class GatedDeltaLogStateBackend(LogStateLinearAttnBackend, BaseGatedDeltaBackend
             work_slots=metadata.work_slots,
             pool=pool,
         )
+        query, key, value = self._split_qkv(mixed_qkv.unsqueeze(1), config)
         output = fused_recurrent_gated_delta_rule_to_logstate(
             query,
             key,

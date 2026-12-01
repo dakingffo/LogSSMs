@@ -412,8 +412,9 @@ def test_gdn_logstate_prefill_and_decode_bf16_log_fp32_state(eager, dims):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("eager", [False, True])
 def test_mamba2_logstate_bf16_log_fp32_state(eager):
-    from logssms.kernel.linear_attention.mamba2 import (
-        mamba2_decode,
+    from logssms.kernel.linear_attention.vendor.fla.mamba2 import (
+        mamba2_decode_to_logstate,
+        mamba2_decode_to_slots,
         mamba2_prefill,
         prepare_mamba2,
     )
@@ -522,7 +523,13 @@ def test_mamba2_logstate_bf16_log_fp32_state(eager):
         dxbc.normal_(std=0.1)
         pos.fill_(step)
         counts.fill_(step % 16)
-        ref_dec = mamba2_decode(dxbc, ddt, A, bias, D, dec_cfg, ref_meta, ref_dec_pool, logstate=False)
-        act_dec = mamba2_decode(dxbc, ddt, A, bias, D, dec_cfg, meta, pool, logstate=True, eager=eager)
+        ref_dec = mamba2_decode_to_slots(
+            dxbc, ddt, A, bias, D, dec_cfg, ref_dec_pool.recurrent_state,
+            ref_meta.read_slots, ref_meta.write_slots,
+        )
+        act_dec = mamba2_decode_to_logstate(
+            dxbc, ddt, A, bias, D, dec_cfg, pool, meta.work_slots, meta.log_slots,
+            meta.token_offsets, meta.replay_counts, eager=eager,
+        )
         torch.testing.assert_close(act_dec.float(), ref_dec.float(), atol=2e-3, rtol=2e-2)
     torch.testing.assert_close(pool.read_states(dec_works, 0), ref_dec_pool.recurrent_state[:, 0], atol=2e-3, rtol=2e-2)

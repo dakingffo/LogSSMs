@@ -121,41 +121,44 @@ def test_logstate_decode_conv_writes_log_and_work_and_replays_graph(fused_input,
         projected = torch.randn(2, 256, device="cuda", dtype=x.dtype)
         projected[:, :192].copy_(x)
         x = projected[:, :192]
+        output_gate = projected[:, 192:].clone()
     weight = torch.randn(192, 1, 4, device="cuda", dtype=x.dtype) * 0.1
     history = torch.randn(2, 192, 3, device="cuda", dtype=x.dtype)
     pool.write_conv(read_slots, read_granules, 1, history)
-    expected = _reference(x, weight, history)
 
     def run():
         return conv_decode(
             x, weight, config, read_slots=read_slots, read_granules=read_granules,
             write_slots=logs, write_granules=granules, work_slots=slots,
-            split_qkv=True, pool=pool,
+            inplace=True, pool=pool,
         )
 
-    q, k, v = run()
-    actual = torch.cat([q.flatten(2), k.flatten(2), v.flatten(2)], dim=-1)[:, 0]
-    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    expected = _reference(x, weight, history)
     shifted = torch.cat([history[:, :, 1:], x[:, :, None]], -1)
+    actual = run()
+    assert actual is x
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(pool.read_conv(logs, granules, 1), shifted, rtol=0, atol=0)
     torch.testing.assert_close(pool.read_conv(slots, zeros, 1), shifted, rtol=0, atol=0)
+    if fused_input:
+        torch.testing.assert_close(projected[:, 192:], output_gate, rtol=0, atol=0)
 
     # Use a changed input on replay to detect stale captured QKV or frame addresses.
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         graph_output = run()
     x.copy_(torch.randn_like(x))
+    expected_replay = _reference(x, weight, history)
+    shifted = torch.cat([history[:, :, 1:], x[:, :, None]], -1)
     pool.write_conv(read_slots, read_granules, 1, history)
     graph.replay()
     torch.cuda.synchronize()
-    expected_replay = _reference(x, weight, history)
-    actual_replay = torch.cat(
-        [tensor.flatten(2) for tensor in graph_output], dim=-1
-    )[:, 0]
-    torch.testing.assert_close(actual_replay, expected_replay, rtol=2e-2, atol=2e-2)
-    shifted = torch.cat([history[:, :, 1:], x[:, :, None]], -1)
+    assert graph_output is x
+    torch.testing.assert_close(graph_output, expected_replay, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(pool.read_conv(logs, granules, 1), shifted, rtol=0, atol=0)
     torch.testing.assert_close(pool.read_conv(slots, zeros, 1), shifted, rtol=0, atol=0)
+    if fused_input:
+        torch.testing.assert_close(projected[:, 192:], output_gate, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

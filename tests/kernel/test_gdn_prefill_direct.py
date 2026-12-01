@@ -29,7 +29,9 @@ def _pool(granularity, dim, dtype, head_ratio=1, num_layers=2):
 
 @pytest.mark.parametrize("algorithm", ["gdn", "mamba2"])
 def test_prefill_layer_and_metadata_alignment_reuse_kernel(algorithm):
-    from logssms.kernel.linear_attention.mamba2 import mamba2_prefill, _mamba2_prefill_state_kernel
+    from logssms.kernel.linear_attention.vendor.fla.mamba2.chunk import (
+        mamba2_prefill, _mamba2_prefill_state_kernel,
+    )
     from logssms.kernel.linear_attention.vendor.fla.chunk_delta_h import (
         chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
     )

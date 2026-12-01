@@ -11,6 +11,9 @@ from statistics import median, quantiles
 
 DEFAULT_OUT = Path("experiment/microbenchmark/results")
 PHASES = ("prefill", "decode", "mixed", "verify")
+DECODE_PREPARE_STAGES = (
+    "graph_copy_inputs", "graph_attention_metadata", "graph_linear_metadata",
+)
 
 
 def warn(message: str) -> None:
@@ -91,29 +94,42 @@ def measured_batch(sample: dict, tags: set[str]) -> bool:
     return bool(request_tags) and all(tag in tags for tag in request_tags)
 
 
+def valid_time(value) -> bool:
+    return isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+
+
+def combined_time(stages: dict, names: tuple[str, ...], *, allow_partial: bool = False) -> float | None:
+    values = [stages[name] for name in names if name in stages]
+    if not values or (not allow_partial and len(values) != len(names)):
+        return None
+    return sum(values) if all(valid_time(value) for value in values) else None
+
+
 def forward_gpu_stats(profile: dict, tags: set[str]) -> tuple[dict, list[dict]]:
     samples = defaultdict(list)
     decode_groups = defaultdict(list)
     forward = profile.get("engine_forward", {})
-
-    def add(key: str, elapsed) -> bool:
-        if not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or elapsed < 0:
-            return False
-        samples[key].append(elapsed)
-        return True
 
     for phase in ("prefill", "decode"):
         for sample in forward.get(f"{phase}_batches", []):
             if sample.get("phase") != phase or not measured_batch(sample, tags):
                 continue
             total = sample.get("gpu_total_ms")
-            if not add(f"{phase}.total", total):
+            if not valid_time(total):
                 continue
-            for name, elapsed in sample.get("gpu_stages_ms", {}).items():
-                add(f"{phase}.{name}", elapsed)
+            samples[f"{phase}.total"].append(total)
             if phase == "decode":
-                key = (sample["batch_size"], sample["padded_size"], bool(sample.get("graph_used")))
+                graph_used = bool(sample.get("graph_used"))
+                key = (sample["batch_size"], sample["padded_size"], graph_used)
                 decode_groups[key].append(total)
+                if graph_used:
+                    stages = sample.get("gpu_stages_ms", {})
+                    prepare = combined_time(stages, DECODE_PREPARE_STAGES)
+                    if prepare is not None:
+                        samples["decode.prepare"].append(prepare)
+                    replay = stages.get("graph_replay")
+                    if valid_time(replay):
+                        samples["decode.graph_replay"].append(replay)
     return (
         {name: percentiles(values) for name, values in sorted(samples.items())},
         [dict(batch_size=size, padded_size=padded, graph_used=graph, **percentiles(values))
@@ -161,33 +177,32 @@ def scheduler_profile(run_dir: Path, report: dict) -> tuple[dict | None, str | N
 def cpu_stats(profile: dict, tags: set[str]) -> dict:
     samples = defaultdict(list)
 
-    def add(scope: str, stages: dict) -> None:
-        for name, elapsed in stages.items():
-            if isinstance(elapsed, (int, float)) and math.isfinite(elapsed) and elapsed >= 0:
-                samples[f"{scope}.{name}"].append(1000 * elapsed)
+    def add(key: str, elapsed) -> None:
+        if valid_time(elapsed):
+            samples[key].append(1000 * elapsed)
 
     def add_requests(detail: dict) -> None:
         for req in detail.get("requests", []):
             if req.get("tag") in tags:
-                add("request", req.get("exclusive_stages_ms", {}))
+                add("request.match", combined_time(
+                    req.get("exclusive_stages_ms", {}), ("match_req", "init_with_handle"),
+                    allow_partial=True,
+                ))
 
     schedule = profile["schedule_profile"]
     for detail in schedule.get("no_batch_samples", []):
         add_requests(detail)
     for phase in PHASES:
         for sample in profile.get(f"{phase}_prepare_batches", []):
-            detail = sample.get("schedule_detail", {})
-            add_requests(detail)
-            if measured_batch(sample, tags):
-                add("schedule", detail.get("exclusive_stages_ms", {}))
+            add_requests(sample.get("schedule_detail", {}))
         for sample in profile.get(f"{phase}_process_batches", []):
             if measured_batch(sample, tags):
-                add("process", {key.removesuffix("_ms"): sample[key]
-                                for key in ("ar_process_ms", "send_result_ms", "release_ms")
-                                if key in sample})
+                add("process.output", sample.get("ar_process_ms"))
         for sample in profile.get("engine_prepare", {}).get(f"{phase}_batches", []):
             if measured_batch(sample, tags):
-                add("prepare", sample.get("cpu_stages_ms", {}))
+                add("prepare.allocate_and_evict", combined_time(
+                    sample.get("cpu_stages_ms", {}), ("allocate", "cache_prepare"),
+                ))
     return {name: percentiles(values) for name, values in sorted(samples.items())}
 
 
@@ -206,11 +221,6 @@ def extract(run_dir: Path) -> dict:
     mixed_batches = None
     if profile is not None:
         mixed_batches = profile.get("phases", {}).get("mixed", {}).get("batches")
-    if mixed_batches:
-        raise ValueError(
-            f"{source} recorded {mixed_batches} mixed batches. "
-            "Run this measurement with --scheduling-policy prefill-first."
-        )
     if mixed_batches is None:
         warn("Run-level mixed batch count is unavailable. GPU extraction uses pure phases only.")
     gpu, decode_groups, cpu = {}, [], {}
@@ -226,13 +236,6 @@ def extract(run_dir: Path) -> dict:
             warn(f"{source} dropped older scheduler samples; CPU percentiles use retained samples only.")
         if any(phase.get("dropped_samples") for phase in profile.get("engine_forward", {}).get("phases", {}).values()):
             warn(f"{source} dropped older engine forward samples; GPU percentiles use retained samples only.")
-
-    missing_stages = [
-        name for name in ("insert", "evict", "merge", "descriptor")
-        if not any(stage.rsplit(".", 1)[-1].startswith(name) for stage in cpu)
-    ]
-    if profile is not None and missing_stages:
-        warn(f"No separate per-sample timing for {', '.join(missing_stages)} in {source}.")
 
     manifest_path = run_dir / "manifest.json"
     manifest = load_json(manifest_path) if manifest_path.is_file() else {}
@@ -258,10 +261,10 @@ def extract(run_dir: Path) -> dict:
         "forward_gpu_ms": gpu,
         "decode_forward_by_batch": decode_groups,
         "scheduler_cpu_us": cpu,
-        "unavailable_scheduler_stages": missing_stages,
         "scheduler_profile": {
             "source": source,
             "tp_rank": profile.get("tp_rank") if profile is not None else None,
+            "flush_interval": profile.get("profile_flush_interval") if profile is not None else None,
             "dropped_batch_samples": profile.get("dropped_batch_samples", {}) if profile is not None else {},
         },
     }

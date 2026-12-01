@@ -18,7 +18,7 @@ from transformers import AutoTokenizer
 from logssms.cache.logstate.frame_pool import MHALogStatePool
 from logssms.kernel import prepare_gdn
 from logssms.kernel.linear_attention.logstate import restore_log_state_chains
-from logssms.kernel.linear_attention.mamba2 import mamba2_prefill, prepare_mamba2
+from logssms.kernel.linear_attention.vendor.fla.mamba2 import mamba2_prefill, prepare_mamba2
 from logssms.kernel.linear_attention.packed_conv import packed_causal_conv1d
 from logssms.kernel.linear_attention.vendor.fla import (
     ChunkLogIO,

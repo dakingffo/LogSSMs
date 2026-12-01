@@ -17,6 +17,7 @@ from ...replay import reconstruct_tile
 def _gdn_replay_kernel(
     query, key, value, gate, beta, A_log, dt_bias, storage, output,
     work_slots, log_slots, token_offsets, replay_counts, payload_frames, decay_frames,
+    Q_BATCH_STRIDE: tl.constexpr, K_BATCH_STRIDE: tl.constexpr, V_BATCH_STRIDE: tl.constexpr,
     GATE_BATCH_STRIDE: tl.constexpr, GATE_HEAD_STRIDE: tl.constexpr,
     BETA_BATCH_STRIDE: tl.constexpr, BETA_HEAD_STRIDE: tl.constexpr,
     NUM_K_HEADS: tl.constexpr, NUM_V_HEADS: tl.constexpr,
@@ -80,8 +81,8 @@ def _gdn_replay_kernel(
         logged_values.to(tl.float32) * suffix_decay[:, None]
     ).to(query.dtype.element_ty)
 
-    q_ptr = query + (batch_idx * NUM_K_HEADS + key_head) * HEAD_K_DIM
-    k_ptr = key + (batch_idx * NUM_K_HEADS + key_head) * HEAD_K_DIM
+    q_ptr = query + batch_idx * Q_BATCH_STRIDE + key_head * HEAD_K_DIM
+    k_ptr = key + batch_idx * K_BATCH_STRIDE + key_head * HEAD_K_DIM
     full_k = tl.arange(0, FULL_K)
     q_full = tl.load(q_ptr + full_k, mask=full_k < HEAD_K_DIM, other=0.0).to(tl.float32)
     k_full = tl.load(k_ptr + full_k, mask=full_k < HEAD_K_DIM, other=0.0).to(tl.float32)
@@ -118,7 +119,8 @@ def _gdn_replay_kernel(
         )
         tl.store(key_destination, k_full * k_norm, mask=full_k < HEAD_K_DIM)
 
-    v = tl.load(value + batch_head * HEAD_V_DIM + v_offset, mask=v_mask, other=0.0).to(tl.float32)
+    v_ptr = value + batch_idx * V_BATCH_STRIDE + value_head * HEAD_V_DIM
+    v = tl.load(v_ptr + v_offset, mask=v_mask, other=0.0).to(tl.float32)
     delta = (v - state_k * decay) * beta_value
     result = state_q * decay + delta * kq
     tl.store(output + batch_head * HEAD_V_DIM + v_offset, result, mask=v_mask)

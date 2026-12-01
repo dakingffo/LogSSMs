@@ -87,6 +87,7 @@ def test_every_partition_replays_live_lengths_without_changing_other_states(gran
         for partition in partitions:
             capacity = sum(partition)
             inputs = {k:v[:capacity+1] for k,v in full_inputs.items()}
+            graph_inputs = {name: tensor.clone() for name, tensor in inputs.items()}
             captured = batch(partition, capacity)
             captured.mixed_parts[0].prefill_token_capacity = capacity
             backend.prepare_metadata(captured.mixed_parts[0])
@@ -95,11 +96,11 @@ def test_every_partition_replays_live_lengths_without_changing_other_states(gran
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                backend.forward_mixed(captured,inputs,**kwargs)
+                backend.forward_mixed(captured,graph_inputs,**kwargs)
             torch.cuda.current_stream().wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                output = backend.forward_mixed(captured,inputs,**kwargs)
+                output = backend.forward_mixed(captured,graph_inputs,**kwargs)
             live_lengths = (partition, [1]*len(partition), [max(1,n-1-i) for i,n in enumerate(partition)])
             if len(partition) > 1:
                 live_lengths += (partition[:-1],)
@@ -110,13 +111,15 @@ def test_every_partition_replays_live_lengths_without_changing_other_states(gran
                 reset()
                 expected = torch.cat((
                     backend.forward(**{k:v[:total] for k,v in inputs.items()},batch=p,**kwargs),
-                    backend.forward(**{k:v[capacity:] for k,v in inputs.items()},batch=d,**kwargs),
+                    backend.forward(**{k:v[capacity:].clone() for k,v in inputs.items()},batch=d,**kwargs),
                 )).clone()
                 states = tuple(t.clone() for t in buffers)
                 p.prefill_token_capacity = capacity
                 backend.prepare_metadata(p)
                 fresh = prepare_mixed_linear_metadata(p, d, capacity, len(partition))
                 copy_plan.copy(fresh)
+                for name, tensor in graph_inputs.items():
+                    tensor.copy_(inputs[name])
                 reset()
                 graph.replay()
                 torch.cuda.synchronize()

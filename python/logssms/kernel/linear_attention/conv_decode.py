@@ -30,7 +30,8 @@ def _conv_decode_kernel(
     STATE_SLOT_STRIDE: tl.constexpr, STATE_LAYER_STRIDE: tl.constexpr, LAYER,
     READ_STRIDE: tl.constexpr, WRITE_STRIDE: tl.constexpr,
     FRAME_ELEMS: tl.constexpr, NUM_GRANULES: tl.constexpr, CONV_FRAMES: tl.constexpr,
-    HAS_BIAS: tl.constexpr, SPLIT_QKV: tl.constexpr, ROUND_CONV: tl.constexpr,
+    HAS_BIAS: tl.constexpr, SPLIT_QKV: tl.constexpr, INPLACE: tl.constexpr,
+    ROUND_CONV: tl.constexpr,
     LOGSTATE: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_S: tl.constexpr,
     END0: tl.constexpr, END1: tl.constexpr,
     SCALE0: tl.constexpr, SCALE1: tl.constexpr, SCALE2: tl.constexpr,
@@ -285,6 +286,8 @@ def _conv_decode_kernel(
                      mask_1d & (ch >= KEY_DIM) & (ch < 2 * KEY_DIM))
             tl.store(V + b * (C - 2 * KEY_DIM) + ch - 2 * KEY_DIM, acc,
                      mask_1d & (ch >= 2 * KEY_DIM))
+        elif INPLACE:
+            tl.store(x_base, acc, mask_1d)
         else:
             tl.store(Q + b * C + ch, acc, mask_1d)
 
@@ -297,6 +300,7 @@ def conv_decode(
     *,
     bias: torch.Tensor | None = None,
     split_qkv: bool = False,
+    inplace: bool = False,
     round_conv: bool = False,
     read_slots: torch.Tensor,
     write_slots: torch.Tensor,
@@ -312,6 +316,7 @@ def conv_decode(
     assert 1 <= config.state_len <= 5
     bs, channels = mixed_qkv.shape
     assert channels == config.conv_dim
+    assert not inplace or (not split_qkv and mixed_qkv.stride(1) == 1)
     if split_qkv:
         q = torch.empty((bs, 1, config.num_k_heads, config.head_k_dim),
                         dtype=mixed_qkv.dtype, device=mixed_qkv.device)
@@ -319,7 +324,9 @@ def conv_decode(
         v = torch.empty((bs, 1, config.num_v_heads, config.head_v_dim),
                         dtype=mixed_qkv.dtype, device=mixed_qkv.device)
     else:
-        q = torch.empty((bs, channels), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
+        q = mixed_qkv if inplace else torch.empty(
+            (bs, channels), dtype=mixed_qkv.dtype, device=mixed_qkv.device,
+        )
         k = v = q
     logstate = pool is not None
     if logstate:
@@ -345,7 +352,8 @@ def conv_decode(
         slot_stride, layer_stride, config.layer_idx,
         read_slots.stride(0), write_slots.stride(0), frame_elems, num_granules,
         pool.allocator.conv_frames if logstate else 1,
-        bias is not None, split_qkv, round_conv, logstate, 256, triton.next_power_of_2(config.state_len),
+        bias is not None, split_qkv, inplace, round_conv, logstate, 256,
+        triton.next_power_of_2(config.state_len),
         *_conv_input_scale_args(channels, input_boundaries, input_scales),
         num_warps=4,
     )

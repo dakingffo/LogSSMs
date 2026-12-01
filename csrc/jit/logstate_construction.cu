@@ -155,6 +155,13 @@ public:
     const auto macro_tiles = div_ceil(head_k_dim, std::size_t{64})
                            * div_ceil(head_v_dim, std::size_t{64});
     const auto blocks = num_tasks * num_layers * num_heads * macro_tiles;
+    if constexpr (page_size == 16 && granularity == 16 && head_k_dim == 128 && head_v_dim == 128) {
+      if (log_dtype_code == 1 && state_dtype_code == 2 && num_segments >= 8 * num_tasks) {
+        host::LaunchKernel(blocks, 128, views.device)(
+          log_state_kernel<__nv_bfloat16, float, head_k_dim, head_v_dim, true>, params);
+        return;
+      }
+    }
     if (log_dtype_code == 1) {
       launch_restore<__nv_bfloat16>(blocks, views.device, params, state_dtype_code);
     } else {

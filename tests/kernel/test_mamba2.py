@@ -1,12 +1,11 @@
 import pytest
 import torch
 import torch.nn.functional as F
-from types import SimpleNamespace
 
 from logssms.cache.radix.state_pool import LinearStatePool
 from logssms.cache.logstate.frame_pool import MHALogStatePool
-from logssms.kernel.linear_attention.mamba2 import (
-    prepare_mamba2, mamba2_prefill, mamba2_decode,
+from logssms.kernel.linear_attention.vendor.fla.mamba2 import (
+    prepare_mamba2, mamba2_prefill, mamba2_decode_to_logstate, mamba2_decode_to_slots,
 )
 from logssms.kernel.linear_attention.conv_decode import conv_decode
 from logssms.layers.mamba2 import Mamba2Config
@@ -97,17 +96,18 @@ def test_mamba2_logstate_replay_and_graph_match_standard(eager, batch_size, stat
     bases = torch.tensor(reservation[2][batch_size:], device="cuda", dtype=torch.int32)
     zeros = torch.zeros(batch_size, device="cuda", dtype=torch.int32)
     pos, counts = zeros.clone(), zeros.clone()
-    metadata = SimpleNamespace(
-        work_slots=work, log_slots=log_slots, token_offsets=pos, replay_counts=counts,
-    )
     initial = torch.randn(batch_size, 4, state_dim, 64, device="cuda", dtype=pool.dtype) * 0.05
     pool.write_states(work, 0, initial)
     pool.write_states(bases, 0, initial)
-    xbc = torch.randn(batch_size, config.conv_dim, device="cuda", dtype=pool.dtype) * 0.1
+    projected = torch.empty(batch_size, config.value_dim + config.conv_dim + config.num_heads,
+                            device="cuda", dtype=pool.dtype)
+    xbc = projected[:, config.value_dim:config.value_dim + config.conv_dim].normal_(std=0.1)
     dt = torch.randn(batch_size, 4, device="cuda", dtype=pool.dtype) - 2
     A, bias, D = (torch.randn(4, device="cuda") * 0.1 for _ in range(3))
     def forward():
-        return mamba2_decode(xbc, dt, A, bias, D, config, metadata, pool, logstate=True, eager=eager)
+        return mamba2_decode_to_logstate(
+            xbc, dt, A, bias, D, config, pool, work, log_slots, pos, counts, eager=eager,
+        )
     forward()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -148,11 +148,12 @@ def test_mamba2_decode_uses_different_read_and_write_slots():
     original = pool.recurrent_state.clone()
     read = torch.tensor([0, 1], device="cuda", dtype=torch.int64)
     write = torch.tensor([2, 3], device="cuda", dtype=torch.int64)
-    metadata = SimpleNamespace(read_slots=read, write_slots=write)
     xbc = torch.randn(2, config.conv_dim, device="cuda", dtype=pool.dtype) * 0.1
     dt = torch.randn(2, 4, device="cuda", dtype=pool.dtype) - 2
     A, bias, D = (torch.randn(4, device="cuda") * 0.1 for _ in range(3))
-    actual = mamba2_decode(xbc, dt, A, bias, D, config, metadata, pool, logstate=False)
+    actual = mamba2_decode_to_slots(
+        xbc, dt, A, bias, D, config, pool.recurrent_state, read, write,
+    )
     for req in range(2):
         expected, states = reference(xbc[req:req+1], dt[req:req+1], A, bias, D, config, original[req, 0])
         torch.testing.assert_close(actual[req].float(), expected[0], atol=2e-3, rtol=2e-2)
@@ -166,7 +167,6 @@ def test_mamba2_conv_decode_bias_and_snapshot():
     pool.conv_state.normal_(std=0.1)
     read = torch.tensor([0, 1], device="cuda", dtype=torch.int64)
     write = torch.tensor([2, 3], device="cuda", dtype=torch.int64)
-    metadata = SimpleNamespace(read_slots=read, write_slots=write)
     x = torch.randn(2, config.conv_dim, device="cuda", dtype=pool.dtype)
     weight = torch.randn(config.conv_dim, 1, 4, device="cuda", dtype=pool.dtype) * 0.1
     bias = torch.randn(config.conv_dim, device="cuda", dtype=pool.dtype) * 0.1

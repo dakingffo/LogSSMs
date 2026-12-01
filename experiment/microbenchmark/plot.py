@@ -9,26 +9,17 @@ from pathlib import Path
 DEFAULT_OUT = Path("experiment/microbenchmark/results")
 SERIES = (
     ("prefill", "Prefill", "#28638c"),
-    ("decode", "Decode", "#c96627"),
     ("parallel_construction", "ParallelConstructionKernel", "#287d66"),
 )
 CPU_PANEL = {
-    "request.match_req": "Match",
-    "request.init_with_handle": "Init with handle",
-    "prepare.allocate": "Allocate",
-    "prepare.cache_prepare": "Cache prepare",
-    "process.ar_process": "AR process",
-    "process.release": "Release",
+    "request.match": "Match request",
+    "prepare.allocate_and_evict": "Allocate and evict",
+    "process.output": "Process output",
 }
 GPU_PANEL = {
     "decode.total": "Total forward",
-    "decode.graph_copy_inputs": "Graph input copy",
-    "decode.graph_attention_metadata": "Attention metadata",
-    "decode.graph_linear_metadata": "Linear metadata",
+    "decode.prepare": "Prepare",
     "decode.graph_replay": "Graph replay",
-    "decode.model": "Eager model",
-    "decode.sampling": "Sampling",
-    "decode.output_copy": "Output copy",
 }
 
 
@@ -76,13 +67,16 @@ def write_tables(out_dir: Path, results: list[dict], overhead: dict | None) -> N
     markdown, latex = tabular(columns, rows)
     if overhead is not None:
         serving_rows = []
-        for items, unit in ((overhead["forward_gpu_ms"], "ms"), (overhead["scheduler_cpu_us"], "µs")):
-            for key, entry in items.items():
-                serving_rows.append([key, unit, str(entry["count"])] +
-                                    [number(entry[f"p{tail}"]) for tail in (50, 95, 99)])
-        serving_rows.extend(
-            [stage, "µs", "0", "—", "—", "—"] for stage in overhead["unavailable_scheduler_stages"]
+        panels = (
+            (GPU_PANEL, overhead["forward_gpu_ms"], "ms"),
+            (CPU_PANEL, overhead["scheduler_cpu_us"], "µs"),
         )
+        for labels, items, unit in panels:
+            for key, label in labels.items():
+                if key in items:
+                    entry = items[key]
+                    serving_rows.append([label, unit, str(entry["count"])] +
+                                        [number(entry[f"p{tail}"]) for tail in (50, 95, 99)])
         extra_md, extra_tex = tabular(["Stage", "Unit", "Samples", "P50", "P95", "P99"], serving_rows)
         heading = f'Serving run with concurrency {overhead["concurrency"]}'
         reuse = overhead["prefix_reuse"]
@@ -93,29 +87,32 @@ def write_tables(out_dir: Path, results: list[dict], overhead: dict | None) -> N
             note = "Prefix reuse unverified."
         if overhead.get("mixed_batches") is None:
             note += " Mixed batch count unverified."
+        elif overhead["mixed_batches"]:
+            note += f' Pure-phase GPU timings exclude {overhead["mixed_batches"]:,} mixed batches recorded by the server.'
         markdown += f"\n\n### {heading}\n\n{note}\n\n" + extra_md
         latex += f"\n\n% {heading}\n% {note}\n" + extra_tex
     for extension, content in (("md", markdown), ("tex", latex)):
         (out_dir / f"microbenchmark_table.{extension}").write_text(content + "\n", encoding="utf-8")
 
 
-def plot_kernel(axis, results: list[dict], decode_bs: int) -> None:
-    width = 0.25
+def plot_kernel(axis, results: list[dict]) -> None:
+    width = 0.30
     values = [row[key]["p50_ms"] for row in results for key, _, _ in SERIES]
     if any(not math.isfinite(value) or value <= 0 for value in values):
         raise ValueError("Kernel medians must be finite and positive for the log-scale plot")
     bottom = min(values) / 1.8
-    for offset, (key, label, color) in enumerate(SERIES, start=-1):
+    for index, (key, label, color) in enumerate(SERIES):
+        offset = index - (len(SERIES) - 1) / 2
         heights = [row[key]["p50_ms"] for row in results]
         bars = axis.bar(
             [i + offset * width for i in range(len(results))],
             [value - bottom for value in heights], width * 0.9, bottom=bottom, color=color,
-            label=f"{label} (BS {decode_bs})" if key == "decode" else label,
+            label=label,
         )
         axis.bar_label(bars, labels=[number(value) for value in heights], padding=3, fontsize=8)
     axis.set(yscale="log", ylim=(bottom, max(values) * 2.1), ylabel="P50 latency (ms)", xlabel="Context length")
     axis.set_xticks(range(len(results)), [context_label(row["context_length"]) for row in results])
-    axis.legend(ncols=3, loc="lower center", bbox_to_anchor=(0.5, 1))
+    axis.legend(ncols=len(SERIES), loc="lower center", bbox_to_anchor=(0.5, 1))
 
 
 def plot_stage_times(axis, samples: dict, labels: dict) -> None:
@@ -174,7 +171,7 @@ def render(out_dir: Path, kernel: dict, overhead: dict | None) -> None:
             cpu_axis.grid(axis="x")
             plot_serving(decode_axis, cpu_axis, overhead)
         axis.grid(axis="y")
-        plot_kernel(axis, results, kernel["decode_bs"])
+        plot_kernel(axis, results)
         for extension in ("pdf", "png"):
             figure.savefig(out_dir / f"microbenchmark.{extension}", dpi=300)
         plt.close(figure)

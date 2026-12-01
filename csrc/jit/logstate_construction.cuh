@@ -294,7 +294,7 @@ __device__ void write_state_tiles(
   }
 }
 
-template <typename LogT, typename StateT, int kHeadKDim, int kHeadVDim>
+template <typename LogT, typename StateT, int kHeadKDim, int kHeadVDim, bool kPrefetchNextSegment = false>
 __global__ __launch_bounds__(128)
 void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
   using namespace nvcuda;
@@ -385,7 +385,10 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
     }
   }
   __syncthreads();
-  for (int segment = params.task_log_offsets[task]; segment < params.task_log_offsets[task + 1]; ++segment) {
+  const int end_segment = params.task_log_offsets[task + 1];
+  int next_buffer = 0;
+  int prefetched_segment = -1;
+  for (int segment = params.task_log_offsets[task]; segment < end_segment; ++segment) {
     const int slot = params.log_slots[segment], begin = params.log_begins[segment];
     const int length = params.log_ends[segment] - begin;
     if (threadIdx.x == 0) {
@@ -409,14 +412,14 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
         }
       }
     }
-    if (length > 0) {
+    if (length > 0 && (!kPrefetchNextSegment || segment != prefetched_segment)) {
       prefetch_log_chunk<LogT, kHeadKDim, kHeadVDim, kTileK, kTileV, kChunk>(
         params, slot, layer, head, begin, 0, length, k_begin, v_begin,
-        scratch.log.key[0], scratch.log.value[0]
+        scratch.log.key[next_buffer], scratch.log.value[next_buffer]
       );
     }
     for (int chunk = 0; chunk < length; chunk += kChunk) {
-      const int buffer = chunk / kChunk % kBuffers;
+      const int buffer = kPrefetchNextSegment ? next_buffer : chunk / kChunk % kBuffers;
       asm volatile("cp.async.wait_group 0;" ::: "memory");
       __syncthreads();
       if (chunk + kChunk < length) {
@@ -424,6 +427,20 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
           params, slot, layer, head, begin, chunk + kChunk, length, k_begin, v_begin,
           scratch.log.key[1 - buffer], scratch.log.value[1 - buffer]
         );
+      } else if constexpr (kPrefetchNextSegment) {
+        int next = segment + 1;
+        while (next < end_segment && params.log_ends[next] == params.log_begins[next]) {
+          ++next;
+        }
+        if (next < end_segment) {
+          const int next_begin = params.log_begins[next];
+          const int next_length = params.log_ends[next] - next_begin;
+          prefetch_log_chunk<LogT, kHeadKDim, kHeadVDim, kTileK, kTileV, kChunk>(
+            params, params.log_slots[next], layer, head, next_begin, 0, next_length,
+            k_begin, v_begin, scratch.log.key[1 - buffer], scratch.log.value[1 - buffer]
+          );
+          prefetched_segment = next;
+        }
       }
       for (int index = threadIdx.x; index < kChunk * kTileV; index += blockDim.x) {
         const int token = chunk + index / kTileV;
@@ -431,6 +448,9 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
           ? to_float(scratch.log.value[buffer][index]) * suffix[token] : 0.f);
       }
       __syncthreads();
+      if constexpr (kPrefetchNextSegment) {
+        next_buffer = 1 - buffer;
+      }
 #pragma unroll
       for (int sub = 0; sub < kChunk; sub += 16) {
 #pragma unroll

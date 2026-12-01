@@ -1,4 +1,4 @@
-"""Measure isolated full-model forwards and recurrent-state construction."""
+"""Measure isolated full-model prefills and recurrent-state construction."""
 from __future__ import annotations
 
 import argparse
@@ -22,7 +22,7 @@ from logssms.scheduler.table import TableManager
 from logssms.utils import load_model_config
 
 DEFAULT_OUT = Path("experiment/microbenchmark/results")
-METRICS = ("prefill", "decode", "parallel_construction")
+METRICS = ("prefill", "parallel_construction")
 
 
 @dataclass(frozen=True)
@@ -59,12 +59,10 @@ class Workload:
         ids[0] = self.uid
         return ids
 
-    def admit(self, ids: torch.Tensor, output_len: int, active: list[Request]) -> Request:
-        pending = PendingRequest(self.uid, ids, SamplingParams(max_tokens=output_len, ignore_eos=True))
+    def admit(self, ids: torch.Tensor) -> Request:
+        pending = PendingRequest(self.uid, ids, SamplingParams(max_tokens=1, ignore_eos=True))
         self.uid += 1
-        admission = self.cache.begin_prefill_admission(
-            tuple((req, req.remain_len) for req in active), (),
-        )
+        admission = self.cache.begin_prefill_admission((), ())
         adder = PrefillAdder(len(ids), self.cache, self.table, admission)
         req = adder.try_add_one(pending)
         if req is None:
@@ -84,7 +82,8 @@ class Workload:
         end.synchronize()
         return result, start.elapsed_time(end)
 
-    def forward(self, batch: Batch, *, measure: bool = False) -> float | None:
+    def prefill(self, req: Request, *, measure: bool = False) -> float | None:
+        batch = Batch([req], "prefill")
         inputs = self.engine.prepare_batch(batch, self.cache)
         batch.input_ids = self.table.token_pool[inputs.input_tuple]
         if measure:
@@ -94,28 +93,24 @@ class Workload:
             elapsed = None
         self.prefill_manager.advance_for_next_schedule(self.engine.ctx, inputs, output)
         output.copy_done_event.synchronize()
-        for i, req in enumerate(batch.reqs):
-            req.complete_n(1)
-            req.append_host(output.next_tokens_cpu[i:i + 1])
-            if batch.is_prefill or not req.can_decode:
-                self.cache.cache_req(req, finished=not req.can_decode)
-            if not req.can_decode:
-                self.table.free(req.table_idx)
+        req.complete_n(1)
+        req.append_host(output.next_tokens_cpu[:1])
+        self.cache.cache_req(req, finished=True)
+        self.table.free(req.table_idx)
         return elapsed
 
     def construction(self, length: int, warmup: int, iters: int) -> tuple[dict, list[float]]:
-        # Two generated tokens leave the first one in a complete cached granule.
+        # The second prefill admits a full granule containing the first generated ID.
         prompt = self.prompt(length - 1)
-        seed = self.admit(prompt, 2, [])
-        self.forward(Batch([seed], "prefill"))
-        self.forward(Batch([seed], "decode"))
-        history = seed.input_ids
-        ids = torch.cat((history, torch.tensor([1], dtype=torch.int32)))
-        common = next(
-            (i for i, (left, right) in enumerate(zip(history.tolist(), ids.tolist())) if left != right),
-            len(history),
-        )
-        continuation = self.admit(ids, 1, [])
+        seed = self.admit(prompt)
+        self.prefill(seed)
+        extended = self.admit(seed.input_ids)
+        self.prefill(extended)
+        history = extended.input_ids
+        continuation = self.admit(torch.cat((history, torch.tensor([1], dtype=torch.int32))))
+        common = len(history)
+        if not torch.equal(continuation.input_ids[:common], history):
+            raise RuntimeError(f"Continuation changed the generated prefix at {length}")
         cached = continuation.prefix_cached_len
         if common != length + 1 or cached != length or cached <= len(prompt):
             raise RuntimeError(
@@ -149,29 +144,20 @@ class Workload:
             pool.copy_states([work], [destination])
 
         samples = [self.timed(construct)[1] for _ in range(warmup + iters)]
-        self.forward(Batch([continuation], "prefill"))
+        self.prefill(continuation)
         return audit, samples[warmup:]
 
     def run_length(self, length: int, args: argparse.Namespace) -> tuple[dict, list[list[float]]]:
         audit, construction = self.construction(length, args.warmup, args.iters)
-        prefills, decodes = [], []
+        prefills = []
         for _ in range(args.warmup + args.iters):
-            reqs = []
-            for row in range(args.decode_bs):
-                req = self.admit(self.prompt(length), 2, reqs)
-                if req.cached_len != 0:
-                    raise RuntimeError("Expected a cold full-model prefill")
-                elapsed = self.forward(Batch([req], "prefill"), measure=row == 0)
-                if row == 0:
-                    assert elapsed is not None
-                    prefills.append(elapsed)
-                reqs.append(req)
-            if any(req.cached_len != length or req.extend_len != 1 for req in reqs):
-                raise RuntimeError("Invalid decode context or input width")
-            elapsed = self.forward(Batch(reqs, "decode"), measure=True)
+            req = self.admit(self.prompt(length))
+            if req.cached_len != 0:
+                raise RuntimeError("Expected a cold full-model prefill")
+            elapsed = self.prefill(req, measure=True)
             assert elapsed is not None
-            decodes.append(elapsed)
-        return audit, [prefills[args.warmup:], decodes[args.warmup:], construction]
+            prefills.append(elapsed)
+        return audit, [prefills[args.warmup:], construction]
 
 
 def latency_stats(samples: list[float]) -> dict:
@@ -196,7 +182,7 @@ def run_rank(rank: int, args: argparse.Namespace, rendezvous: str) -> None:
         state_cache_dtype=state_dtype,
         cache_type="logstate",
         cache_config=LogStateCacheConfig(enable_hit_materialization=False),
-        max_running_req=args.decode_bs,
+        max_running_req=1,
         max_seq_len_override=max(args.lengths) + 3,
         memory_ratio=args.memory_ratio,
         use_dummy_weight=args.dummy_weight,
@@ -233,7 +219,6 @@ def run_rank(rank: int, args: argparse.Namespace, rendezvous: str) -> None:
                 "state_cache_dtype": str(engine.linear_state.state_dtype).removeprefix("torch."),
                 "granularity": config.page_size,
                 "prefill_bs": 1,
-                "decode_bs": args.decode_bs,
                 "construction_chains": 1,
                 "cuda_graphs": False,
                 "warmup": args.warmup,
@@ -250,7 +235,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--model-path", "--model", required=True)
     parser.add_argument("--tp-size", type=int, choices=(1, 2), default=1)
     parser.add_argument("--lengths", default="1024,2048,4096,8192")
-    parser.add_argument("--decode-bs", type=int, default=1)
     parser.add_argument("--state-cache-dtype", choices=("auto", "float32", "bfloat16", "float16"), default="auto")
     parser.add_argument("--dummy-weight", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--memory-ratio", type=float, default=0.85)
@@ -265,8 +249,8 @@ def main(argv: list[str] | None = None) -> None:
     granularity = LogStateCacheConfig().granularity
     if any(length <= 0 or length % granularity for length in args.lengths):
         parser.error(f"--lengths must be positive multiples of {granularity}")
-    if args.decode_bs < 1 or args.iters < 1 or args.warmup < 0 or not 0 < args.memory_ratio <= 1:
-        parser.error("Require positive decode batch size and iterations, nonnegative warmup, and 0 < memory ratio <= 1")
+    if args.iters < 1 or args.warmup < 0 or not 0 < args.memory_ratio <= 1:
+        parser.error("Require positive iterations, nonnegative warmup, and 0 < memory ratio <= 1")
     if torch.cuda.device_count() < args.tp_size:
         parser.error(f"Need {args.tp_size} visible CUDA device(s)")
 

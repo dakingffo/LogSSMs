@@ -12,7 +12,7 @@ import triton.language as tl
 
 from logssms.cache.logstate.layout import LOG_STATE_REPLAY_WINDOW
 from ...layout import log_pointer, slotted_state_offset, state_pointer
-from ...tuning import decode_config
+from ...tuning import decode_config, gdn_fp32_decode_config
 
 from .op import exp
 
@@ -82,6 +82,9 @@ def _fused_recurrent_gated_delta_kernel(
     REPLAY_WORK: tl.constexpr,
     LAYERS: tl.constexpr = 1,
     GRANULARITY: tl.constexpr = 64,
+    Q_BATCH_STRIDE: tl.constexpr = None,
+    K_BATCH_STRIDE: tl.constexpr = None,
+    V_BATCH_STRIDE: tl.constexpr = None,
 ):
     value_block = tl.program_id(0)
     batch_head = tl.program_id(1)
@@ -176,21 +179,12 @@ def _fused_recurrent_gated_delta_kernel(
     A = tl.load(A_log + value_head).to(tl.float32)
     bias = tl.load(dt_bias + value_head).to(tl.float32)
 
-    query_ptr = (
-        query
-        + (batch_idx * SEQ_LEN * NUM_K_HEADS + key_head) * HEAD_K_DIM
-        + k_offset
-    )
-    key_ptr = (
-        key
-        + (batch_idx * SEQ_LEN * NUM_K_HEADS + key_head) * HEAD_K_DIM
-        + k_offset
-    )
-    value_ptr = (
-        value
-        + (batch_idx * SEQ_LEN * NUM_V_HEADS + value_head) * HEAD_V_DIM
-        + v_offset
-    )
+    q_stride = SEQ_LEN * NUM_K_HEADS * HEAD_K_DIM if Q_BATCH_STRIDE is None else Q_BATCH_STRIDE
+    k_stride = SEQ_LEN * NUM_K_HEADS * HEAD_K_DIM if K_BATCH_STRIDE is None else K_BATCH_STRIDE
+    v_stride = SEQ_LEN * NUM_V_HEADS * HEAD_V_DIM if V_BATCH_STRIDE is None else V_BATCH_STRIDE
+    query_ptr = query + batch_idx * q_stride + key_head * HEAD_K_DIM + k_offset
+    key_ptr = key + batch_idx * k_stride + key_head * HEAD_K_DIM + k_offset
+    value_ptr = value + batch_idx * v_stride + value_head * HEAD_V_DIM + v_offset
     gate_ptr = gate + batch_idx * GATE_BATCH_STRIDE + value_head * GATE_HEAD_STRIDE
     beta_ptr = beta + batch_idx * BETA_BATCH_STRIDE + value_head * BETA_HEAD_STRIDE
     output_ptr = (
@@ -315,12 +309,19 @@ def fused_recurrent_gated_delta_rule_to_logstate(
     assert num_v_heads == pool.layout.num_value_heads
     assert replay_counts.shape == (batch_size,)
     assert pool.frame_bytes % pool.head_payload_bytes == 0
-    output = torch.empty_like(value) if out is None else out
+    output = torch.empty_like(value, memory_format=torch.contiguous_format) if out is None else out
     assert output.shape == value.shape and output.dtype == value.dtype and output.is_contiguous()
+    query, key, value = (
+        tensor if tensor.stride()[-2:] == (tensor.size(-1), 1) else tensor.contiguous()
+        for tensor in (query, key, value)
+    )
     full_k = triton.next_power_of_2(head_k_dim)
+    state_dtype = getattr(pool, "state_dtype", query.dtype)
     tiled = not enable_eager_state and head_k_dim == head_v_dim == 128
     if tiled:
-        block_k, block_v, num_warps, num_stages = decode_config(batch_size)
+        fp32_gdn = state_dtype == torch.float32 and query.dtype == torch.bfloat16 and pool.page_size == 16
+        config = gdn_fp32_decode_config if fp32_gdn else decode_config
+        block_k, block_v, num_warps, num_stages = config(batch_size)
     else:
         block_k = None
         block_v = 8 if head_v_dim < 128 else (16 if batch_size == 1 else 32)
@@ -329,15 +330,15 @@ def fused_recurrent_gated_delta_rule_to_logstate(
     if not enable_eager_state:
         block_v = max(block_v, 16)
     grid = (triton.cdiv(head_v_dim, block_v), batch_size * num_v_heads)
-    state_dtype = getattr(pool, "state_dtype", query.dtype)
     if block_k is not None:
         from .gdn_replay import _gdn_replay_kernel
 
         _gdn_replay_kernel[grid](
-            query.contiguous(), key.contiguous(), value.contiguous(),
+            query, key, value,
             gate, beta, A_log, dt_bias, pool.storage.view(state_dtype), output,
             work_slots, log_slots, token_offsets, replay_counts,
             pool.payload_frame_table, pool.decay_frame_table,
+            Q_BATCH_STRIDE=query.stride(0), K_BATCH_STRIDE=key.stride(0), V_BATCH_STRIDE=value.stride(0),
             GATE_BATCH_STRIDE=gate.stride(0), GATE_HEAD_STRIDE=gate.stride(2),
             BETA_BATCH_STRIDE=beta.stride(0), BETA_HEAD_STRIDE=beta.stride(2),
             NUM_K_HEADS=num_k_heads, NUM_V_HEADS=num_v_heads,
@@ -355,7 +356,7 @@ def fused_recurrent_gated_delta_rule_to_logstate(
         )
         return output
     _fused_recurrent_gated_delta_kernel[grid](
-        query.contiguous(), key.contiguous(), value.contiguous(),
+        query, key, value,
         gate, beta, A_log, dt_bias,
         pool.storage.view(state_dtype), output, None, log_slots, token_offsets, work_slots, None, None,
         pool.payload_frame_table, pool.decay_frame_table, replay_counts,
@@ -366,6 +367,9 @@ def fused_recurrent_gated_delta_rule_to_logstate(
         HEAD_V_DIM=head_v_dim,
         BLOCK_K=full_k,
         BLOCK_V=block_v,
+        Q_BATCH_STRIDE=query.stride(0),
+        K_BATCH_STRIDE=key.stride(0),
+        V_BATCH_STRIDE=value.stride(0),
         DIRECT_STORE=True,
         SLOTTED_STORE=False,
         LAYER=layer,

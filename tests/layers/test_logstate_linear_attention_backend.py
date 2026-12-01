@@ -366,9 +366,8 @@ def test_gemm_replay_matches_eager_window(granularity: int) -> None:
     dtype = torch.bfloat16
     batch_size = 2
     torch.manual_seed(121)
-    query = torch.randn(batch_size, granularity, 2, 128, device=device, dtype=dtype) * 0.2
-    key = torch.randn_like(query) * 0.2
-    value = torch.randn_like(query) * 0.2
+    qkvz = torch.randn(batch_size, granularity, 4, 2, 128, device=device, dtype=dtype) * 0.2
+    query, key, value, _ = qkvz.unbind(dim=2)
     gate = torch.randn(batch_size, granularity, 2, device=device, dtype=dtype) * 0.1
     beta = torch.randn_like(gate) * 0.1
     A_log = torch.full((2,), -3.0, device=device)
@@ -390,9 +389,9 @@ def test_gemm_replay_matches_eager_window(granularity: int) -> None:
         outputs = []
         for step in range(granularity):
             output = fused_recurrent_gated_delta_rule_to_logstate(
-                query[:, step:step + 1].contiguous(),
-                key[:, step:step + 1].contiguous(),
-                value[:, step:step + 1].contiguous(),
+                query[:, step:step + 1],
+                key[:, step:step + 1],
+                value[:, step:step + 1],
                 gate[:, step:step + 1].contiguous(),
                 beta[:, step:step + 1].contiguous(),
                 A_log, dt_bias, pool, work, logs,

@@ -88,6 +88,7 @@ class Scheduler(SchedulerIOMixin):
             self.device, self.cache_manager,
             getattr(self.engine, "linear_attn_backend", None),
             self.engine,
+            flush_interval=config.profile_flush_interval,
         )
         self._last_stall_report = 0.0
         self._deferred_req_frees: list[tuple[ForwardOutput, Request, bool]] = []

@@ -10,12 +10,15 @@ from logssms.engine import EngineConfig
 class SchedulerConfig(EngineConfig):
     max_prefill_tokens: int = 8192
     max_decode_tokens : int | None = None
+    profile_flush_interval: int | None = None
     _unique_suffix    : str  = field(default_factory=lambda: f".pid={os.getpid()}")
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.scheduling_policy == "mixed" and self.mixed_prefill_tokens > self.max_prefill_tokens:
             raise ValueError("mixed_prefill_tokens must be <= max_prefill_tokens")
+        if self.profile_flush_interval is not None and self.profile_flush_interval < 0:
+            raise ValueError("profile_flush_interval must be nonnegative")
 
     @property
     def zmq_backend_addr(self) -> str:

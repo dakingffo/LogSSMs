@@ -5,9 +5,6 @@ from dataclasses import replace
 
 from logssms.core import get_global_ctx
 from logssms.kernel.linear_attention.state_io import ChunkStateIO
-from logssms.kernel.linear_attention.mamba2 import (
-    mamba2_decode, mamba2_prefill, prepare_mamba2,
-)
 from logssms.kernel.linear_attention.conv_decode import conv_decode
 from logssms.kernel.linear_attention.packed_conv import PackedConvStateIO, packed_causal_conv1d
 
@@ -36,6 +33,8 @@ class Mamba2Backend(StandardLinearAttnBackend, BaseMamba2Backend):
 
     def _forward_prefill(self, xbc, dt, conv_weight, conv_bias, A_log, dt_bias, D,
                          config, metadata, pool, out):
+        from logssms.kernel.linear_attention.vendor.fla.mamba2 import mamba2_prefill, prepare_mamba2
+
         indices = metadata.prefill_indices
         slots = metadata.baseline_slots
         live = slots >= 0
@@ -58,12 +57,15 @@ class Mamba2Backend(StandardLinearAttnBackend, BaseMamba2Backend):
 
     def _forward_decode(self, xbc, dt, conv_weight, conv_bias, A_log, dt_bias, D,
                         config, metadata, pool, out):
+        from logssms.kernel.linear_attention.vendor.fla.mamba2 import mamba2_decode_to_slots
+
         convolved = conv_decode(
             xbc, conv_weight, config, bias=conv_bias, round_conv=True,
             read_slots=metadata.read_slots, write_slots=metadata.write_slots,
             standard_state=pool.conv_state,
             input_boundaries=config.conv_boundaries, input_scales=config.conv_scales,
         )
-        return mamba2_decode(
-            convolved, dt, A_log, dt_bias, D, config, metadata, pool, logstate=False, out=out,
+        return mamba2_decode_to_slots(
+            convolved, dt, A_log, dt_bias, D, config, pool.recurrent_state,
+            metadata.read_slots, metadata.write_slots, out=out,
         )

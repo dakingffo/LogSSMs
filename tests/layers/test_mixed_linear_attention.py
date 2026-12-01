@@ -146,12 +146,12 @@ def test_mixed_variable_prefills_preserve_outputs_and_pool(mamba, logstate):
             reset()
             expected = torch.cat((
                 forward(prefill, x[:split], gate[:split], beta[:split]),
-                forward(decode, x[split:split + 1], gate[split:split + 1], beta[split:split + 1]),
+                forward(decode, x[split:split + 1].clone(), gate[split:split + 1], beta[split:split + 1]),
             ))
             expected_buffers = tuple(t.clone() for t in buffers)
             reset()
-            inputs = {"xbc": x[:split + 1], "dt": gate[:split + 1]} if mamba else {
-                "mixed_qkv": x[:split + 1], "gate": gate[:split + 1], "beta": beta[:split + 1],
+            inputs = {"xbc": x[:split + 1].clone(), "dt": gate[:split + 1]} if mamba else {
+                "mixed_qkv": x[:split + 1].clone(), "gate": gate[:split + 1], "beta": beta[:split + 1],
             }
             kwargs = dict(conv_weight=weight, A_log=A, dt_bias=bias, config=config)
             if mamba:

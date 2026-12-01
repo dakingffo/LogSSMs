@@ -107,6 +107,8 @@ class SchedulerProfiler:
         cache_manager: BaseCacheManager,
         linear_backend: BaseLinearAttnBackend | None = None,
         engine       : Engine | None = None,
+        *,
+        flush_interval: int | None = None,
     ) -> None:
         self.enabled = _env_bool("LOGSSMS_PROFILE_SCHEDULER")
         self.device = device
@@ -114,7 +116,7 @@ class SchedulerProfiler:
         self.linear_backend = linear_backend
         self.engine = engine
         self.path = os.getenv("LOGSSMS_PROFILE_SCHEDULER_PATH")
-        self.flush_interval = _env_int("LOGSSMS_PROFILE_FLUSH_INTERVAL")
+        self.flush_interval = _env_int("LOGSSMS_PROFILE_FLUSH_INTERVAL") if flush_interval is None else flush_interval
         self.ar_forward_count = 0
         self.ar_no_batch = 0
         self.last_flushed_forward = 0
@@ -437,6 +439,7 @@ class SchedulerProfiler:
         result = {
             "tp_rank": tp_info.rank,
             "ar_forward_count": self.ar_forward_count,
+            "profile_flush_interval": self.flush_interval,
             "ar_no_batch": self.ar_no_batch,
             "pending_gpu_events": len(self.pending_gpu),
             "phases": {

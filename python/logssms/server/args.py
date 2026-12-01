@@ -176,6 +176,14 @@ def parse_args(args: list[str]) -> ServerArgs:
         help="Prefill priority or prefill requests mixed with decoding requests.",
     )
     parser.add_argument(
+        "--profile-flush-interval",
+        type=int,
+        default=ServerArgs.profile_flush_interval,
+        metavar="AR_STEPS",
+        help="Write a scheduler profile snapshot every N autoregressive forwards. "
+             "Use 0 to write only at shutdown. Defaults to LOGSSMS_PROFILE_FLUSH_INTERVAL, or 0.",
+    )
+    parser.add_argument(
         "--mixed-prefill-tokens",
         type=int,
         default=ServerArgs.mixed_prefill_tokens,
@@ -263,6 +271,8 @@ def parse_args(args: list[str]) -> ServerArgs:
 
 
     kwargs = parser.parse_args(args).__dict__.copy()
+    if kwargs["profile_flush_interval"] is not None and kwargs["profile_flush_interval"] < 0:
+        parser.error("--profile-flush-interval must be nonnegative")
 
     kwargs["cache_config"] = cache_parser.make_config(kwargs)
     alignment = kwargs["cache_config"].prefill_alignment
