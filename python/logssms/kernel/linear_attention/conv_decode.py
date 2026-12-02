@@ -32,9 +32,10 @@ def _conv_decode_kernel(
     FRAME_ELEMS: tl.constexpr, NUM_GRANULES: tl.constexpr, CONV_FRAMES: tl.constexpr,
     HAS_BIAS: tl.constexpr, SPLIT_QKV: tl.constexpr, INPLACE: tl.constexpr,
     ROUND_CONV: tl.constexpr,
-    LOGSTATE: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_S: tl.constexpr,
+    LOGSTATE: tl.constexpr, BLOCK_C: tl.constexpr,
     END0: tl.constexpr, END1: tl.constexpr,
     SCALE0: tl.constexpr, SCALE1: tl.constexpr, SCALE2: tl.constexpr,
+    WRITE_GRANULE_SIZE: tl.constexpr,
 ):
     b = tl.program_id(0)
     ch = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -44,6 +45,8 @@ def _conv_decode_kernel(
     if LOGSTATE:
         read_granule = tl.load(ReadGranules + b)
         write_granule = tl.load(WriteGranules + b)
+        if WRITE_GRANULE_SIZE != 1:
+            write_granule = write_granule // WRITE_GRANULE_SIZE
         work_slot = tl.load(WorkSlots + b)
         state_ptr = tl.cast(Storage, tl.pointer_type(X.dtype.element_ty))
         if CONV_FRAMES == 1:
@@ -63,234 +66,54 @@ def _conv_decode_kernel(
         new_base = slotted_state_offset(write_slot, LAYER, STATE_SLOT_STRIDE, STATE_LAYER_STRIDE)
         work_base = 0
 
-    KERNEL_WIDTH: tl.constexpr = STATE_LEN + 1
-    # STEP 1: READ init_state data
-    conv_states_base = state_ptr + old_base + ch * STATE_LEN
-    mask_w = ch < C
-
-    prior_tokens = conv_states_base
-    if KERNEL_WIDTH >= 2:
+    # Load each tap once. Each lane owns one channel, including both
+    # destinations when the history is updated in place.
+    active = ch < C
+    history = ()
+    element = LAYER * C * STATE_LEN + ch * STATE_LEN
+    for tap in tl.static_range(STATE_LEN):
         if LOGSTATE and CONV_FRAMES > 1:
-            conv_states_ptrs = conv_pointer(state_ptr, FrameTable, read_slot, read_granule,
-                                           LAYER * C * STATE_LEN + ch * STATE_LEN + 0,
-                                           NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, ch < C)
+            src = conv_pointer(state_ptr, FrameTable, read_slot, read_granule, element + tap,
+                               NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, active)
         else:
-            conv_states_ptrs = prior_tokens  # [BLOCK_C]
-        col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
-    if KERNEL_WIDTH >= 3:
-        if LOGSTATE and CONV_FRAMES > 1:
-            conv_states_ptrs = conv_pointer(state_ptr, FrameTable, read_slot, read_granule,
-                                           LAYER * C * STATE_LEN + ch * STATE_LEN + 1,
-                                           NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, ch < C)
-        else:
-            conv_states_ptrs = prior_tokens + 1  # [BLOCK_C]
-        col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
-    if KERNEL_WIDTH >= 4:
-        if LOGSTATE and CONV_FRAMES > 1:
-            conv_states_ptrs = conv_pointer(state_ptr, FrameTable, read_slot, read_granule,
-                                           LAYER * C * STATE_LEN + ch * STATE_LEN + 2,
-                                           NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, ch < C)
-        else:
-            conv_states_ptrs = prior_tokens + 2  # [BLOCK_C]
-        col2 = tl.load(conv_states_ptrs, mask_w, 0.0)
-    if KERNEL_WIDTH >= 5:
-        if LOGSTATE and CONV_FRAMES > 1:
-            conv_states_ptrs = conv_pointer(state_ptr, FrameTable, read_slot, read_granule,
-                                           LAYER * C * STATE_LEN + ch * STATE_LEN + 3,
-                                           NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, ch < C)
-        else:
-            conv_states_ptrs = prior_tokens + 3  # [BLOCK_C]
-        col3 = tl.load(conv_states_ptrs, mask_w, 0.0)
-    if KERNEL_WIDTH >= 6:
-        if LOGSTATE and CONV_FRAMES > 1:
-            conv_states_ptrs = conv_pointer(state_ptr, FrameTable, read_slot, read_granule,
-                                           LAYER * C * STATE_LEN + ch * STATE_LEN + 4,
-                                           NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, ch < C)
-        else:
-            conv_states_ptrs = prior_tokens + 4  # [BLOCK_C]
-        col4 = tl.load(conv_states_ptrs, mask_w, 0.0)
+            src = state_ptr + old_base + ch * STATE_LEN + tap
+        history += (tl.load(src, active & (read_slot >= 0), other=0),)
+    x_ptr = X + b * X_ROW_STRIDE + ch * X_COL_STRIDE
+    current = tl.load(x_ptr, active, other=0)
+    history += (_scale_conv_input(current, ch, END0, END1, SCALE0, SCALE1, SCALE2),)
 
-    # Shift the convolution history by one token.
-    idx_tokens = tl.arange(0, BLOCK_S)  # [BLOCK_M]
-
-    conv_state_ptrs_source = conv_states_base[None, :] + (idx_tokens + 1)[:, None]
-    mask = (
-        ((idx_tokens + 1) < STATE_LEN)[:, None]
-        & (ch < C)[None, :]
-    )
-    if LOGSTATE and CONV_FRAMES > 1:
-        conv_state_ptrs_source = conv_pointer(state_ptr, FrameTable, read_slot, read_granule,
-                                             LAYER * C * STATE_LEN + ch[None, :] * STATE_LEN + (idx_tokens + 1)[:, None],
-                                             NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, mask)
-    conv_state = tl.load(conv_state_ptrs_source, mask, other=0.0)
-
-    VAL = STATE_LEN - 1
-    x_base = X + (b * X_ROW_STRIDE) + (ch * X_COL_STRIDE)  # [BLOCK_C]
-
-    x_ptrs = (
-        tl.broadcast_to(x_base[None, :], (BLOCK_S, BLOCK_C))
-    )  # [BLOCK_M, BLOCK_C]
-
-    mask_x = (
-        (idx_tokens - VAL >= 0)[:, None]
-        & (idx_tokens - VAL < 1)[:, None]
-        & (ch < C)[None, :]
-    )  # token-index  # token-index  # feature-index
-    loaded_x = tl.load(x_ptrs, mask_x, 0.0)
-    loaded_x = _scale_conv_input(loaded_x, ch[None, :], END0, END1, SCALE0, SCALE1, SCALE2)
-    tl.debug_barrier()
-
-    new_conv_state = tl.where(mask, conv_state, loaded_x)
-
-    conv_state_ptrs_target = (
-        state_ptr + new_base + ch[None, :] * STATE_LEN + idx_tokens[:, None]
-    )
-    mask = (idx_tokens < STATE_LEN)[:, None] & (ch < C)[None, :]
-    if LOGSTATE and CONV_FRAMES > 1:
-        conv_state_ptrs_target = conv_pointer(state_ptr, FrameTable, write_slot, write_granule,
-                                             LAYER * C * STATE_LEN + ch[None, :] * STATE_LEN + idx_tokens[:, None],
-                                             NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, mask)
-    tl.store(conv_state_ptrs_target, new_conv_state, mask)
-    if LOGSTATE:
-        work_ptrs = state_ptr + work_base + ch[None, :] * STATE_LEN + idx_tokens[:, None]
-        if CONV_FRAMES > 1:
-            work_ptrs = conv_pointer(state_ptr, FrameTable, work_slot, 0,
-                                     LAYER * C * STATE_LEN + ch[None, :] * STATE_LEN + idx_tokens[:, None],
-                                     NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, mask)
-        tl.store(work_ptrs, new_conv_state, mask)
-
-    # STEP 3: init accumulator
-    acc_preload = tl.zeros((BLOCK_C,), dtype=tl.float32)
-
-    # STEP 4:
-    # PRE-LOAD WEIGHTS
-    # first kernel column, configured for weights to handle BLOCK_C features in range
-    w_base = W + (ch * KERNEL_WIDTH)  # [BLOCK_C,]
-    mask_w = ch < C
-    if KERNEL_WIDTH >= 2:
-        w_ptrs = w_base + 0  # [BLOCK_C] tensor
-        w_col0 = tl.load(w_ptrs, mask_w, other=0.0)
-        w_ptrs = w_base + 1  # [BLOCK_C] tensor
-        w_col1 = tl.load(w_ptrs, mask_w, other=0.0)
-    if KERNEL_WIDTH >= 3:
-        w_ptrs = w_base + 2  # [BLOCK_C] tensor
-        w_col2 = tl.load(w_ptrs, mask_w, other=0.0)
-    if KERNEL_WIDTH >= 4:
-        w_ptrs = w_base + 3  # [BLOCK_C] tensor
-        w_col3 = tl.load(w_ptrs, mask_w, other=0.0)
-    if KERNEL_WIDTH >= 5:
-        w_ptrs = w_base + 4  # [BLOCK_C] tensor
-        w_col4 = tl.load(w_ptrs, mask_w, other=0.0)
-    if KERNEL_WIDTH >= 6:
-        w_ptrs = w_base + 5  # [BLOCK_C] tensor
-        w_col5 = tl.load(w_ptrs, mask_w, other=0.0)
-
-    x_base_1d = x_base  # starting of chunk [BLOCK_C]
-    mask_x_1d = ch < C
-    current_x = tl.load(x_base_1d, mask_x_1d, other=0.)
-    current_x = _scale_conv_input(current_x, ch, END0, END1, SCALE0, SCALE1, SCALE2)
-
-    # STEP 5: compute each token
-
-    for idx_token in tl.range(1):
-        acc = acc_preload
-
-        matrix_w = w_col0
-        matrix_x = col0
-        for j in tl.static_range(KERNEL_WIDTH):
-            if KERNEL_WIDTH == 2:
-                if j == 1:  # KERNEL_WIDTH-1:
-                    matrix_w = w_col1
-                    matrix_x = current_x
-            elif KERNEL_WIDTH == 3:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    matrix_x = current_x
-            elif KERNEL_WIDTH == 4:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    matrix_x = col2
-                elif j == 3:
-                    matrix_w = w_col3
-                    matrix_x = current_x
-            elif KERNEL_WIDTH == 5:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    matrix_x = col2
-                elif j == 3:
-                    matrix_w = w_col3
-                    matrix_x = col3
-                elif j == 4:
-                    matrix_w = w_col4
-                    matrix_x = current_x
-            elif KERNEL_WIDTH == 6:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    matrix_x = col2
-                elif j == 3:
-                    matrix_w = w_col3
-                    matrix_x = col3
-                elif j == 4:
-                    matrix_w = w_col4
-                    matrix_x = col4
-                elif j == 5:
-                    matrix_w = w_col5
-                    matrix_x = current_x
-
-            acc += matrix_x * matrix_w  # [BLOCK_C]
-
-        if KERNEL_WIDTH == 2:
-            col0 = matrix_x
-        elif KERNEL_WIDTH == 3:
-            col0 = col1
-            col1 = matrix_x
-        elif KERNEL_WIDTH == 4:
-            col0 = col1
-            col1 = col2
-            col2 = matrix_x
-        elif KERNEL_WIDTH == 5:
-            col0 = col1
-            col1 = col2
-            col2 = col3
-            col3 = matrix_x
-        elif KERNEL_WIDTH == 6:
-            col0 = col1
-            col1 = col2
-            col2 = col3
-            col3 = col4
-            col4 = matrix_x
-
-        if HAS_BIAS:
-            acc += tl.load(Bias + ch, ch < C, other=0).to(tl.float32)
-        if ROUND_CONV:
-            acc = acc.to(X.dtype.element_ty).to(tl.float32)
-        acc = acc / (1 + tl.exp(-acc))
-        mask_1d = (idx_token < 1) & (
-            ch < C
-        )  # token-index  # feature-index
-        if SPLIT_QKV:
-            tl.store(Q + b * KEY_DIM + ch, acc, mask_1d & (ch < KEY_DIM))
-            tl.store(K + b * KEY_DIM + ch - KEY_DIM, acc,
-                     mask_1d & (ch >= KEY_DIM) & (ch < 2 * KEY_DIM))
-            tl.store(V + b * (C - 2 * KEY_DIM) + ch - 2 * KEY_DIM, acc,
-                     mask_1d & (ch >= 2 * KEY_DIM))
-        elif INPLACE:
-            tl.store(x_base, acc, mask_1d)
-        else:
-            tl.store(Q + b * C + ch, acc, mask_1d)
-
+    acc = tl.zeros((BLOCK_C,), tl.float32)
+    for tap in tl.static_range(STATE_LEN + 1):
+        weight = tl.load(W + ch * (STATE_LEN + 1) + tap, active, other=0)
+        acc += history[tap] * weight
+        if tap < STATE_LEN:
+            if LOGSTATE and CONV_FRAMES > 1:
+                dst = conv_pointer(state_ptr, FrameTable, write_slot, write_granule, element + tap,
+                                   NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, active)
+            else:
+                dst = state_ptr + new_base + ch * STATE_LEN + tap
+            tl.store(dst, history[tap + 1], active & (write_slot >= 0))
+            if LOGSTATE:
+                if CONV_FRAMES > 1:
+                    work = conv_pointer(state_ptr, FrameTable, work_slot, 0, element + tap,
+                                        NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, active)
+                else:
+                    work = state_ptr + work_base + ch * STATE_LEN + tap
+                tl.store(work, history[tap + 1], active)
+    if HAS_BIAS:
+        acc += tl.load(Bias + ch, active, other=0).to(tl.float32)
+    if ROUND_CONV:
+        acc = acc.to(X.dtype.element_ty).to(tl.float32)
+    acc = acc / (1 + tl.exp(-acc))
+    if SPLIT_QKV:
+        tl.store(Q + b * KEY_DIM + ch, acc, active & (ch < KEY_DIM))
+        tl.store(K + b * KEY_DIM + ch - KEY_DIM, acc,
+                 active & (ch >= KEY_DIM) & (ch < 2 * KEY_DIM))
+        tl.store(V + b * (C - 2 * KEY_DIM) + ch - 2 * KEY_DIM, acc, active & (ch >= 2 * KEY_DIM))
+    elif INPLACE:
+        tl.store(x_ptr, acc, active)
+    else:
+        tl.store(Q + b * C + ch, acc, active)
 
 
 def conv_decode(
@@ -308,6 +131,7 @@ def conv_decode(
     pool=None,
     read_granules: torch.Tensor | None = None,
     write_granules: torch.Tensor | None = None,
+    write_token_offsets: torch.Tensor | None = None,
     work_slots: torch.Tensor | None = None,
     input_boundaries: tuple[int, int] | None = None,
     input_scales: tuple[float, float, float] = (1., 1., 1.),
@@ -329,8 +153,13 @@ def conv_decode(
         )
         k = v = q
     logstate = pool is not None
+    write_granule_size = 1
     if logstate:
-        assert read_granules is not None and write_granules is not None
+        assert read_granules is not None
+        assert (write_granules is None) != (write_token_offsets is None)
+        if write_token_offsets is not None:
+            write_granules = write_token_offsets
+            write_granule_size = pool.layout.granularity
         assert work_slots is not None
         state = pool.storage
         table = pool.conv_frame_table
@@ -353,8 +182,8 @@ def conv_decode(
         read_slots.stride(0), write_slots.stride(0), frame_elems, num_granules,
         pool.allocator.conv_frames if logstate else 1,
         bias is not None, split_qkv, inplace, round_conv, logstate, 256,
-        triton.next_power_of_2(config.state_len),
         *_conv_input_scale_args(channels, input_boundaries, input_scales),
+        write_granule_size,
         num_warps=4,
     )
     return (q, k, v) if split_qkv else q

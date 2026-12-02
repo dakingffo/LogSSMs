@@ -4,6 +4,8 @@ import subprocess
 import sys
 from transformers import FalconH1Config as HFFalconH1Config
 
+from logssms.distributed import DistributedCommunicator, DistributedInfo, tp_override
+from logssms.layers.linear import LinearRowParallel
 from logssms.models import make_model_config
 from logssms.models.falcon_h1 import FalconH1Config
 from logssms.layers.linear_attention_backend import make_linear_attention_backend, Mamba2Backend, Mamba2LogStateBackend
@@ -58,14 +60,13 @@ def test_falcon_tp_preserves_replicated_bc_and_shards_each_region(kind, widths):
         torch.testing.assert_close(local, expected)
 
 
-def test_mamba2_asymmetric_head_overlay_stays_inside_frame():
+def test_mamba2_asymmetric_work_stride_and_shared_key_log_size():
     layout = LogStateSlotLayout(64, 24, 1, 48, 256, 64, 3584, 3, torch.bfloat16, 32)
     frame_bytes = 2 * 24 * 64 * 2 * 128 * 2
     stride = layout.head_payload_bytes(frame_bytes)
-    assert stride == 65536
+    assert stride == layout.head_recurrent_state_bytes == 32768
     assert frame_bytes % stride == 0
-    assert stride >= layout.head_log_key_bytes + layout.head_log_value_bytes
-    assert stride >= layout.head_recurrent_state_bytes
+    assert layout.log_payload_bytes == 24 * (layout.head_log_key_bytes + 48 * layout.head_log_value_bytes)
 
 
 def test_falcon_row_parallel_output_bias_is_added_once():
@@ -74,3 +75,28 @@ def test_falcon_row_parallel_output_bias_is_added_once():
     shards = [config.shard_weight("model.layers.0.mamba.out_proj.bias", bias, rank, 2)
               for rank in range(2)]
     torch.testing.assert_close(sum(shards), bias)
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_row_parallel_can_return_local_projection(monkeypatch, tp_size):
+    with tp_override(DistributedInfo(0, tp_size)):
+        projection = LinearRowParallel(4, 2, has_bias=True)
+    projection.weight.fill_(1)
+    projection.bias.fill_(2)
+    x = torch.ones(3, 4 // tp_size)
+    local = torch.full((3, 2), 4. / tp_size + 2.)
+    monkeypatch.setattr(DistributedCommunicator, "all_reduce", classmethod(lambda cls, y: y + 3))
+    torch.testing.assert_close(projection.forward(x, reduce_results=False), local)
+    torch.testing.assert_close(projection.forward(x), local + (3 if tp_size == 2 else 0))
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_mamba2_decode_tiles_for_sharded_falcon(replay):
+    from logssms.kernel.linear_attention.tuning import decode_config, mamba2_decode_config
+
+    for heads in (24, 48, 96):
+        for batch in (1, 8, 32):
+            bk, bv, warps, _ = mamba2_decode_config(batch, heads, 256, 64, replay=replay)
+            assert 256 % bk == 64 % bv == 0
+            assert 16 <= bv < 64 and warps >= 4
+            assert mamba2_decode_config(batch, heads, 128, 128, replay=replay) == decode_config(batch)

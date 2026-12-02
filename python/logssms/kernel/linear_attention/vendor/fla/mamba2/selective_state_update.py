@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 
 from ....layout import slotted_state_offset
-from ....tuning import decode_config
+from ....tuning import mamba2_decode_config
 
 
 @triton.jit(
@@ -67,7 +67,9 @@ def mamba2_decode_to_slots(
     xbc, dt, A_log, dt_bias, D, config, state, read_slots, write_slots, *, out=None,
 ):
     output = xbc.new_empty((len(xbc), config.num_heads, config.head_dim)) if out is None else out
-    bk, bv, warps, stages = decode_config(len(xbc))
+    bk, bv, warps, stages = mamba2_decode_config(
+        len(xbc), config.num_heads, config.state_dim, config.head_dim, replay=False,
+    )
     bk = min(bk, triton.next_power_of_2(config.state_dim))
     bv = min(bv, triton.next_power_of_2(config.head_dim))
     _selective_state_update_kernel[(triton.cdiv(config.head_dim, bv), len(xbc) * config.num_heads)](

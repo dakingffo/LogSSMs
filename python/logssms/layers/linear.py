@@ -84,10 +84,11 @@ class LinearRowParallel(LinearTPImpl):
 
     def forward(
         self,
-        x: torch.Tensor
+        x: torch.Tensor,
+        reduce_results: bool = True,
     ) -> torch.Tensor:
         y = F.linear(x, self.weight, self.bias)
-        if self._tp_size > 1:
+        if reduce_results and self._tp_size > 1:
             y = self._comm.all_reduce(y)
         return y
 

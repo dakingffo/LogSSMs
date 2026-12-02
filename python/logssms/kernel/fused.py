@@ -6,6 +6,26 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 
+@triton.jit(do_not_specialize=["N"])
+def _scaled_add_inplace_kernel(
+    X, Y, N, X_SCALE: tl.constexpr, Y_SCALE: tl.constexpr, BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + i, i < N, other=0).to(tl.float32)
+    y = tl.load(Y + i, i < N, other=0).to(tl.float32)
+    tl.store(X + i, x * X_SCALE + y * Y_SCALE, i < N)
+
+
+def scaled_add_inplace(x: torch.Tensor, y: torch.Tensor, x_scale: float, y_scale: float) -> None:
+    """Combine contiguous projections using FP32 arithmetic and reuse the first buffer."""
+    assert x.shape == y.shape and x.is_contiguous() and y.is_contiguous()
+    size = x.numel()
+    block = 512
+    _scaled_add_inplace_kernel[(triton.cdiv(size, block),)](
+        x, y, size, x_scale, y_scale, block,
+    )
+
+
 @triton.jit
 def _silu_and_mul_kernel(X, Gate, Output, WIDTH: tl.constexpr,
                          XS: tl.constexpr, GS: tl.constexpr, BLOCK: tl.constexpr, GATE_SCALE: tl.constexpr):

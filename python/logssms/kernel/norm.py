@@ -58,7 +58,7 @@ def _grouped_rms_norm_gated_kernel(
     WIDTH: tl.constexpr, GROUPS: tl.constexpr, XS: tl.constexpr, GS: tl.constexpr,
     EPS: tl.constexpr, BEFORE_GATE: tl.constexpr, STATS_ONLY: tl.constexpr,
     EXTERNAL_STATS: tl.constexpr, BLOCK: tl.constexpr,
-    GATE_SCALE: tl.constexpr,
+    GATE_SCALE: tl.constexpr, VARIANCE_SCALE: tl.constexpr,
 ):
     row, group = tl.program_id(0), tl.program_id(1)
     col = tl.arange(0, BLOCK)
@@ -73,7 +73,7 @@ def _grouped_rms_norm_gated_kernel(
     if not BEFORE_GATE:
         x *= z
     if EXTERNAL_STATS:
-        variance = tl.load(Variance + row * GROUPS + group)
+        variance = tl.load(Variance + row * GROUPS + group) * VARIANCE_SCALE
     else:
         variance = tl.sum(x * x, 0) / WIDTH
     if STATS_ONLY:
@@ -86,7 +86,8 @@ def _grouped_rms_norm_gated_kernel(
         tl.store(Output + row * GROUPS * WIDTH + offset, y, mask)
 
 
-def grouped_rms_norm_gated(x, gate, weight, eps, groups, before_gate, *, reduce_mean=None, gate_scale=1.):
+def grouped_rms_norm_gated(x, gate, weight, eps, groups, before_gate, *, reduce_mean=None, gate_scale=1.,
+                           variance_scale=1.):
     assert x.ndim == 2 and x.shape == gate.shape
     assert x.stride(1) == gate.stride(1) == 1
     assert x.shape[1] == weight.numel() and x.shape[1] % groups == 0
@@ -99,12 +100,12 @@ def grouped_rms_norm_gated(x, gate, weight, eps, groups, before_gate, *, reduce_
     if reduce_mean is not None:
         variance = torch.empty(grid, device=x.device, dtype=torch.float32)
         _grouped_rms_norm_gated_kernel[grid](
-            x, gate, weight, output, variance, *args, True, False, block, gate_scale,
+            x, gate, weight, output, variance, *args, True, False, block, gate_scale, variance_scale,
             num_warps=8 if block >= 2048 else 4,
         )
         variance = reduce_mean(variance)
     _grouped_rms_norm_gated_kernel[grid](
-        x, gate, weight, output, variance, *args, False, variance is not None, block, gate_scale,
+        x, gate, weight, output, variance, *args, False, variance is not None, block, gate_scale, variance_scale,
         num_warps=8 if block >= 2048 else 4,
     )
     return output

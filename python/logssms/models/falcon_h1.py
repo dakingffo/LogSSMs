@@ -6,6 +6,8 @@ import torch
 from transformers import PretrainedConfig
 
 from logssms.core import get_global_ctx
+from logssms.distributed import DistributedCommunicator, get_tp_info
+from logssms.kernel.fused import scaled_add_inplace
 from logssms.layers import BaseOP, GatedMLP, OPList, ParallelLMHead, RMSNormFused, VocabParallelEmbedding
 from logssms.layers.attention import RotaryAttention
 from logssms.layers.mamba2 import Mamba2
@@ -123,6 +125,10 @@ class FalconH1DecoderLayer(BaseOP):
     def __init__(self, config: FalconH1Config, layer_id: int):
         self._layer_id = layer_id
         self._config = config
+        self._tp_size = get_tp_info().size
+        self._input_scales = (config.attention_in_multiplier,)
+        if config.ssm_in_multiplier != config.attention_in_multiplier:
+            self._input_scales += (config.ssm_in_multiplier,)
         rope = config.rotary_config
         self.self_attn = RotaryAttention(
             hidden_size=config.hidden_size, head_dim=config.head_dim,
@@ -165,23 +171,31 @@ class FalconH1DecoderLayer(BaseOP):
 
     @graph_piece
     def _prepare_attention(self, x, residual):
-        (attn_input, ssm_input), residual = self.input_layernorm.forward_branches(
-            x, residual, output_scales=(self._config.attention_in_multiplier,
-                                       self._config.ssm_in_multiplier),
+        inputs, residual = self.input_layernorm.forward_branches(
+            x, residual, output_scales=self._input_scales,
         )
-        query, key, value = self.self_attn._project(attn_input)
-        xbc, gate, dt = self.mamba.proj(ssm_input)
+        query, key, value = self.self_attn._project(inputs[0])
+        xbc, gate, dt = self.mamba.proj(inputs[-1])
         return query, key, value, xbc, gate, dt, residual
 
     @graph_piece
     def _finish_attention(self, attention, ssm, gate, residual):
         config = self._config
-        attention = self.self_attn.o_proj.forward(attention.flatten(1))
-        ssm = self.mamba.output(ssm, gate)
-        (h,), residual = self.pre_ff_layernorm.forward_branches(
-            attention, residual, other=ssm,
-            input_scales=(config.attention_out_multiplier, config.ssm_out_multiplier),
-        )
+        scales = (config.attention_out_multiplier, config.ssm_out_multiplier)
+        attention = attention.flatten(1)
+        if self._tp_size > 1:
+            attention = self.self_attn.o_proj.forward(attention, reduce_results=False)
+            ssm = self.mamba.output(ssm, gate, reduce_results=False)
+            # The Mamba output bias is already sharded onto rank 0.
+            scaled_add_inplace(attention, ssm, *scales)
+            attention = DistributedCommunicator.all_reduce(attention)
+            (h,), residual = self.pre_ff_layernorm.forward_branches(attention, residual)
+        else:
+            attention = self.self_attn.o_proj.forward(attention)
+            ssm = self.mamba.output(ssm, gate)
+            (h,), residual = self.pre_ff_layernorm.forward_branches(
+                attention, residual, other=ssm, input_scales=scales,
+            )
         return self.feed_forward.forward(h), residual
 
     def piecewise_graph_pieces(self):
@@ -210,7 +224,9 @@ class FalconH1Model(BaseOP):
         self.final_layernorm = RMSNormFused(config.hidden_size, config.rms_norm_eps)
 
     def forward(self, input_ids):
-        x = self.embed_tokens.forward(input_ids) * self._embedding_multiplier
+        x = self.embed_tokens.forward(input_ids)
+        if self._embedding_multiplier != 1.:
+            x = x * self._embedding_multiplier
         residual = None
         positions = get_global_ctx().batch.positions
         runner = get_global_ctx().piecewise_graph_runner
@@ -234,4 +250,5 @@ class FalconH1ForCausalLM(BaseLLMModel):
 
     def forward(self):
         h = self.model.forward(get_global_ctx().batch.input_ids)
-        return self.lm_head.forward(h) * self._lm_head_multiplier
+        logits = self.lm_head.forward(h)
+        return logits if self._lm_head_multiplier == 1. else logits * self._lm_head_multiplier

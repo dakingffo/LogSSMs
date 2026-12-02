@@ -34,7 +34,7 @@ class ChunkLogIO:
     slots             : torch.Tensor
     token_offsets     : torch.Tensor
     decay_frames      : torch.Tensor
-    gate              : torch.Tensor
+    gate              : torch.Tensor | None  # Mamba2 can generate the log decay during prefill.
     page_size         : int
     decay_record_bytes: int
     num_key_heads     : int
@@ -88,7 +88,7 @@ def _store_chunk_log(
     FRAMES_PER_SLOT: tl.constexpr, HEAD_PAYLOAD_BYTES: tl.constexpr,
     DECAY_RECORD_BYTES: tl.constexpr, BK: tl.constexpr,
     LAYERS: tl.constexpr, GRANULARITY: tl.constexpr,
-    LOG_KEY_HEADS: tl.constexpr,
+    LOG_KEY_HEADS: tl.constexpr, KEY_ROW_STRIDE: tl.constexpr = None,
 ):
     slot = tl.load(slots + rows, token_mask, other=-1)
     position = tl.load(token_offsets + rows, token_mask, other=0).to(tl.int64)
@@ -106,8 +106,9 @@ def _store_chunk_log(
     if value_tile == 0:
         if head % (HV // LOG_KEY_HEADS) == 0:
             columns = tl.arange(0, BK)
+            stride: tl.constexpr = H * K if KEY_ROW_STRIDE is None else KEY_ROW_STRIDE
             keys = tl.load(
-                key + rows[:, None].to(tl.int64) * H * K + (head // (HV // H)) * K + columns[None, :],
+                key + rows[:, None].to(tl.int64) * stride + (head // (HV // H)) * K + columns[None, :],
                 token_mask[:, None] & (columns[None, :] < K), other=0,
             )
             tl.store(log_pointer(

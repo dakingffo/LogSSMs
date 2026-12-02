@@ -59,12 +59,10 @@ class GroupedNormGated(BaseOP):
     def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         return grouped_rms_norm_gated(
             x, gate, self.weight, self._eps, self._groups, self._before_gate,
-            reduce_mean=self._reduce_mean if self._group_ranks > 1 else None,
+            reduce_mean=self._comm.all_reduce if self._group_ranks > 1 else None,
+            variance_scale=1. / self._group_ranks,
             gate_scale=self._gate_scale,
         )
-
-    def _reduce_mean(self, variance):
-        return self._comm.all_reduce(variance) / self._group_ranks
 
 
 class Mamba2(BaseOP):
@@ -131,19 +129,19 @@ class Mamba2(BaseOP):
                 ctx.batch, {"xbc": xbc, "dt": dt},
                 conv_weight=self.conv1d.weight, conv_bias=self.conv1d.bias,
                 A_log=self.A_log, dt_bias=self.dt_bias, D=self.D,
-                config=self._config,
+                config=self._config, inplace_conv=True,
             )
         return ctx.linear_attn_backend.forward(
             xbc=xbc, dt=dt, conv_weight=self.conv1d.weight,
             conv_bias=self.conv1d.bias, A_log=self.A_log,
-            dt_bias=self.dt_bias, D=self.D, config=self._config, batch=ctx.batch,
+            dt_bias=self.dt_bias, D=self.D, config=self._config, batch=ctx.batch, inplace_conv=True,
         )
 
     @property
     def _layer_idx(self) -> int:
         return self._config.layer_idx
 
-    def output(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    def output(self, x: torch.Tensor, gate: torch.Tensor, reduce_results: bool = True) -> torch.Tensor:
         x = x.flatten(1)
         x = self.norm.forward(x, gate) if self.norm is not None else silu_and_mul(x, gate, self._gate_scale)
-        return self.out_proj.forward(x)
+        return self.out_proj.forward(x, reduce_results=reduce_results)

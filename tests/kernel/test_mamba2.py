@@ -2,18 +2,40 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from logssms.cache.logstate.layout import LOG_STATE_REPLAY_WINDOW
 from logssms.cache.radix.state_pool import LinearStatePool
 from logssms.cache.logstate.frame_pool import MHALogStatePool
 from logssms.kernel.linear_attention.vendor.fla.mamba2 import (
-    prepare_mamba2, mamba2_prefill, mamba2_decode_to_logstate, mamba2_decode_to_slots,
+    prepare_mamba2, mamba2_prefill_from_conv, mamba2_decode_to_logstate, mamba2_decode_to_slots,
 )
 from logssms.kernel.linear_attention.conv_decode import conv_decode
 from logssms.layers.mamba2 import Mamba2Config
-from logssms.kernel.linear_attention.vendor.fla import ChunkStateIO
+from logssms.kernel.linear_attention.vendor.fla import ChunkLogIO, ChunkStateIO
 from logssms.layers.linear_attention_backend.standard import PackedLinearIndices
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
+
+@pytest.mark.parametrize("tokens,heads,groups,state_dim", [
+    (7, 6, 2, 64), (1025, 6, 2, 128), (4097, 24, 1, 256),
+])
+def test_prepare_mamba2_returns_packed_views_and_rounded_values(tokens, heads, groups, state_dim):
+    torch.manual_seed(23)
+    config = Mamba2Config(heads, groups, 64, state_dim, 3, 0, dt_scale=0.6)
+    xbc = torch.randn(tokens, config.conv_dim, device="cuda", dtype=torch.bfloat16)
+    dt = (torch.randn(tokens, heads * 2, device="cuda", dtype=xbc.dtype) * 12)[:, ::2]
+    A = torch.randn(heads, device="cuda")
+    bias = torch.randn(heads, device="cuda", dtype=xbc.dtype)
+    keys, queries, values, decay = prepare_mamba2(xbc, dt, A, bias, config)
+    x, b, c = xbc.split((config.value_dim, groups * state_dim, groups * state_dim), -1)
+    for view, source in ((keys, b), (queries, c)):
+        assert view.data_ptr() == source.data_ptr()
+        torch.testing.assert_close(view.flatten(1), source, rtol=0, atol=0)
+    step = F.softplus((dt * config.dt_scale).float() + bias.float())
+    expected = (x.unflatten(-1, (heads, config.head_dim)).float() * step[..., None]).to(x.dtype)
+    torch.testing.assert_close(values, expected, rtol=8e-3, atol=1e-7)
+    torch.testing.assert_close(decay, -A.exp() * step, rtol=2e-6, atol=1e-7)
 
 
 def reference(xbc, dt, A, bias, D, config, initial):
@@ -45,15 +67,18 @@ def test_packed_mamba2_prefill_matches_recurrence(state_dim, groups, chunk):
     A, bias, D = (torch.randn(4, device="cuda") * 0.1 for _ in range(3))
     initial = torch.randn(2, 4, state_dim, 64, device="cuda", dtype=xbc.dtype) * 0.1
     indices = PackedLinearIndices.from_lengths(lengths, xbc.device, chunk)
-    keys, queries, values, decay = prepare_mamba2(xbc, dt, A, bias, config)
-    assert keys.shape == queries.shape == (sum(lengths), groups, state_dim)
     count = len(indices.chunk_indices)
     storage = torch.zeros(count + 2, 1, 4, state_dim, 64, device="cuda", dtype=xbc.dtype)
     storage[:2, 0] = initial
     reads = torch.arange(2, device="cuda", dtype=torch.int32)
     writes = torch.arange(2, count + 2, device="cuda", dtype=torch.int32)
-    actual = mamba2_prefill(xbc, keys, queries, values, decay, D,
-                          ChunkStateIO(storage, reads, writes), indices, chunk)
+    out = torch.empty(sum(lengths) + 1, 4, 64, dtype=xbc.dtype, device=xbc.device)
+    out[0].fill_(42)
+    actual = mamba2_prefill_from_conv(xbc, dt, A, bias, D, config,
+                                     ChunkStateIO(storage, reads, writes), indices, chunk,
+                                     out=out[1:])
+    assert actual.data_ptr() == out[1:].data_ptr()
+    assert (out[0] == 42).all()
     states = storage[2:, 0]
     final = states.index_select(0, indices.endings)
     begin, ch = 0, 0
@@ -79,6 +104,69 @@ def make_logstate(config, batch_size=2, granularity=32):
     reservation = pool.reserve(logs=batch_size, works=2 * batch_size)
     assert reservation is not None
     return pool, reservation
+
+
+def test_mamba2_packed_prefill_writes_exact_log_bytes():
+    from logssms.kernel.linear_attention.logstate import store_log_states
+
+    torch.manual_seed(81)
+    config = Mamba2Config(4, 1, 64, 256, 3, 0, dt_scale=.6)
+    pool, (_, logs, works) = make_logstate(config)
+    lengths = [19, 42]
+    indices = PackedLinearIndices.from_lengths(lengths, pool.device, 32)
+    slots = torch.tensor([logs[0]] * 19 + [logs[1]] * 42, device=pool.device, dtype=torch.int32)
+    slots[3:8] = -1
+    pos = torch.cat([torch.arange(n, device=pool.device) for n in lengths]).int()
+    # Both XBC and the time steps have nontrivial token strides.
+    raw = torch.randn(sum(lengths), config.conv_dim + 8, dtype=pool.dtype, device=pool.device)
+    xbc, dt = raw[:, :config.conv_dim], raw[:, config.conv_dim::2]
+    a, bias, d = (torch.randn(4, device=pool.device) for _ in range(3))
+    reads = torch.tensor(works[:2], device=pool.device, dtype=torch.int32)
+    writes = torch.full((len(indices.chunk_indices),), -1, device=pool.device, dtype=torch.int32)
+    io = ChunkStateIO(pool.storage.view(pool.state_dtype), reads, writes,
+                      payload_frames=pool.payload_frame_table, frame_bytes=pool.frame_bytes,
+                      head_payload_bytes=pool.head_payload_bytes, granularity=32)
+    pool.storage.zero_()
+    keys, _, values, decay = prepare_mamba2(xbc, dt, a, bias, config)
+    active = slots >= 0
+    store_log_states(pool, slots[active], pos[active], keys[active], values[active], decay[active], 0)
+    expected = pool.storage.clone()
+    pool.storage.zero_()
+    mamba2_prefill_from_conv(
+        xbc, dt, a, bias, d, config, io, indices, 32,
+        log_io=ChunkLogIO(slots, pos, pool.decay_frame_table, None, 64, pool.layout.log_decay_bytes, 1),
+    )
+    torch.testing.assert_close(pool.storage, expected, rtol=0, atol=0)
+
+
+def test_mamba2_replay_flush_matches_eager_state():
+    torch.manual_seed(29)
+    config = Mamba2Config(4, 2, 64, 256, 3, 0)
+    pool, (_, log_ids, work_ids) = make_logstate(config)
+    log_slots = torch.tensor(log_ids, device="cuda", dtype=torch.int32)
+    work_slots = torch.tensor(work_ids[:2], device="cuda", dtype=torch.int32)
+    initial = torch.randn(1, 4, 256, 64, device="cuda", dtype=pool.state_dtype) * 0.05
+    pool.write_states(work_slots, 0, initial.expand(2, -1, -1, -1).contiguous())
+    position = torch.zeros(1, device="cuda", dtype=torch.int32)
+    counts = torch.zeros_like(position)
+    dt = torch.randn(1, 4, device="cuda", dtype=pool.dtype) - 2
+    A, bias, D = (torch.randn(4, device="cuda") * 0.1 for _ in range(3))
+    window = LOG_STATE_REPLAY_WINDOW
+    for step in range(2 * window):
+        xbc = torch.randn(1, config.conv_dim, device="cuda", dtype=pool.dtype) * 0.1
+        position.fill_(step)
+        counts.fill_(step % window)
+        replay, eager = (
+            mamba2_decode_to_logstate(
+                xbc, dt, A, bias, D, config, pool, work_slots[i:i+1], log_slots[i:i+1],
+                position, counts, eager=use_eager,
+            )
+            for i, use_eager in enumerate((False, True))
+        )
+        torch.testing.assert_close(replay, eager, rtol=4e-2, atol=2e-3)
+        if (step + 1) % window == 0:
+            saved, eager_state = pool.read_states(work_slots, 0).unbind(0)
+            torch.testing.assert_close(saved, eager_state, rtol=4e-2, atol=2e-3)
 
 
 @pytest.mark.parametrize("eager", [False, True])

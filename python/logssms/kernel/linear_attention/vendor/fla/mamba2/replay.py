@@ -6,7 +6,7 @@ import triton.language as tl
 from logssms.cache.logstate.layout import LOG_STATE_REPLAY_WINDOW
 from ....layout import log_pointer, state_pointer
 from ....replay import reconstruct_tile
-from ....tuning import decode_config
+from ....tuning import mamba2_decode_config
 
 
 @triton.jit(
@@ -41,6 +41,7 @@ def _mamba2_replay_kernel(
     decay_index = tl.load(DecayFrames + log_slot * 2 + 1).to(tl.int64)
     decay_head = (Storage + decay_frame * FRAME_BYTES + decay_index * DECAY_BYTES).to(tl.pointer_type(tl.float32))
     position = tl.load(Positions + req)
+    do_flush = EAGER or ((position + 1) % WINDOW == 0)
 
     if not EAGER:
         count = tl.load(Counts + req)
@@ -89,7 +90,7 @@ def _mamba2_replay_kernel(
         query = tl.load(query_head + k, k < K, other=0).to(tl.float32)
         state_q += tl.sum(state * query[:, None], 0)
         kq += tl.sum(key * query)
-        if EAGER:
+        if do_flush:
             updated = state * decay + key[:, None] * update[None, :]
             tl.store(state_head + k[:, None] * V + v[None, :],
                      updated.to(state_head.dtype.element_ty), mask)
@@ -109,15 +110,6 @@ def _mamba2_replay_kernel(
         payload, Payload, log_slot, LAYER, head, position, v,
         LAYERS, H, K, V, GRANULARITY, PAGE, HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES, True, G,
     ), update, v < V)
-    if not EAGER:
-        if (position + 1) % WINDOW == 0:
-            for ki in range(tl.cdiv(K, BK)):
-                k = ki * BK + tl.arange(0, BK)
-                mask = (k[:, None] < K) & (v[None, :] < V)
-                state = reconstruct_tile(state_head, key_rows, scaled, valid, k, v, total_decay, K, V)
-                key = tl.load(key_head + k, k < K, other=0).to(tl.float32)
-                updated = state * decay + key[:, None] * update[None, :]
-                tl.store(state_head + k[:, None] * V + v[None, :], updated.to(state_head.dtype.element_ty), mask)
 
 
 def mamba2_decode_to_logstate(
@@ -125,7 +117,9 @@ def mamba2_decode_to_logstate(
     replay_counts, *, eager=False, out=None,
 ):
     output = xbc.new_empty((len(xbc), config.num_heads, config.head_dim)) if out is None else out
-    bk, bv, warps, stages = decode_config(len(xbc))
+    bk, bv, warps, stages = mamba2_decode_config(
+        len(xbc), config.num_heads, config.state_dim, config.head_dim, replay=not eager,
+    )
     bk = min(bk, triton.next_power_of_2(config.state_dim))
     bv = min(bv, triton.next_power_of_2(config.head_dim))
     _mamba2_replay_kernel[(triton.cdiv(config.head_dim, bv), len(xbc) * config.num_heads)](

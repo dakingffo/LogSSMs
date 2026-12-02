@@ -99,7 +99,10 @@ def test_standard_decode_conv_matches_reference(read_slots, write_slots, fused_i
 @pytest.mark.parametrize("fused_input", [False, True])
 @pytest.mark.parametrize("granularity", [16, 32, 64])
 @pytest.mark.parametrize("read_log", [False, True])
-def test_logstate_decode_conv_writes_log_and_work_and_replays_graph(fused_input, granularity, read_log):
+@pytest.mark.parametrize("use_token_offsets", [False, True])
+def test_logstate_decode_conv_writes_log_and_work_and_replays_graph(
+    fused_input, granularity, read_log, use_token_offsets,
+):
     config = _config()
     pool = MHALogStatePool(
         num_frames=64, page_size=64, granularity=granularity,
@@ -125,12 +128,15 @@ def test_logstate_decode_conv_writes_log_and_work_and_replays_graph(fused_input,
     weight = torch.randn(192, 1, 4, device="cuda", dtype=x.dtype) * 0.1
     history = torch.randn(2, 192, 3, device="cuda", dtype=x.dtype)
     pool.write_conv(read_slots, read_granules, 1, history)
+    write_positions = (
+        {"write_token_offsets": granules * granularity + granularity - 1}
+        if use_token_offsets else {"write_granules": granules}
+    )
 
     def run():
         return conv_decode(
             x, weight, config, read_slots=read_slots, read_granules=read_granules,
-            write_slots=logs, write_granules=granules, work_slots=slots,
-            inplace=True, pool=pool,
+            write_slots=logs, work_slots=slots, inplace=True, pool=pool, **write_positions,
         )
 
     expected = _reference(x, weight, history)
@@ -148,6 +154,10 @@ def test_logstate_decode_conv_writes_log_and_work_and_replays_graph(fused_input,
     with torch.cuda.graph(graph):
         graph_output = run()
     x.copy_(torch.randn_like(x))
+    replay_granules = granules
+    if use_token_offsets:
+        replay_granules = granules.flip(0)
+        write_positions["write_token_offsets"].copy_(replay_granules * granularity)
     expected_replay = _reference(x, weight, history)
     shifted = torch.cat([history[:, :, 1:], x[:, :, None]], -1)
     pool.write_conv(read_slots, read_granules, 1, history)
@@ -155,7 +165,7 @@ def test_logstate_decode_conv_writes_log_and_work_and_replays_graph(fused_input,
     torch.cuda.synchronize()
     assert graph_output is x
     torch.testing.assert_close(graph_output, expected_replay, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(pool.read_conv(logs, granules, 1), shifted, rtol=0, atol=0)
+    torch.testing.assert_close(pool.read_conv(logs, replay_granules, 1), shifted, rtol=0, atol=0)
     torch.testing.assert_close(pool.read_conv(slots, zeros, 1), shifted, rtol=0, atol=0)
     if fused_input:
         torch.testing.assert_close(projected[:, 192:], output_gate, rtol=0, atol=0)
@@ -205,8 +215,9 @@ def test_partitioned_conv_scales_current_input_once(decode):
     writes = torch.tensor([2, 3], device="cuda", dtype=torch.int32)
     if decode:
         actual = conv_decode(raw, weight, config, bias=bias, round_conv=True,
-                             read_slots=reads, write_slots=writes, standard_state=storage,
+                             read_slots=reads, write_slots=writes, standard_state=storage, inplace=True,
                              input_scales=scales, input_boundaries=config.conv_boundaries)
+        assert actual is raw
     else:
         offsets = torch.tensor([0, 7, 23], device="cuda", dtype=torch.int32)
         chunks = torch.tensor([[0, 0], [1, 0]], device="cuda", dtype=torch.int32)

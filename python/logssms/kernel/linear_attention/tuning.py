@@ -48,3 +48,12 @@ def gdn_fp32_decode_config(batch_size: int) -> tuple[int, int, int, int]:
     if batch_size <= 64:
         return 32, 64, 2, 2
     return decode_config(batch_size)
+
+
+def mamba2_decode_config(batch_size, heads, state_dim, head_dim, *, replay):
+    if (state_dim, head_dim) == (256, 64):
+        # Split V for small grids, keeping at least 16 columns for replay's
+        # tensor-core dot. Slotted/eager updates can reduce all K in one tile.
+        bv = 16 if batch_size * heads < 256 else 32
+        return (64 if replay else 256), bv, 4, 1
+    return decode_config(batch_size)

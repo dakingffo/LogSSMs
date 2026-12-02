@@ -13,7 +13,8 @@ from .standard import LinearAttnMetadata, StandardLinearAttnBackend
 
 
 class Mamba2Backend(StandardLinearAttnBackend, BaseMamba2Backend):
-    def forward(self, xbc, dt, conv_weight, conv_bias, A_log, dt_bias, D, config, batch, out=None):
+    def forward(self, xbc, dt, conv_weight, conv_bias, A_log, dt_bias, D, config, batch, out=None,
+                *, inplace_conv=False):
         metadata = batch.linear_attn_metadata
         pool = get_global_ctx().linear_state
         if hasattr(pool, "group_table"):
@@ -28,12 +29,12 @@ class Mamba2Backend(StandardLinearAttnBackend, BaseMamba2Backend):
         if batch.is_verify:
             raise NotImplementedError("Mamba2 speculative verify is not implemented")
         return self._forward_decode(
-            xbc, dt, conv_weight, conv_bias, A_log, dt_bias, D, config, metadata, pool, out,
+            xbc, dt, conv_weight, conv_bias, A_log, dt_bias, D, config, metadata, pool, out, inplace_conv,
         )
 
     def _forward_prefill(self, xbc, dt, conv_weight, conv_bias, A_log, dt_bias, D,
                          config, metadata, pool, out):
-        from logssms.kernel.linear_attention.vendor.fla.mamba2 import mamba2_prefill, prepare_mamba2
+        from logssms.kernel.linear_attention.vendor.fla.mamba2 import mamba2_prefill_from_conv
 
         indices = metadata.prefill_indices
         slots = metadata.baseline_slots
@@ -47,20 +48,20 @@ class Mamba2Backend(StandardLinearAttnBackend, BaseMamba2Backend):
                 storage=pool.conv_state, slots=metadata.conv_token_slots, layer=config.layer_idx,
             ),
         )
-        keys, queries, values, decay = prepare_mamba2(convolved, dt, A_log, dt_bias, config)
-        return mamba2_prefill(
-            convolved, keys, queries, values, decay, D,
+        return mamba2_prefill_from_conv(
+            convolved, dt, A_log, dt_bias, D, config,
             ChunkStateIO(storage=pool.recurrent_state, read_slots=slots,
                          chunk_write_slots=metadata.chunk_write_slots, layer=config.layer_idx),
             indices, 64, out=out,
         )
 
     def _forward_decode(self, xbc, dt, conv_weight, conv_bias, A_log, dt_bias, D,
-                        config, metadata, pool, out):
+                        config, metadata, pool, out, inplace_conv=False):
         from logssms.kernel.linear_attention.vendor.fla.mamba2 import mamba2_decode_to_slots
 
         convolved = conv_decode(
             xbc, conv_weight, config, bias=conv_bias, round_conv=True,
+            inplace=inplace_conv and xbc.stride(1) == 1,
             read_slots=metadata.read_slots, write_slots=metadata.write_slots,
             standard_state=pool.conv_state,
             input_boundaries=config.conv_boundaries, input_scales=config.conv_scales,
