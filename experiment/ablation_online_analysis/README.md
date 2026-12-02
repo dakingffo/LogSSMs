@@ -1,18 +1,20 @@
 # Online analysis ablation
 
-Compare MARCONI and LogState's Default and Online eviction policies on the same
-Claude Code workload using the production scheduler and allocator on CPU.
+Compare MARCONI and LogState's Default and Online eviction policies on recorded
+workloads using the production scheduler and allocator on CPU.
 
 ```bash
 bash scripts/ablation_online_analysis.sh
 ```
 
-The case uses Qwen3.5-4B's BF16 cache layout at TP=2, 16-token LogState
-granularity (vs. MARCONI `block_size=128`, `bootstrap_multiplier=5`), and
-58.33 GiB of cache per rank. It selects the first 16 complete
-sessions whose requests all fit within 262,144 tokens including output. The
-filter includes subagent requests. Up to 8 sessions can be open at once, with
-an independent server limit of 64 running requests.
+The default Claude Code case uses Falcon-H1-3B's BF16 cache layout (`--state-cache-dtype auto`) at
+TP=2 on 2 × NVIDIA A800-SXM4-80GB (`memory_ratio=0.9`, 62.00 GiB of cache per
+rank), with 16-token LogState granularity (vs. MARCONI `block_size=128`,
+`bootstrap_multiplier=5`). It selects the first 16 complete sessions whose
+requests all fit within 262,144 tokens including output, and replays them with
+up to 8 concurrent open sessions (`tree_count=16`, `tree_concurrency=8`,
+opening the next session as soon as an active session completes, including
+subagent requests, with an independent server limit of 64 running requests).
 
 The virtual clock releases each request at its recorded offset from the session
 start and permits concurrent subagent requests. An iteration advances virtual

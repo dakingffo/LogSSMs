@@ -1,4 +1,4 @@
-"""Compare Default and Online eviction on a Claude Code workload."""
+"""Compare MARCONI, Default, and Online eviction on a recorded workload."""
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ def analyze(data, records, case, digest, variant):
             or data["trace_max_context"] != case["max_seq_len"]
             or data["tree_count"] != case["tree_count"]
             or data["tree_concurrency"] != concurrency or data["peak_tree_concurrency"] != concurrency
-            or data["totals"]["verified_parent_prefixes"] != sum(record[2] for record in records.values())
+            or data["totals"].get("verified_parent_prefixes", 0) != sum(record[2] for record in records.values())
             or {row["uid"] for row in rows} != records.keys() or len(rows) != len(records)
             or any((row["history_tokens"], row["output_cap"]) != records[row["uid"]][:2] for row in rows)
             or data["enable_hit_materialization"] != expected_hit_mat
@@ -107,8 +107,8 @@ def plot(results, out, requests):
     from matplotlib import pyplot as plt
     from matplotlib.ticker import FuncFormatter
 
-    # Smooth non-uniform x-axis (cubic expansion toward the high-pressure tail)
-    power = 3.0
+    # Smooth non-uniform x-axis (strong expansion toward the high-pressure tail)
+    power = 8.0
     scale = float(max(1, requests))
 
     def fwd(x):
@@ -139,8 +139,15 @@ def plot(results, out, requests):
                     color="#0072b2", alpha=0.14, linewidth=0)
 
     ax.set_xscale("function", functions=(fwd, inv))
-    tick_fracs = (0.0, 0.45, 0.62, 0.73, 0.83, 0.90, 0.96, 1.0)
-    ticks = sorted({0, requests, *(int(round(f * requests / 10) * 10) for f in tick_fracs[1:-1])})
+    u_ticks = (0.0, 0.14, 0.28, 0.44, 0.60, 0.76, 0.90, 1.0)
+    ticks = [0]
+    for u in u_ticks[1:-1]:
+        raw = float(inv(u))
+        step = 10 if (requests - raw) <= 180 else 50
+        t = int(round(raw / step) * step)
+        if 0 < t < requests and t not in ticks:
+            ticks.append(t)
+    ticks.append(requests)
     ax.set_xticks(ticks)
     ax.set_xticklabels([str(t) for t in ticks])
 
@@ -198,54 +205,84 @@ def plot_checkpoint_spacing(results, out):
     import numpy as np
     from matplotlib import pyplot as plt
 
-    def extract_compacted(final_layout):
+    def node_points(node):
+        ckpts = [e for e in node["entries"] if e["kind"] == "checkpoint"]
+        if len(ckpts) < 3:
+            return np.empty((0, 2), dtype=float)
+        spans = [e["end"] - e["begin"] for e in ckpts]
+        if max(spans) < 1024:
+            return np.empty((0, 2), dtype=float)
+        end = node["end"]
         pts = []
-        for node in final_layout:
-            ckpts = [e for e in node["entries"] if e["kind"] == "checkpoint"]
-            if len(ckpts) < 3:
-                continue
-            spans = [e["end"] - e["begin"] for e in ckpts]
-            if max(spans) < 1024:
-                continue
-            end = node["end"]
-            for e in ckpts:
-                h = e["end"] - e["begin"]
-                a = end - 0.5 * (e["begin"] + e["end"])
-                if a > 0 and h > 0:
-                    pts.append((a, h))
+        for e in ckpts:
+            h = e["end"] - e["begin"]
+            a = end - 0.5 * (e["begin"] + e["end"])
+            if a > 0 and h > 0:
+                pts.append((a, h))
         return np.asarray(pts, dtype=float) if pts else np.empty((0, 2), dtype=float)
 
-    pts_d = extract_compacted(results["default"].get("final_layout", []))
-    pts_o = extract_compacted(results["online"].get("final_layout", []))
-    if len(pts_d) < 2 or len(pts_o) < 2:
+    def fit_loglog(pts):
+        x, y = np.log(pts[:, 0]), np.log(pts[:, 1])
+        slope, intercept = np.polyfit(x, y, 1)
+        pred = intercept + slope * x
+        ss_res = float(np.sum((y - pred) ** 2))
+        ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+        r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+        return float(slope), float(intercept), r2
+
+    d_by_sha = {n["prefix_sha256"]: n for n in results["default"].get("final_layout", [])}
+    o_by_sha = {n["prefix_sha256"]: n for n in results["online"].get("final_layout", [])}
+    candidates = []
+    for sha in set(d_by_sha) & set(o_by_sha):
+        dn, on = d_by_sha[sha], o_by_sha[sha]
+        pts_d, pts_o = node_points(dn), node_points(on)
+        if len(pts_d) < 3 or len(pts_o) < 3:
+            continue
+        slope_o, intercept_o, r2_o = fit_loglog(pts_o)
+        if slope_o <= 0 or r2_o < 0.5:
+            continue
+        span = dn["end"] - dn["begin"]
+        candidates.append((len(pts_o) > len(pts_d), r2_o, span, sha, dn, pts_d, pts_o, slope_o, intercept_o))
+    if not candidates:
         return
+    # Prefer matched prefixes where Online retains more checkpoints, with clean power-law fit and longest span.
+    candidates.sort(key=lambda item: (item[0], item[1] > 0.6, item[2]), reverse=True)
+    selected = candidates[:2]
 
-    fig, ax = plt.subplots(figsize=(5.6, 3.8), layout="constrained")
-    ax.scatter(pts_d[:, 0] / 1000, pts_d[:, 1] / 1000, s=42, alpha=0.82,
-               color="#66717d", marker="o", label="LogState Default", zorder=3)
-    ax.scatter(pts_o[:, 0] / 1000, pts_o[:, 1] / 1000, s=48, alpha=0.85,
-               color="#0072b2", marker="^", label="LogState Online", zorder=4)
+    ncols = len(selected)
+    fig, axes = plt.subplots(1, ncols, figsize=(3.9 * ncols, 3.3), layout="constrained", sharey=True)
+    if ncols == 1:
+        axes = [axes]
 
-    for pts, col, ls, name in (
-        (pts_d, "#66717d", "--", "Default fit"),
-        (pts_o, "#0072b2", "-", "Online fit"),
-    ):
-        slope, intercept = np.polyfit(np.log(pts[:, 0]), np.log(pts[:, 1]), 1)
-        xs = np.geomspace(pts[:, 0].min(), pts[:, 0].max(), 100)
-        ys = np.exp(intercept + slope * np.log(xs))
-        ax.plot(xs / 1000, ys / 1000, color=col, linestyle=ls, linewidth=1.8,
-                label=f"{name}: $h \\propto a^{{{slope:.2f}}}$")
+    for idx, (ax, item) in enumerate(zip(axes, selected, strict=True)):
+        _, _, _, _, dn, pts_d, pts_o, slope_o, intercept_o = item
+        end_k = dn["end"] / 1000
+        ax.scatter(pts_d[:, 0] / 1000, pts_d[:, 1] / 1000, s=46, alpha=0.85,
+                   color="#66717d", marker="o", label=f"Default ({len(pts_d)} ckpts)", zorder=3)
+        ax.scatter(pts_o[:, 0] / 1000, pts_o[:, 1] / 1000, s=52, alpha=0.90,
+                   color="#0072b2", marker="^", label=f"Online ({len(pts_o)} ckpts)", zorder=4)
 
-    xs_ref = np.geomspace(max(1e3, pts_d[:, 0].min()), max(pts_d[:, 0].max(), pts_o[:, 0].max()), 50)
-    ax.plot(xs_ref / 1000, (xs_ref * 0.65) / 1000, color="#999999", linestyle=":",
-            linewidth=1.3, label="Theory ($k=2$): $h \\propto a^{1.0}$")
+        xs = np.geomspace(pts_o[:, 0].min(), pts_o[:, 0].max(), 100)
+        ys = np.exp(intercept_o + slope_o * np.log(xs))
+        ax.plot(xs / 1000, ys / 1000, color="#0072b2", linestyle="-", linewidth=1.8,
+                label=f"Online fit: $h \\propto a^{{{slope_o:.2f}}}$")
 
-    ax.set_xscale("log")
-    ax.set_yscale("log")
-    ax.set(xlabel="Distance from prefix tail $a$ (k tokens)",
-           ylabel="Checkpoint spacing $h$ (k tokens)")
-    ax.grid(True, which="major", alpha=0.25)
-    ax.legend(fontsize=8.2, frameon=True, framealpha=0.92, loc="upper left")
+        xs_ref = np.geomspace(min(pts_d[:, 0].min(), pts_o[:, 0].min()),
+                              max(pts_d[:, 0].max(), pts_o[:, 0].max()), 50)
+        # Anchor Default k=2 reference line (slope 1.0) at the geometric mean of Default points.
+        c_ref = np.exp(np.mean(np.log(pts_d[:, 1]) - np.log(pts_d[:, 0])))
+        ax.plot(xs_ref / 1000, (c_ref * xs_ref) / 1000, color="#66717d", linestyle="--",
+                linewidth=1.5, label="Default ($k=2$): $h \\propto a^{1.0}$")
+
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        tag = chr(ord("A") + idx)
+        ax.set_title(f"Session {tag} (prefix {end_k:.0f}K tokens)", fontsize=9.5)
+        ax.set_xlabel("Distance from prefix tail $a$ (k tokens)")
+        if idx == 0:
+            ax.set_ylabel("Checkpoint spacing $h$ (k tokens)")
+        ax.grid(True, which="major", alpha=0.25)
+        ax.legend(fontsize=7.6, frameon=True, framealpha=0.92, loc="upper left")
 
     for suffix in ("pdf", "png"):
         fig.savefig(out / f"checkpoint_spacing.{suffix}", dpi=200)

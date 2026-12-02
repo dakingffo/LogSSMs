@@ -8,10 +8,7 @@ The default output directory is `experiment/microbenchmark/results`.
 On 2× A800 GPUs, use the Qwen3.6-27B checkpoint configuration and TP=2.
 
 ```bash
-export CUDA_HOME=/home/daking/.conda/envs/daking
-export PATH="$CUDA_HOME/bin:$PATH"
-CUDA_VISIBLE_DEVICES=0,1 PYTHONPATH=.:python LOGSSMS_PROFILE_SCHEDULER=0 \
-  conda run --no-capture-output -n daking python -m experiment.microbenchmark.run_kernel_microbench \
+CUDA_VISIBLE_DEVICES=0,1 bash scripts/microbenchmark.sh kernel \
   --model-path /path/to/Qwen3.6-27B --tp-size 2 --dummy-weight --state-cache-dtype auto \
   --lengths 1024,2048,4096,8192 --warmup 3 --iters 10
 ```
@@ -40,8 +37,7 @@ medians and interpolated P99s in milliseconds.
 For a local smoke test with Qwen3.5-2B, reuse the CUDA environment above.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 PYTHONPATH=.:python LOGSSMS_PROFILE_SCHEDULER=0 \
-  conda run --no-capture-output -n daking python -m experiment.microbenchmark.run_kernel_microbench \
+CUDA_VISIBLE_DEVICES=0 bash scripts/microbenchmark.sh kernel \
   --model-path /home/daking/models/huggingface/Qwen3.5-2B --tp-size 1 \
   --dummy-weight --state-cache-dtype auto --lengths 1024 --warmup 1 --iters 2 \
   --out-dir /tmp/logssms-microbench-smoke
@@ -57,7 +53,7 @@ shuts down the server after all requests complete and then extracts the final
 rank profiles.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 bash experiment/microbenchmark/run_serving.sh /path/to/Qwen3.6-27B
+CUDA_VISIBLE_DEVICES=0,1 bash scripts/microbenchmark.sh serving /path/to/Qwen3.6-27B
 ```
 
 Scheduler profiling is enabled with `LOGSSMS_PROFILE_SCHEDULER=1`.
@@ -72,8 +68,7 @@ and `history.json`. A complete `Scheduler profile:` JSON block in
 `server.log` is also accepted.
 
 ```bash
-PYTHONPATH=.:python python -m experiment.microbenchmark.extract_main_exp_overhead \
-  --run-dir "$RUN_DIR"
+bash scripts/microbenchmark.sh extract --run-dir "$RUN_DIR"
 ```
 
 Set `RUN_DIR` to the completed run directory. The extractor compares each child
@@ -103,7 +98,7 @@ computing the percentiles. With a missing profiler snapshot,
 ## Plot and tables
 
 ```bash
-PYTHONPATH=.:python python -m experiment.microbenchmark.plot \
+bash scripts/microbenchmark.sh plot \
   --kernel-json experiment/microbenchmark/results/kernel_microbench.json \
   --overhead-json experiment/microbenchmark/results/main_exp_overhead.json
 ```

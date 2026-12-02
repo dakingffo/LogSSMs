@@ -361,6 +361,9 @@ class LogRadixTree {
             nb->kv.assign(n.kv_data(), n.kv_data() + old_len);
           }
           n.buf = std::move(nb); n.buf_offset = 0;
+        } else if (static_cast<int32_t>(n.buf->tokens.size()) != old_len) {
+          n.buf->tokens.resize(old_len);
+          n.buf->kv.resize(old_len);
         }
         n.buf->tokens.insert(n.buf->tokens.end(), tokens + prev_len, tokens + inserted);
         n.buf->kv.insert(n.buf->kv.end(), kv_indices + prev_len, kv_indices + inserted);

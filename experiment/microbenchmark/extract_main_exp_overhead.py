@@ -184,10 +184,7 @@ def cpu_stats(profile: dict, tags: set[str]) -> dict:
     def add_requests(detail: dict) -> None:
         for req in detail.get("requests", []):
             if req.get("tag") in tags:
-                add("request.match", combined_time(
-                    req.get("exclusive_stages_ms", {}), ("match_req", "init_with_handle"),
-                    allow_partial=True,
-                ))
+                add("request.match", req.get("exclusive_stages_ms", {}).get("match_req"))
 
     schedule = profile["schedule_profile"]
     for detail in schedule.get("no_batch_samples", []):

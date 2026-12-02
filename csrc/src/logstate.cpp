@@ -441,20 +441,20 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
           }
           if (total_len > avail) { out.Set("admitted", false); return out; }
         }
+        int32_t fn = static_cast<int32_t>(rnode);
+        if (clen > 0 && core->tree.node(fn).depth > clen) fn = core->tree.node_at_depth(fn, static_cast<int32_t>(clen));
         core->tree.pin_recovery(rslots, false);
-        if (clen > 0) core->tree.lock(static_cast<int32_t>(rnode), false, static_cast<int32_t>(clen));
+        if (clen > 0) core->tree.lock(fn, false, static_cast<int32_t>(clen));
         int32_t avail = core->admission_capacity();
         bool ok = (total_len <= avail) ||
                   (has_adm && !dec_rows.empty() &&
                    total_len <= avail + core->planner.active_reclaimable_frames(core->req_states, dec_rows, core->protected_prefixes));
         if (!ok) {
-          if (clen > 0) core->tree.lock(static_cast<int32_t>(rnode), true, static_cast<int32_t>(clen));
+          if (clen > 0) core->tree.lock(fn, true, static_cast<int32_t>(clen));
           core->tree.pin_recovery(rslots, true);
           out.Set("admitted", false);
           return out;
         }
-        int32_t fn = static_cast<int32_t>(rnode);
-        if (clen > 0 && core->tree.node(fn).depth > clen) fn = core->tree.node_at_depth(fn, static_cast<int32_t>(clen));
         if (mlen > 0 && (!texact || tchildren)) {
           int32_t tn = static_cast<int32_t>(tnode);
           if (core->tree.node(tn).alive && mlen <= core->tree.node(tn).depth) {

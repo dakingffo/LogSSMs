@@ -432,12 +432,17 @@ def _plot(
             reference_y = [y[0] * x[0] / distance for distance in reference_x]
             reference = reference_x, reference_y
 
+    from matplotlib.ticker import LogFormatterMathtext, LogLocator, MaxNLocator, FuncFormatter
+
     if reference is not None:
         ccdf_axis.plot(*reference, "--", color="black", label=r"$d^{-1}$ reference")
-    density_axis.set_ylabel("Hit density", fontsize=14)
+    density_axis.set_ylabel(r"Hit density ($\times 10^{-3}$)", fontsize=13)
+    density_axis.yaxis.set_major_locator(MaxNLocator(nbins=4))
+    density_axis.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v * 1e3:g}"))
     ccdf_axis.set_xscale("log")
     ccdf_axis.set_yscale("log")
-    ccdf_axis.set_ylabel("CCDF", fontsize=14)
+    ccdf_axis.set_ylabel("CCDF", fontsize=13)
+    ccdf_axis.set_xlabel("Distance from prefix tail (tokens)", fontsize=13)
     if max_distance is not None:
         density_axis.set_xlim(0, max_distance)
         if 0 < highlight_end < max_distance:
@@ -447,22 +452,30 @@ def _plot(
             left = density.bin_width
         ccdf_axis.set_xlim(left, max_distance)
     ccdf_axis.set_ylim(bottom=1e-3)
+    ccdf_axis.yaxis.set_major_locator(LogLocator(base=10, numticks=5))
+    ccdf_axis.yaxis.set_major_formatter(LogFormatterMathtext(base=10))
+
+    density_ticks = [t for t in (0, 256, 512, 768, 1024) if t <= density_axis.get_xlim()[1]]
+    density_axis.set_xticks(density_ticks, labels=[str(t) for t in density_ticks])
+
+    ccdf_left, ccdf_right = ccdf_axis.get_xlim()
+    ccdf_ticks = [t for t in (256, 512, 768, 1024) if ccdf_left <= t <= ccdf_right]
+    if highlight_end not in ccdf_ticks and ccdf_left <= highlight_end <= ccdf_right:
+        ccdf_ticks = sorted(ccdf_ticks + [highlight_end])
+    ccdf_axis.set_xticks(ccdf_ticks, labels=[str(t) for t in ccdf_ticks])
+
     for axis in (density_axis, ccdf_axis):
-        right = axis.get_xlim()[1]
-        axis.set_xticks([highlight_end, right], labels=[f"{highlight_end} token", f"{right:g} token"])
-        axis.get_xticklabels()[0].set_horizontalalignment("right")
-        axis.get_xticklabels()[-1].set_horizontalalignment("right")
-        axis.tick_params(axis="x", which="major", labelsize=14)
+        axis.tick_params(axis="x", which="major", labelsize=11)
         axis.tick_params(axis="x", which="minor", labelbottom=False)
-        axis.tick_params(axis="y", which="both", labelleft=False)
-        axis.yaxis.get_offset_text().set_visible(False)
+        axis.tick_params(axis="y", which="major", labelsize=11)
+        axis.tick_params(axis="y", which="minor", labelleft=False)
         axis.axvspan(0, highlight_end, color="#66BB6A", alpha=0.10, linewidth=0, zorder=0)
         axis.axvline(highlight_end, color="#55705B", linestyle="--", linewidth=1.2, alpha=0.85)
         axis.grid(alpha=0.25, which="both")
 
-    ccdf_axis.legend(loc="lower left", fontsize=14, framealpha=0.9)
-    figure.subplots_adjust(left=0.095, right=0.985, top=0.99, bottom=0.05, hspace=0.11)
-    figure.savefig(path, dpi=180)
+    ccdf_axis.legend(loc="lower left", fontsize=11, framealpha=0.92)
+    figure.subplots_adjust(left=0.18, right=0.97, top=0.98, bottom=0.09, hspace=0.18)
+    figure.savefig(path, dpi=220)
     plt.close(figure)
 
 

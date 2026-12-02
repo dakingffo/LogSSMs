@@ -25,7 +25,9 @@ from logssms.distributed.info import DistributedInfo
 from logssms.engine import Engine, ForwardOutput
 from logssms.engine.mixed_graph import MixedGraphRunner
 from logssms.models.config import RotaryConfig
+from logssms.models.falcon_h1 import FalconH1Config
 from logssms.models.qwen3_next import Qwen3_5Config
+from logssms.utils import div_even
 from logssms.scheduler.decode import DecodeManager
 from logssms.scheduler.prefill import PrefillManager
 from logssms.scheduler.profile import SchedulerProfiler
@@ -121,8 +123,8 @@ class MetadataPool(MHALogStatePool):
 class MarconiMetadataPool(HybridBlockPool):
     """Production block/group allocation with tensor storage on the meta device."""
 
-    def __init__(self, layout, num_blocks: int, dtype: torch.dtype):
-        super().__init__(layout, num_blocks, torch.device("meta"), dtype)
+    def __init__(self, layout, num_blocks: int, dtype: torch.dtype, state_dtype: torch.dtype | None = None):
+        super().__init__(layout, num_blocks, torch.device("meta"), dtype, state_dtype=state_dtype)
         self._device = torch.device("cpu")
         self.group_table = torch.zeros(num_blocks, layout.state_groups, device="cpu", dtype=torch.int64)
 
@@ -156,11 +158,71 @@ _KNOWN_MODEL_DIMS = {
     "Qwen3.5-0.8B": (8, 1024, 3584),
     "Qwen3.5-2B": (8, 2048, 6144),
     "Qwen3.5-4B": (16, 2560, 9216),
+    "Falcon-H1-3B": (10, 2560, 6144),
 }
 
 
-def _marconi_model_config(case, max_seq_len):
+def _resolve_state_dtype(case, model_config, dtype: torch.dtype = torch.bfloat16) -> torch.dtype:
+    raw = case.get("state_cache_dtype")
+    if raw is None:
+        return dtype
+    key = str(raw).lower()
+    if key == "auto":
+        return model_config.resolved_state_dtype(dtype)
+    mapping = {
+        "bfloat16": torch.bfloat16,
+        "bf16": torch.bfloat16,
+        "float16": torch.float16,
+        "fp16": torch.float16,
+        "float32": torch.float32,
+        "fp32": torch.float32,
+    }
+    if key not in mapping:
+        raise ValueError(f"Unsupported state_cache_dtype in case: {raw!r}")
+    return mapping[key]
+
+
+def _build_model_config(case, max_seq_len):
     model = case["model"]
+    name = model.get("name", "")
+    recurrent_type = model.get("recurrent_type")
+    if recurrent_type == "mamba2" or name.startswith("Falcon-H1"):
+        attn_layers, lin_layers = model["attention_layers"], model["linear_layers"]
+        if attn_layers != lin_layers:
+            raise ValueError("Falcon-H1 requires parallel attention and Mamba-2 at every layer")
+        defaults = _KNOWN_MODEL_DIMS.get(name, (10, 2560, 6144))
+        return FalconH1Config(
+            num_layers=attn_layers,
+            num_qo_heads=model.get("attention_heads", defaults[0]),
+            num_kv_heads=model["kv_heads"],
+            head_dim=model["head_dim"],
+            hidden_size=model.get("hidden_size", defaults[1]),
+            vocab_size=model.get("vocab_size", 65537),
+            rms_norm_eps=1e-5,
+            rotary_config=RotaryConfig(model["head_dim"], max_seq_len, 100000000000.0, None),
+            tie_word_embeddings=False,
+            architectures=["FalconH1ForCausalLM"],
+            intermediate_size=model.get("intermediate_size", defaults[2]),
+            mamba_num_heads=model["linear_value_heads"],
+            mamba_num_groups=model["linear_key_heads"],
+            mamba_head_dim=model["linear_value_dim"],
+            mamba_state_dim=model["linear_key_dim"],
+            mamba_conv_kernel_size=model["conv_width"],
+            mamba_conv_bias=True,
+            mamba_proj_bias=False,
+            projectors_bias=False,
+            mamba_rms_norm=True,
+            mamba_norm_before_gate=False,
+            embedding_multiplier=1.0,
+            lm_head_multiplier=0.015625,
+            attention_in_multiplier=1.0,
+            attention_out_multiplier=1.0,
+            key_multiplier=1.0,
+            ssm_in_multiplier=1.0,
+            ssm_out_multiplier=1.0,
+            ssm_multipliers=(1.0, 1.0, 1.0, 1.0, 1.0),
+            mlp_multipliers=(1.0, 1.0),
+        )
     attn_layers, lin_layers = model["attention_layers"], model["linear_layers"]
     total_layers = attn_layers + lin_layers
     interval = max(1, total_layers // max(1, attn_layers))
@@ -168,7 +230,7 @@ def _marconi_model_config(case, max_seq_len):
         "full_attention" if (i + 1) % interval == 0 else "linear_attention"
         for i in range(total_layers)
     ]
-    defaults = _KNOWN_MODEL_DIMS.get(model.get("name"), (16, 2560, 9216))
+    defaults = _KNOWN_MODEL_DIMS.get(name, (16, 2560, 9216))
     num_qo_heads = model.get("attention_heads", defaults[0])
     hidden_size = model.get("hidden_size", defaults[1])
     intermediate_size = model.get("intermediate_size", defaults[2])
@@ -183,6 +245,7 @@ def _marconi_model_config(case, max_seq_len):
         rotary_config=RotaryConfig(64, max_seq_len, 10000000.0, None),
         tie_word_embeddings=True,
         architectures=["Qwen3_5ForConditionalGeneration"],
+        default_state_dtype="float32",
         layer_types=layer_types,
         linear_num_key_heads=model["linear_key_heads"],
         linear_num_value_heads=model["linear_value_heads"],
@@ -202,11 +265,17 @@ def _marconi_model_config(case, max_seq_len):
     )
 
 
+_marconi_model_config = _build_model_config
+
+
 def _make_marconi_manager(case, max_seq_len, *, block_size=128, bootstrap_multiplier=5):
+    model_config = _build_model_config(case, max_seq_len)
+    state_dtype = _resolve_state_dtype(case, model_config, torch.bfloat16)
     config = SimpleNamespace(
-        model_config=_marconi_model_config(case, max_seq_len),
+        model_config=model_config,
         tp_info=DistributedInfo(0, case["tp_size"]),
         dtype=torch.bfloat16,
+        state_dtype=state_dtype,
         cache_config=MarconiCacheConfig(block_size=block_size, bootstrap_multiplier=bootstrap_multiplier),
         max_running_req=case["max_running_requests"],
         max_seq_len=max_seq_len,
@@ -219,7 +288,7 @@ def _make_marconi_manager(case, max_seq_len, *, block_size=128, bootstrap_multip
         num_blocks, num_blocks * layout.block_size, max_seq_len, max_len,
         layout, num_blocks, 0,
     )
-    pool = MarconiMetadataPool(layout, num_blocks, config.dtype)
+    pool = MarconiMetadataPool(layout, num_blocks, config.dtype, state_dtype=state_dtype)
     dummy_page, = pool.allocator.allocate(1)
     dummy_state = pool.allocate_state()
     pool.zero_state(dummy_state)
@@ -240,22 +309,28 @@ def make_manager(case, mode, max_seq_len, window, half_life, *, enable_hit_mater
             block_size=case.get("marconi_block_size", block_size),
             bootstrap_multiplier=case.get("marconi_bootstrap_multiplier", bootstrap_multiplier),
         )
-    model, tp, g = case["model"], case["tp_size"], case.get("granularity", LogStateCacheConfig.granularity)
+    tp, g = case["tp_size"], case.get("granularity", LogStateCacheConfig.granularity)
     assert tp == case["gpu_count"] == 2
-    frame_bytes = (2 * model["attention_layers"] * g * (model["kv_heads"] // tp)
-                   * model["head_dim"] * torch.bfloat16.itemsize)
+    model_config = _build_model_config(case, max_seq_len)
+    spec = model_config.make_linear_cache_spec(tp)
+    state_dtype = _resolve_state_dtype(case, model_config, torch.bfloat16)
+    kv_heads_per_rank = div_even(model_config.num_kv_heads, tp, allow_replicate=True)
+    frame_bytes = (2 * model_config.num_attention_layers * g * kv_heads_per_rank
+                   * model_config.head_dim * torch.bfloat16.itemsize)
+    num_v_heads, head_k_dim, head_v_dim = spec.state_shape
+    conv_dim, state_len = spec.conv_shape
     pool = MetadataPool(
         num_frames=case["cache_bytes_per_rank"] // frame_bytes,
         page_size=g, granularity=g,
-        num_attention_layers=model["attention_layers"],
-        num_kv_heads=model["kv_heads"] // tp, head_dim=model["head_dim"],
-        num_linear_layers=model["linear_layers"],
-        num_key_heads=model["linear_key_heads"] // tp,
-        num_value_heads=model["linear_value_heads"] // tp,
-        head_k_dim=model["linear_key_dim"], head_v_dim=model["linear_value_dim"],
-        conv_dim=(2 * model["linear_key_heads"] * model["linear_key_dim"]
-                  + model["linear_value_heads"] * model["linear_value_dim"]) // tp,
-        state_len=model["conv_width"] - 1, dtype=torch.bfloat16,
+        num_attention_layers=model_config.num_attention_layers,
+        num_kv_heads=kv_heads_per_rank, head_dim=model_config.head_dim,
+        num_linear_layers=spec.num_layers,
+        num_key_heads=spec.num_groups,
+        num_value_heads=num_v_heads,
+        head_k_dim=head_k_dim, head_v_dim=head_v_dim,
+        conv_dim=conv_dim, state_len=state_len,
+        dtype=torch.bfloat16, recurrent_type=spec.recurrent_type,
+        state_dtype=state_dtype,
     )
     rows = case["max_running_requests"] + 1
     resources = CacheResources(

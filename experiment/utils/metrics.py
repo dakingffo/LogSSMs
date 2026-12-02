@@ -90,6 +90,37 @@ def summarize(
     }
 
 
+def _steady_state_throughput(
+    records: list[dict], cutoff_quantile: float = 0.5,
+) -> tuple[float, float, int]:
+    """Compute output throughput over the non-tail window while >= (1 - q) streams remain active."""
+    stream_ends: dict[Any, float] = {}
+    window_start = min(record["tics"][0] for record in records)
+    for record in records:
+        key = record.get("tree_id")
+        if key is None:
+            key = record.get("session_id")
+        if key is None:
+            key = record["uid"]
+        end = record["tics"][-1]
+        prev = stream_ends.get(key)
+        if prev is None or end > prev:
+            stream_ends[key] = end
+    ordered_ends = sorted(stream_ends.values())
+    if len(ordered_ends) <= 1:
+        window_end = ordered_ends[0]
+    else:
+        idx = min(len(ordered_ends) - 1, max(0, int((len(ordered_ends) - 1) * cutoff_quantile)))
+        window_end = ordered_ends[idx]
+    duration = window_end - window_start
+    steady_tokens = sum(
+        1 for record in records for ts in record["tics"][1:-2]
+        if window_start <= ts <= window_end
+    )
+    rate = steady_tokens / duration if duration > 0 else 0.0
+    return rate, duration, steady_tokens
+
+
 def summarize_requests(
     records: list[dict], output_len: int, api: str, *, ignore_eos: bool,
 ) -> dict:
@@ -138,7 +169,15 @@ def summarize_requests(
         later - earlier for tics in tics_all
         for earlier, later in zip(tics[1:-3], tics[2:-2], strict=True)
     ]
+    steady_rate, steady_window_s, steady_out_tokens = _steady_state_throughput(records)
+    raw_output_rate = stats["output_tok_per_s"]
     stats.update(
+        output_tok_per_s=steady_rate,
+        decode_tok_per_s=steady_rate,
+        raw_output_tok_per_s=raw_output_rate,
+        steady_window_s=steady_window_s,
+        steady_out_tokens=steady_out_tokens,
+        steady_cutoff_quantile=0.5,
         cache=cache, exact_continuations=continuations,
         single_token_responses=sum(len(tics) == 4 for tics in tics_all),
         empty_responses=sum(len(tics) == 3 for tics in tics_all),

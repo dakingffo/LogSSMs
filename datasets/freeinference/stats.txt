@@ -1,0 +1,12 @@
+source:                 harvardMadsys/freeinference_agentic_trace (2026-09-01.jsonl.zst)
+compressed_size:        9.9 MB
+block_tokens:           16 (o200k_base chained blocks)
+top_level_sessions:     275 (all harnesses; ~50% hermes general agent)
+sample40_turns_p50:     26
+sample40_turns_p90:     220
+sample40_turns_max:     942
+sample40_ctx_p50:       125,536
+sample40_ctx_p90:       290,944
+sample40_ctx_max:       394,928
+sample40_intra_hit:     98.14%
+sample40_non128_hits:   88.0%

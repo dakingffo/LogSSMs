@@ -60,8 +60,8 @@ class MHALogStatePool:
         self._maint_stream = torch.cuda.Stream(device=self._device) if is_cuda else None
         self._maint_input_ready = torch.cuda.Event() if is_cuda else None
         self._maint_done = torch.cuda.Event() if is_cuda else None
-        self._desc_ring: list[list[object]] = [[None, None, torch.cuda.Event(), False] for _ in range(8)] if is_cuda else []
-        self._rel_ring: list[list[object]] = [[None, None, torch.cuda.Event(), False] for _ in range(8)] if is_cuda else []
+        self._desc_ring: list[list[object]] = [[None, None, torch.cuda.Event(), False] for _ in range(64)] if is_cuda else []
+        self._rel_ring: list[list[object]] = [[None, None, torch.cuda.Event(), False] for _ in range(64)] if is_cuda else []
         self._desc_ring_idx = self._rel_ring_idx = 0
 
     @property
@@ -212,7 +212,7 @@ class MHALogStatePool:
                 n, p_n, c_n, d_n = indices.numel(), payload.numel(), conv.numel(), decay.numel()
                 total = n + p_n + c_n + d_n
                 buf = self._desc_ring[self._desc_ring_idx]
-                self._desc_ring_idx = (self._desc_ring_idx + 1) & 7
+                self._desc_ring_idx = (self._desc_ring_idx + 1) & 63
                 pin, dev, ev, recorded = buf
                 if recorded and not ev.query():
                     ev.synchronize()
@@ -322,7 +322,7 @@ class MHALogStatePool:
             from logssms.kernel.metadata import write_slot_descriptors
             n = len(slots)
             buf = self._rel_ring[self._rel_ring_idx]
-            self._rel_ring_idx = (self._rel_ring_idx + 1) & 7
+            self._rel_ring_idx = (self._rel_ring_idx + 1) & 63
             pin, dev, ev, recorded = buf
             if recorded and not ev.query():
                 ev.synchronize()

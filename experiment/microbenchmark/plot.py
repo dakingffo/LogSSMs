@@ -11,6 +11,8 @@ SERIES = (
     ("prefill", "Prefill", "#28638c"),
     ("parallel_construction", "ParallelConstructionKernel", "#287d66"),
 )
+GPU_BAR_COLOR = "#7062a3"
+CPU_BAR_COLOR = "#c46d2d"
 CPU_PANEL = {
     "request.match": "Match request",
     "prepare.allocate_and_evict": "Allocate and evict",
@@ -115,7 +117,7 @@ def plot_kernel(axis, results: list[dict]) -> None:
     axis.legend(ncols=len(SERIES), loc="lower center", bbox_to_anchor=(0.5, 1))
 
 
-def plot_stage_times(axis, samples: dict, labels: dict) -> None:
+def plot_stage_times(axis, samples: dict, labels: dict, color: str) -> None:
     rows = [(label, samples[key]) for key, label in labels.items() if key in samples]
     if not rows:
         axis.text(0.5, 0.5, "No matching profile samples", ha="center", va="center",
@@ -125,7 +127,7 @@ def plot_stage_times(axis, samples: dict, labels: dict) -> None:
         return
     labels, stats = zip(*rows, strict=True)
     positions = range(len(rows))
-    median_bar = axis.barh(positions, [row["p50"] for row in stats], color="#287d66", height=0.55)
+    median_bar = axis.barh(positions, [row["p50"] for row in stats], color=color, height=0.55)
     p95_marker = axis.scatter([row["p95"] for row in stats], positions, marker="|", color="#242b32")
     p99_marker = axis.scatter([row["p99"] for row in stats], positions, marker="o", s=12, color="#242b32")
     axis.set_yticks(positions, labels)
@@ -139,9 +141,9 @@ def plot_serving(decode_axis, cpu_axis, overhead: dict) -> None:
     if not overhead["prefix_reuse"]["verified_reuse"]:
         title += "\nPrefix reuse unverified"
     decode_axis.set(title=title, xlabel="CUDA event time (ms)")
-    plot_stage_times(decode_axis, overhead["forward_gpu_ms"], GPU_PANEL)
+    plot_stage_times(decode_axis, overhead["forward_gpu_ms"], GPU_PANEL, GPU_BAR_COLOR)
     cpu_axis.set(title="CPU scheduler stages", xlabel="Host time (µs)")
-    plot_stage_times(cpu_axis, overhead["scheduler_cpu_us"], CPU_PANEL)
+    plot_stage_times(cpu_axis, overhead["scheduler_cpu_us"], CPU_PANEL, CPU_BAR_COLOR)
 
 
 def render(out_dir: Path, kernel: dict, overhead: dict | None) -> None:

@@ -4,8 +4,10 @@ import gzip
 import hashlib
 import json
 import random
+import subprocess
 from bisect import bisect_right
 from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from itertools import chain, count, islice
 from pathlib import Path
@@ -79,6 +81,8 @@ _ALIASES = {
     "openassistant/oasst2": "oasst2",
     "agentic_coding"  : "agentic_coding_trajectories",
     "agentic_coding_trajectories": "agentic_coding_trajectories",
+    "freeinference": "freeinference",
+    "freeinference_agentic_trace": "freeinference",
 }
 
 
@@ -315,12 +319,34 @@ def _parse_custom(record: dict[str, Any]) -> DatasetRecord:
     )
 
 
+@contextmanager
+def _open_zstd_text(path: Path):
+    try:
+        import zstandard
+    except ImportError:
+        with subprocess.Popen(
+            ["zstd", "-dc", str(path)], stdout=subprocess.PIPE, text=True, encoding="utf-8",
+        ) as decoder:
+            try:
+                yield decoder.stdout
+                status = decoder.wait()
+                if status:
+                    raise subprocess.CalledProcessError(status, decoder.args)
+            finally:
+                if decoder.poll() is None:
+                    decoder.terminate()
+    else:
+        with zstandard.open(path, "rt", encoding="utf-8") as file:
+            yield file
+
+
 def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
-    file = (
+    stream = (
         gzip.open(path, "rt", encoding="utf-8")
-        if path.suffix == ".gz" else path.open(encoding="utf-8")
+        if path.suffix == ".gz" else _open_zstd_text(path)
+        if path.suffix == ".zst" else path.open(encoding="utf-8")
     )
-    with file:
+    with stream as file:
         for line in file:
             if line.strip():
                 yield json.loads(line)
@@ -328,7 +354,9 @@ def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
 
 def _common_token_prefix(left, right):
     if isinstance(left, BlockPrompt) and isinstance(right, BlockPrompt):
-        return left.width * next(
+        if left.block_size != right.block_size:
+            raise ValueError("Cannot compare block prompts with different block sizes")
+        return left.block_size * next(
             (i for i, (a, b) in enumerate(zip(left.blocks, right.blocks)) if a != b),
             min(len(left.blocks), len(right.blocks)),
         )
@@ -339,9 +367,19 @@ def _common_token_prefix(left, right):
 
 
 class BlockPrompt:
-    def __init__(self, blocks, width):
+    def __init__(self, blocks, width=None, *, block_size=None):
+        if block_size is not None:
+            if width is not None and width != block_size:
+                raise ValueError("Conflicting block prompt sizes")
+            width = block_size
+        if width is None:
+            raise TypeError("BlockPrompt requires a block size")
         self.blocks = blocks
         self.width = width
+
+    @property
+    def block_size(self):
+        return self.width
 
     def __len__(self):
         return len(self.blocks) * self.width
@@ -444,6 +482,90 @@ def _load_agent_replay_records(
     return records
 
 
+def _freeinference_requests(session: dict, harness=None) -> Iterator[tuple[dict, str | None]]:
+    harness = session.get("harness", harness)
+    for request in session["requests"]:
+        if request.get("block_ids"):
+            yield request, harness
+        for call in request.get("tool_calls") or []:
+            for key in ("subagent_session", "subagent"):
+                subagent = call.get(key)
+                if isinstance(subagent, dict):
+                    yield from _freeinference_requests(subagent, harness)
+
+
+def _load_freeinference_replay_records(
+    path: Path, session_limit: int | None, max_context: int | None,
+) -> list[dict]:
+    block_size = 16
+    records = []
+    bases: dict[int, int] = {}
+    # Give each trace block and synthetic output a disjoint positive int32 range
+    # above Qwen3.5's EOS token (248046).
+    next_token = 248047
+    with closing(_iter_jsonl(path)) as sessions:
+        for session in sessions:
+            requests = sorted(_freeinference_requests(session),
+                              key=lambda item: (item[0]["start_ms"], item[0]["step"]))
+            lengths = [
+                max(1, min(int((request.get("provider_tokens") or {}).get("completion") or 1), 1024))
+                for request, _ in requests
+            ]
+            if len(requests) < 2 or (max_context is not None and any(
+                len(request["block_ids"]) * block_size + length > max_context
+                for (request, _), length in zip(requests, lengths)
+            )):
+                continue
+
+            tree_id = session["session_id"]
+            seen_blocks: dict[int, str] = {}
+            by_uid: dict[str, dict] = {}
+            for index, ((request, harness), out_len) in enumerate(zip(requests, lengths)):
+                block_ids = tuple(map(int, request["block_ids"]))
+                # A chained hash identifies the entire prefix through this block.
+                # Previously seen blocks therefore occupy a contiguous prefix.
+                lo, hi = 0, len(block_ids)
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    if block_ids[mid] in seen_blocks:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                parent = by_uid[seen_blocks[block_ids[lo - 1]]] if lo else None
+                if parent is not None and parent["tree_id"] != tree_id:
+                    raise ValueError(f"Cross-tree FreeInference parent in {tree_id!r}")
+
+                blocks = []
+                for block_id in block_ids:
+                    if block_id not in bases:
+                        bases[block_id] = next_token
+                        next_token += block_size
+                    blocks.append(bases[block_id])
+                output_end = next_token + out_len
+                if output_end > 2**31:
+                    raise ValueError("FreeInference token IDs exceed the int32 range")
+                uid = f"{tree_id}:{index}"
+                record = dict(
+                    uid=uid, tree_id=tree_id, harness=harness,
+                    depth=parent["depth"] + 1 if parent is not None else 0,
+                    t=max(0.0, (request["start_ms"] - session["start_ms"]) / 1000.0),
+                    prompt_token_ids=BlockPrompt(tuple(blocks), block_size=block_size),
+                    generated_token_ids=list(range(next_token, output_end)),
+                    output_cap=out_len, ignore_eos=True,
+                    parent=parent["uid"] if parent is not None else None,
+                    dispatch_index=len(records),
+                )
+                next_token = output_end
+                by_uid[uid] = record
+                seen_blocks.update(dict.fromkeys(block_ids, uid))
+                records.append(record)
+            if session_limit is not None:
+                session_limit -= 1
+                if session_limit == 0:
+                    break
+    return records
+
+
 @dataclass(frozen=True)
 class ReplayHistory:
     path: Path
@@ -460,13 +582,21 @@ def load_replay_history(
     """Read a token history or an agent trace into scheduler replay records."""
     path = resolve_dataset_path(source)
     if path.is_dir():
-        path = path / "traces.jsonl"
-    if path.name.endswith((".jsonl", ".jsonl.gz")):
+        freeinference = path / "2026-09-01.jsonl.zst"
+        if freeinference.is_file():
+            path = freeinference
+        elif (path / "traces.jsonl").is_file():
+            path = path / "traces.jsonl"
+        else:
+            path = next(iter(sorted(path.glob("*.jsonl.zst"))), path / "traces.jsonl")
+    if path.name.endswith((".jsonl", ".jsonl.gz", ".jsonl.zst")):
         if session_limit is not None and session_limit < 1:
             raise ValueError("Trace session limit must be positive")
         if max_context is not None and max_context < 1:
             raise ValueError("Trace context limit must be positive")
-        return ReplayHistory(path, _load_agent_replay_records(path, session_limit, max_context))
+        loader = (_load_freeinference_replay_records if path.suffix == ".zst"
+                  else _load_agent_replay_records)
+        return ReplayHistory(path, loader(path, session_limit, max_context))
     if session_limit is not None or max_context is not None:
         raise ValueError("Session selection requires Agent trace JSONL")
     with path.open(encoding="utf-8") as file:

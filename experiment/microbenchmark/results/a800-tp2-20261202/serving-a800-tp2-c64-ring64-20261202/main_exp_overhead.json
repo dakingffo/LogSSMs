@@ -1,0 +1,669 @@
+{
+  "run_dir": "/root/LogSSMs/experiment/microbenchmark/results/serving-a800-tp2-c64-ring64-20261202/logstate-c64",
+  "history_files": [
+    "history.json"
+  ],
+  "engine": "LogState",
+  "model": "/root/autodl-tmp/models/Qwen3.6-27B",
+  "concurrency": 64,
+  "mixed_batches": 472,
+  "output_tokens_per_request_limit": 1024,
+  "requests": 614,
+  "prefix_reuse": {
+    "construction": "child prompt = exact parent prompt + actual parent generated IDs + user suffix",
+    "verified_reuse": true,
+    "exact_continuations": 410,
+    "continuations_with_cache_metadata": 410,
+    "continuations_with_hits": 410,
+    "observed_reusable_history_tokens": 344765,
+    "cached_reusable_history_tokens": 327920,
+    "cached_generated_prefix_tokens": 272809,
+    "observed_reusable_history_hit_fraction": 0.9511406320247124
+  },
+  "report_cache": {
+    "source": "response.meta_info.cached_tokens",
+    "continuations": 410,
+    "expected_reusable_tokens": 344765,
+    "admitted_cached_tokens": 327920,
+    "admitted_hit_fraction": 0.9511406320247124,
+    "total_cached_tokens": 337008,
+    "overall_hit_fraction": 0.9132661633433962,
+    "continuations_with_hits": 410,
+    "cached_generated_prefix_tokens": 272809
+  },
+  "forward_gpu_ms": {
+    "decode.graph_replay": {
+      "count": 11157,
+      "p50": 26.790912628173828,
+      "p95": 29.0725887298584,
+      "p99": 30.472724533081056
+    },
+    "decode.prepare": {
+      "count": 11157,
+      "p50": 0.050464000552892685,
+      "p95": 1.819647979736328,
+      "p99": 2.0611891186237337
+    },
+    "decode.total": {
+      "count": 11157,
+      "p50": 27.044960021972656,
+      "p95": 30.387545776367187,
+      "p99": 31.666444931030274
+    },
+    "prefill.total": {
+      "count": 32,
+      "p50": 114.70060729980469,
+      "p95": 171.08849411010743,
+      "p99": 317.4785491943359
+    }
+  },
+  "decode_forward_by_batch": [
+    {
+      "batch_size": 1,
+      "padded_size": 1,
+      "graph_used": true,
+      "count": 1135,
+      "p50": 21.02351951599121,
+      "p95": 21.200428581237794,
+      "p99": 21.407661514282225
+    },
+    {
+      "batch_size": 2,
+      "padded_size": 2,
+      "graph_used": true,
+      "count": 154,
+      "p50": 20.82212734222412,
+      "p95": 21.440820503234864,
+      "p99": 22.13868625640869
+    },
+    {
+      "batch_size": 3,
+      "padded_size": 4,
+      "graph_used": true,
+      "count": 58,
+      "p50": 21.05998420715332,
+      "p95": 21.271000862121582,
+      "p99": 22.452710876464845
+    },
+    {
+      "batch_size": 4,
+      "padded_size": 4,
+      "graph_used": true,
+      "count": 146,
+      "p50": 21.12931251525879,
+      "p95": 21.465199947357178,
+      "p99": 22.505830574035645
+    },
+    {
+      "batch_size": 5,
+      "padded_size": 8,
+      "graph_used": true,
+      "count": 326,
+      "p50": 21.70531177520752,
+      "p95": 22.31012773513794,
+      "p99": 23.594159603118896
+    },
+    {
+      "batch_size": 6,
+      "padded_size": 8,
+      "graph_used": true,
+      "count": 310,
+      "p50": 21.792880058288574,
+      "p95": 24.079085063934325,
+      "p99": 25.742184448242188
+    },
+    {
+      "batch_size": 7,
+      "padded_size": 8,
+      "graph_used": true,
+      "count": 244,
+      "p50": 21.86796760559082,
+      "p95": 23.059198474884035,
+      "p99": 24.449813804626466
+    },
+    {
+      "batch_size": 8,
+      "padded_size": 8,
+      "graph_used": true,
+      "count": 83,
+      "p50": 21.93756866455078,
+      "p95": 23.018720626831055,
+      "p99": 29.851378021240233
+    },
+    {
+      "batch_size": 9,
+      "padded_size": 16,
+      "graph_used": true,
+      "count": 106,
+      "p50": 24.99126434326172,
+      "p95": 25.709311485290527,
+      "p99": 26.670370483398436
+    },
+    {
+      "batch_size": 10,
+      "padded_size": 16,
+      "graph_used": true,
+      "count": 147,
+      "p50": 24.980192184448242,
+      "p95": 25.85926685333252,
+      "p99": 27.157514915466308
+    },
+    {
+      "batch_size": 11,
+      "padded_size": 16,
+      "graph_used": true,
+      "count": 23,
+      "p50": 24.991615295410156,
+      "p95": 25.541010665893555,
+      "p99": 25.560014114379882
+    },
+    {
+      "batch_size": 12,
+      "padded_size": 16,
+      "graph_used": true,
+      "count": 300,
+      "p50": 25.162464141845703,
+      "p95": 25.51152858734131,
+      "p99": 26.681580295562743
+    },
+    {
+      "batch_size": 13,
+      "padded_size": 16,
+      "graph_used": true,
+      "count": 105,
+      "p50": 25.14179229736328,
+      "p95": 25.65194206237793,
+      "p99": 27.048384704589843
+    },
+    {
+      "batch_size": 14,
+      "padded_size": 16,
+      "graph_used": true,
+      "count": 98,
+      "p50": 25.264863967895508,
+      "p95": 25.612285900115968,
+      "p99": 25.84818292617798
+    },
+    {
+      "batch_size": 15,
+      "padded_size": 16,
+      "graph_used": true,
+      "count": 162,
+      "p50": 25.343904495239258,
+      "p95": 25.75804500579834,
+      "p99": 27.637955741882323
+    },
+    {
+      "batch_size": 16,
+      "padded_size": 16,
+      "graph_used": true,
+      "count": 93,
+      "p50": 25.46633529663086,
+      "p95": 26.253715133666994,
+      "p99": 28.568497009277344
+    },
+    {
+      "batch_size": 17,
+      "padded_size": 24,
+      "graph_used": true,
+      "count": 31,
+      "p50": 24.846431732177734,
+      "p95": 26.846927642822266,
+      "p99": 28.152834510803224
+    },
+    {
+      "batch_size": 18,
+      "padded_size": 24,
+      "graph_used": true,
+      "count": 57,
+      "p50": 24.941951751708984,
+      "p95": 26.041849517822264,
+      "p99": 26.836421127319337
+    },
+    {
+      "batch_size": 19,
+      "padded_size": 24,
+      "graph_used": true,
+      "count": 4,
+      "p50": 25.06265640258789,
+      "p95": 25.114027214050292,
+      "p99": 25.11783260345459
+    },
+    {
+      "batch_size": 20,
+      "padded_size": 24,
+      "graph_used": true,
+      "count": 12,
+      "p50": 25.173744201660156,
+      "p95": 25.28927822113037,
+      "p99": 25.29872631072998
+    },
+    {
+      "batch_size": 21,
+      "padded_size": 24,
+      "graph_used": true,
+      "count": 68,
+      "p50": 25.14748764038086,
+      "p95": 26.26326894760132,
+      "p99": 26.960764865875245
+    },
+    {
+      "batch_size": 22,
+      "padded_size": 24,
+      "graph_used": true,
+      "count": 87,
+      "p50": 25.160831451416016,
+      "p95": 26.172476768493652,
+      "p99": 27.61908447265625
+    },
+    {
+      "batch_size": 23,
+      "padded_size": 24,
+      "graph_used": true,
+      "count": 23,
+      "p50": 25.12291145324707,
+      "p95": 26.917574882507324,
+      "p99": 27.821812553405763
+    },
+    {
+      "batch_size": 24,
+      "padded_size": 24,
+      "graph_used": true,
+      "count": 389,
+      "p50": 25.262208938598633,
+      "p95": 26.601990127563475,
+      "p99": 27.190668258666992
+    },
+    {
+      "batch_size": 25,
+      "padded_size": 32,
+      "graph_used": true,
+      "count": 31,
+      "p50": 25.902143478393555,
+      "p95": 27.530000686645508,
+      "p99": 27.77293472290039
+    },
+    {
+      "batch_size": 26,
+      "padded_size": 32,
+      "graph_used": true,
+      "count": 99,
+      "p50": 26.1694393157959,
+      "p95": 27.59454002380371,
+      "p99": 28.665785064697264
+    },
+    {
+      "batch_size": 27,
+      "padded_size": 32,
+      "graph_used": true,
+      "count": 53,
+      "p50": 26.191999435424805,
+      "p95": 27.240837478637694,
+      "p99": 27.935508804321287
+    },
+    {
+      "batch_size": 28,
+      "padded_size": 32,
+      "graph_used": true,
+      "count": 5,
+      "p50": 26.26265525817871,
+      "p95": 26.85144958496094,
+      "p99": 26.94812042236328
+    },
+    {
+      "batch_size": 29,
+      "padded_size": 32,
+      "graph_used": true,
+      "count": 49,
+      "p50": 26.37628746032715,
+      "p95": 28.297900390625,
+      "p99": 30.73992919921875
+    },
+    {
+      "batch_size": 30,
+      "padded_size": 32,
+      "graph_used": true,
+      "count": 6,
+      "p50": 26.54152011871338,
+      "p95": 27.34835147857666,
+      "p99": 27.387468147277833
+    },
+    {
+      "batch_size": 31,
+      "padded_size": 32,
+      "graph_used": true,
+      "count": 43,
+      "p50": 26.539167404174805,
+      "p95": 27.640357780456544,
+      "p99": 27.86085739135742
+    },
+    {
+      "batch_size": 32,
+      "padded_size": 32,
+      "graph_used": true,
+      "count": 29,
+      "p50": 26.483936309814453,
+      "p95": 27.63629493713379,
+      "p99": 28.66830192565918
+    },
+    {
+      "batch_size": 33,
+      "padded_size": 40,
+      "graph_used": true,
+      "count": 53,
+      "p50": 26.227807998657227,
+      "p95": 27.875642013549804,
+      "p99": 28.414025344848632
+    },
+    {
+      "batch_size": 34,
+      "padded_size": 40,
+      "graph_used": true,
+      "count": 3,
+      "p50": 26.28006362915039,
+      "p95": 26.365743255615236,
+      "p99": 26.37335922241211
+    },
+    {
+      "batch_size": 35,
+      "padded_size": 40,
+      "graph_used": true,
+      "count": 8,
+      "p50": 26.322511672973633,
+      "p95": 26.57451238632202,
+      "p99": 26.584458141326905
+    },
+    {
+      "batch_size": 36,
+      "padded_size": 40,
+      "graph_used": true,
+      "count": 59,
+      "p50": 26.440832138061523,
+      "p95": 28.2207389831543,
+      "p99": 32.69722885131836
+    },
+    {
+      "batch_size": 37,
+      "padded_size": 40,
+      "graph_used": true,
+      "count": 86,
+      "p50": 26.38753604888916,
+      "p95": 28.25868034362793,
+      "p99": 29.057454299926757
+    },
+    {
+      "batch_size": 38,
+      "padded_size": 40,
+      "graph_used": true,
+      "count": 700,
+      "p50": 26.39420795440674,
+      "p95": 28.414274215698242,
+      "p99": 29.735755882263184
+    },
+    {
+      "batch_size": 39,
+      "padded_size": 40,
+      "graph_used": true,
+      "count": 97,
+      "p50": 26.53708839416504,
+      "p95": 28.639641952514648,
+      "p99": 28.91909698486328
+    },
+    {
+      "batch_size": 40,
+      "padded_size": 40,
+      "graph_used": true,
+      "count": 98,
+      "p50": 26.530431747436523,
+      "p95": 28.510257530212403,
+      "p99": 29.1346795463562
+    },
+    {
+      "batch_size": 41,
+      "padded_size": 48,
+      "graph_used": true,
+      "count": 63,
+      "p50": 27.028608322143555,
+      "p95": 29.293887901306153,
+      "p99": 30.88462677001953
+    },
+    {
+      "batch_size": 42,
+      "padded_size": 48,
+      "graph_used": true,
+      "count": 209,
+      "p50": 27.290752410888672,
+      "p95": 29.176146697998046,
+      "p99": 30.059237594604493
+    },
+    {
+      "batch_size": 43,
+      "padded_size": 48,
+      "graph_used": true,
+      "count": 90,
+      "p50": 27.234416007995605,
+      "p95": 29.69559850692749,
+      "p99": 30.301690425872803
+    },
+    {
+      "batch_size": 44,
+      "padded_size": 48,
+      "graph_used": true,
+      "count": 357,
+      "p50": 27.400480270385742,
+      "p95": 29.3959098815918,
+      "p99": 30.814919204711913
+    },
+    {
+      "batch_size": 45,
+      "padded_size": 48,
+      "graph_used": true,
+      "count": 240,
+      "p50": 27.494672775268555,
+      "p95": 29.880622482299806,
+      "p99": 30.693238315582274
+    },
+    {
+      "batch_size": 46,
+      "padded_size": 48,
+      "graph_used": true,
+      "count": 127,
+      "p50": 27.559040069580078,
+      "p95": 29.813693618774415,
+      "p99": 30.948936157226562
+    },
+    {
+      "batch_size": 47,
+      "padded_size": 48,
+      "graph_used": true,
+      "count": 134,
+      "p50": 27.429344177246094,
+      "p95": 29.217365074157716,
+      "p99": 30.19274766921997
+    },
+    {
+      "batch_size": 48,
+      "padded_size": 48,
+      "graph_used": true,
+      "count": 509,
+      "p50": 27.619455337524414,
+      "p95": 29.85288276672363,
+      "p99": 32.758985443115236
+    },
+    {
+      "batch_size": 49,
+      "padded_size": 56,
+      "graph_used": true,
+      "count": 237,
+      "p50": 28.025951385498047,
+      "p95": 30.374265670776367,
+      "p99": 31.013840103149413
+    },
+    {
+      "batch_size": 50,
+      "padded_size": 56,
+      "graph_used": true,
+      "count": 64,
+      "p50": 28.775039672851562,
+      "p95": 31.458715534210206,
+      "p99": 130.66907119750977
+    },
+    {
+      "batch_size": 51,
+      "padded_size": 56,
+      "graph_used": true,
+      "count": 82,
+      "p50": 28.058208465576172,
+      "p95": 30.119724178314208,
+      "p99": 31.021654739379883
+    },
+    {
+      "batch_size": 52,
+      "padded_size": 56,
+      "graph_used": true,
+      "count": 222,
+      "p50": 28.354191780090332,
+      "p95": 30.756345748901367,
+      "p99": 31.605954742431642
+    },
+    {
+      "batch_size": 53,
+      "padded_size": 56,
+      "graph_used": true,
+      "count": 284,
+      "p50": 28.632783889770508,
+      "p95": 30.93483829498291,
+      "p99": 31.833220825195312
+    },
+    {
+      "batch_size": 54,
+      "padded_size": 56,
+      "graph_used": true,
+      "count": 40,
+      "p50": 28.368000030517578,
+      "p95": 29.961956310272218,
+      "p99": 30.371681327819825
+    },
+    {
+      "batch_size": 55,
+      "padded_size": 56,
+      "graph_used": true,
+      "count": 120,
+      "p50": 28.51801586151123,
+      "p95": 30.91077299118042,
+      "p99": 31.860309982299803
+    },
+    {
+      "batch_size": 56,
+      "padded_size": 56,
+      "graph_used": true,
+      "count": 142,
+      "p50": 28.224656105041504,
+      "p95": 30.501043224334715,
+      "p99": 31.000182228088377
+    },
+    {
+      "batch_size": 57,
+      "padded_size": 64,
+      "graph_used": true,
+      "count": 896,
+      "p50": 29.406335830688477,
+      "p95": 31.680224895477295,
+      "p99": 32.84916095733642
+    },
+    {
+      "batch_size": 58,
+      "padded_size": 64,
+      "graph_used": true,
+      "count": 166,
+      "p50": 29.33415985107422,
+      "p95": 31.05625581741333,
+      "p99": 31.767681407928468
+    },
+    {
+      "batch_size": 59,
+      "padded_size": 64,
+      "graph_used": true,
+      "count": 207,
+      "p50": 29.16975975036621,
+      "p95": 31.720886611938475,
+      "p99": 32.55613929748535
+    },
+    {
+      "batch_size": 60,
+      "padded_size": 64,
+      "graph_used": true,
+      "count": 431,
+      "p50": 28.54105567932129,
+      "p95": 31.36729621887207,
+      "p99": 33.736015701293944
+    },
+    {
+      "batch_size": 61,
+      "padded_size": 64,
+      "graph_used": true,
+      "count": 437,
+      "p50": 28.353696823120117,
+      "p95": 29.441817474365234,
+      "p99": 30.91888610839844
+    },
+    {
+      "batch_size": 62,
+      "padded_size": 64,
+      "graph_used": true,
+      "count": 97,
+      "p50": 28.162879943847656,
+      "p95": 29.367648696899415,
+      "p99": 30.458196868896483
+    },
+    {
+      "batch_size": 63,
+      "padded_size": 64,
+      "graph_used": true,
+      "count": 223,
+      "p50": 28.067935943603516,
+      "p95": 29.270966720581054,
+      "p99": 30.981931838989258
+    },
+    {
+      "batch_size": 64,
+      "padded_size": 64,
+      "graph_used": true,
+      "count": 200,
+      "p50": 27.903103828430176,
+      "p95": 30.458496379852296,
+      "p99": 31.626511764526366
+    }
+  ],
+  "scheduler_cpu_us": {
+    "prepare.allocate_and_evict": {
+      "count": 11650,
+      "p50": 1329.423,
+      "p95": 5736.676600000001,
+      "p99": 8696.42339
+    },
+    "process.output": {
+      "count": 11650,
+      "p50": 1135.4605000000001,
+      "p95": 1700.62705,
+      "p99": 2426.9843100000003
+    },
+    "request.match": {
+      "count": 614,
+      "p50": 446.866,
+      "p95": 535.3924999999999,
+      "p99": 624.36426
+    }
+  },
+  "scheduler_profile": {
+    "source": "/root/LogSSMs/experiment/microbenchmark/results/serving-a800-tp2-c64-ring64-20261202/logstate-c64/profiles/scheduler.rank0.json",
+    "tp_rank": 0,
+    "flush_interval": 0,
+    "dropped_batch_samples": {
+      "prefill": 0,
+      "decode": 0,
+      "verify": 0,
+      "mixed": 0
+    }
+  }
+}
