@@ -123,36 +123,59 @@ def _steady_state_throughput(
 
 def summarize_requests(
     records: list[dict], output_len: int, api: str, *, ignore_eos: bool,
+    verified_prefixes: bool = False,
 ) -> dict:
-    """Summarize a closed-loop trace and audit each measured parent prefix."""
+    """Summarize closed-loop requests using token arrays or replay-verified prefix lengths."""
     by_uid = {record["uid"]: record for record in records}
     cache = summarize_response_cache([{"turns": records}], api)
     continuations = 0
     continued_hits = 0
     generated_hits = 0
     for record in records:
+        if verified_prefixes and (not record.get("prefix_exact") or not (
+            0 <= record["expected_reusable_len"] <= record["actual_parent_prefix_len"]
+            <= record["prompt_len"]
+        )):
+            raise ValueError(f"{record['uid']}: broken shared token prefix")
         if record["parent"] is None:
             continue
-        continuations += 1
         parent = by_uid[record["parent"]]
-        parent_prompt = parent["prompt_token_ids"]
-        shared = parent_prompt + parent["generated_token_ids"]
-        prompt = record["prompt_token_ids"]
-        if (
-            prompt[:len(shared)] != shared
-            or len(shared) != record["expected_reusable_len"]
-            or len(prompt) <= len(shared)
-        ):
-            raise ValueError(f"{record['uid']}: broken shared token prefix")
+        if verified_prefixes:
+            shared_len = record["expected_reusable_len"]
+            parent_prompt_len = parent["prompt_len"]
+            if record["actual_parent_prefix_len"] > parent_prompt_len + parent["output_len"]:
+                raise ValueError(f"{record['uid']}: broken shared token prefix")
+            if shared_len == 0:
+                continue
+        else:
+            parent_prompt = parent["prompt_token_ids"]
+            parent_prompt_len = len(parent_prompt)
+            shared = parent_prompt + parent["generated_token_ids"]
+            shared_len = len(shared)
+            prompt = record["prompt_token_ids"]
+            if (
+                prompt[:shared_len] != shared
+                or shared_len != record["expected_reusable_len"]
+                or len(prompt) <= shared_len
+            ):
+                raise ValueError(f"{record['uid']}: broken shared token prefix")
+        continuations += 1
         if cache is not None:
-            cached = min(record["cached_tokens"], len(shared))
+            cached = min(record["cached_tokens"], shared_len)
             continued_hits += cached > 0
-            generated_hits += max(0, cached - len(parent_prompt))
+            generated_hits += max(0, cached - parent_prompt_len)
 
     tics_all = [record["tics"] for record in records]
+    input_lengths = (
+        [record["prompt_len"] for record in records] if verified_prefixes
+        else [len(record["prompt_token_ids"]) for record in records]
+    )
+    output_lengths = (
+        [record["output_len"] for record in records] if verified_prefixes
+        else [output_len] * len(records)
+    )
     stats = summarize(
-        tics_all, [len(record["prompt_token_ids"]) for record in records],
-        [output_len] * len(records), ignore_eos=ignore_eos,
+        tics_all, input_lengths, output_lengths, ignore_eos=ignore_eos,
     )
     if not stats["chunks_ok"]:
         raise ValueError("Unexpected stream token counts")
@@ -183,7 +206,11 @@ def summarize_requests(
         empty_responses=sum(len(tics) == 3 for tics in tics_all),
         itl_ms=_stats(intervals), itl_samples=len(intervals),
     )
-    for label, field in (("input", "prompt_token_ids"), ("output", "generated_token_ids")):
+    token_fields = (
+        ("prompt_sha256", "generated_sha256") if verified_prefixes
+        else ("prompt_token_ids", "generated_token_ids")
+    )
+    for label, field in zip(("input", "output"), token_fields, strict=True):
         trace = [(record["uid"], record[field]) for record in records]
         stats[f"{label}_trace_sha256"] = hashlib.sha256(
             json.dumps(trace, separators=(",", ":")).encode()

@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from .index import prepare_chunk_indices
-from ...tuning import prefill_config
+from ...tuning import mamba2_prefill_output_config, prefill_config
 from .runtime import fla_cache_autotune
 from .op import exp2
 from .runtime import (
@@ -196,7 +196,7 @@ def chunk_fwd_o(
     config = {}
     if skip is not None:
         kernel = chunk_fwd_kernel_o_configured
-        config = dict(BK=64, BV=64, num_warps=4, num_stages=2)
+        config = mamba2_prefill_output_config(BT, B * NT)
     elif BT == 32:
         kernel = chunk_fwd_kernel_o_configured
         config = prefill_config("output", B * NT)

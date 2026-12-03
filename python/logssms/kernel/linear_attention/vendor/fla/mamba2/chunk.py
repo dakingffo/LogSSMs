@@ -14,7 +14,7 @@ from triton.language.extra.cuda import libdevice
 from ....state_io import (
     ChunkStateIO, ChunkLogIO, _chunk_state_pointer, _store_chunk_state_tile, _store_chunk_log,
 )
-from ....tuning import prefill_state_config
+from ....tuning import mamba2_prefill_state_config
 from ..chunk_o import chunk_fwd_o
 from ..cumsum import chunk_local_cumsum
 
@@ -214,13 +214,8 @@ def mamba2_prefill(xbc, keys, queries, values, decay, D, state_io: ChunkStateIO,
             cu_seqlens=indices.cu_seqlens, chunk_indices=indices.chunk_indices,
         )
     hidden = torch.empty((chunks, heads, state_dim, head_dim), device=xbc.device, dtype=keys.dtype)
-    state_config = prefill_state_config(requests, chunk_size)
-    k_blocks = triton.cdiv(state_dim, 64)
-    k_tiles = k_blocks
-    if state_dim == 256 and head_dim == 64:
-        # Independent K tiles carry disjoint checkpoint rows across the chunk loop.
-        k_tiles = 1
-        state_config = dict(BV=32, num_warps=4, num_stages=2)
+    bk, k_tiles, state_config = mamba2_prefill_state_config(requests, chunk_size, state_dim, head_dim)
+    k_blocks = triton.cdiv(state_dim, bk)
     bv = state_config.pop("BV")
     _mamba2_prefill_state_kernel[(triton.cdiv(head_dim, bv), requests * heads, k_blocks // k_tiles)](
         keys, values, steps, cumulative_gate, storage,
@@ -231,7 +226,7 @@ def mamba2_prefill(xbc, keys, queries, values, decay, D, state_io: ChunkStateIO,
         None if log_io is None else log_io.decay_frames,
         decay,
         heads, groups, state_dim, head_dim,
-        64, bv, chunk_size, keys.stride(0), values.stride(0), k_tiles,
+        bk, bv, chunk_size, keys.stride(0), values.stride(0), k_tiles,
         0 if logstate else storage.stride(0), 0 if logstate else storage.stride(1),
         0 if logstate else storage.stride(2), state_io.layer,
         logstate, state_io.frame_bytes,

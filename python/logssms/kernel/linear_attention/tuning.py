@@ -52,8 +52,33 @@ def gdn_fp32_decode_config(batch_size: int) -> tuple[int, int, int, int]:
 
 def mamba2_decode_config(batch_size, heads, state_dim, head_dim, *, replay):
     if (state_dim, head_dim) == (256, 64):
-        # Split V for small grids, keeping at least 16 columns for replay's
-        # tensor-core dot. Slotted/eager updates can reduce all K in one tile.
-        bv = 16 if batch_size * heads < 256 else 32
-        return (64 if replay else 256), bv, 4, 1
+        grid_heads = batch_size * heads
+        if replay:
+            if grid_heads < 192:
+                return 64, 16, 4, 2
+            if grid_heads <= 1152:
+                return 32, 64, 2, 1
+            return 128, 32, 1, 1
+        if grid_heads < 192:
+            return 128, 16, 1, 1
+        if grid_heads <= 384:
+            return 64, 32, 1, 1
+        if grid_heads <= 1152:
+            return 64, 64, 1, 1
+        return 256, 32, 2, 1
     return decode_config(batch_size)
+
+
+def mamba2_prefill_state_config(requests: int, chunk_size: int, state_dim: int, head_dim: int):
+    if (state_dim, head_dim) == (256, 64):
+        if requests == 1:
+            return 32, 1, dict(BV=64 if chunk_size >= 32 else 32, num_warps=8, num_stages=2)
+        return 64, 1, dict(BV=32, num_warps=4, num_stages=3)
+    k_blocks = (state_dim + 63) // 64
+    return 64, k_blocks, prefill_state_config(requests, chunk_size)
+
+
+def mamba2_prefill_output_config(chunk_size: int, chunks: int) -> dict[str, int]:
+    if chunk_size >= 32 and chunks >= 128:
+        return dict(BK=32, BV=64, num_warps=2, num_stages=4)
+    return dict(BK=32, BV=64, num_warps=1, num_stages=3)
