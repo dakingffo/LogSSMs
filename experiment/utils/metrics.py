@@ -278,6 +278,7 @@ def plot_sweep(unit: str, argv: list[str] | None = None) -> int:
     colors = {
         "logssms": ("LogSSMs", "#2563a6"),
         "logstate": ("LogState", "#2563a6"),
+        "marconi": ("MARCONI", "#7062a3"),
         "radix": ("Radix", "#7062a3"),
         "vllm": ("vLLM", "#b45c17"),
         "sglang": ("SGLang", "#237c63"),
@@ -330,7 +331,7 @@ def plot_sweep(unit: str, argv: list[str] | None = None) -> int:
         )
         axis.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
         axis.yaxis.set_major_formatter(PercentFormatter(decimals=0))
-        axis.legend(loc="lower center", bbox_to_anchor=(0.5, 1), ncol=min(len(engines), 4))
+        axis.legend(loc="lower center", bbox_to_anchor=(0.5, 1), ncol=min(len(engines), 5))
         # Place labels after layout so nearby engine points can use distinct offsets.
         figure.canvas.draw()
         filled = []
@@ -401,6 +402,268 @@ def plot_sweep(unit: str, argv: list[str] | None = None) -> int:
         figure.legend(handles=[
             Line2D([], [], color=styles[engine][1], marker=styles[engine][2], label=styles[engine][0])
             for engine in engines
-        ], loc="outside upper center", ncol=min(len(engines), 4))
+        ], loc="outside upper center", ncol=min(len(engines), 5))
         save(figure, "appendix")
+    return 0
+
+
+_SUMMARY_ENGINE_ORDER = ("logssms", "logstate", "marconi", "flashstates", "vllm", "sglang")
+_SUMMARY_ENGINE_STYLES = {
+    "logssms": ("LogSSMs", "#2563a6"),
+    "logstate": ("LogSSMs", "#2563a6"),
+    "marconi": ("MARCONI", "#7062a3"),
+    "flashstates": ("FlashStates", "#aa4679"),
+    "vllm": ("vLLM", "#b45c17"),
+    "sglang": ("SGLang", "#237c63"),
+}
+_SUMMARY_CONCURRENCY_MARKERS = {16: "o", 32: "s", 48: "^", 64: "D"}
+
+
+def _quantile(sorted_vals: list[float], q: float) -> float:
+    return sorted_vals[min(len(sorted_vals) - 1, int(len(sorted_vals) * q))]
+
+
+def plot_multiturn_summary(
+    unit: str,
+    prefix: str,
+    argv: list[str] | None = None,
+) -> int:
+    """Render a compact 3-panel summary figure for multi-turn tree/session sweeps."""
+    parser = ArgumentParser(description=f"Plot 3-panel multi-turn {unit.lower()} summary")
+    parser.add_argument("--runs", nargs="+", type=Path, required=True, help="Completed run directories")
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--cold-start-s", type=float, default=0.5,
+                        help="Exclude initial burst requests dispatched within this window (seconds)")
+    parser.add_argument("--ttft-ymax", type=float, default=480.0,
+                        help="Y-axis cap (ms) for TTFT panel; taller bars are annotated")
+    parser.add_argument("--throughput-concurrency", type=int, default=64,
+                        help="Concurrency shown in the bottom-right throughput bar chart")
+    args = parser.parse_args(argv)
+
+    points: dict[str, dict[int, dict]] = {}
+    fingerprints: dict[int, str] = {}
+    for directory in args.runs:
+        report_path = directory / "report.json"
+        history_path = directory / "history.json"
+        if not report_path.is_file():
+            continue
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        if report.get("status") != "complete":
+            parser.error(f"Incomplete run: {report_path}")
+        stats = report["stats"]
+        if stats.get("cache") is None or not stats.get("exact_continuations"):
+            parser.error(f"Expected measured cache counts and verified continuations: {report_path}")
+        concurrency = int(stats["concurrency"])
+        fingerprint = report["manifest_sha256"]
+        if fingerprints.setdefault(concurrency, fingerprint) != fingerprint:
+            parser.error(f"Different workloads at concurrency {concurrency}: {report_path}")
+
+        reqs = json.loads(history_path.read_text(encoding="utf-8"))["requests"]
+        t0 = min(r["tics"][0] for r in reqs)
+        steady_ttfts = sorted(
+            (r["tics"][1] - r["tics"][0]) * 1000.0
+            for r in reqs
+            if (r["tics"][0] - t0) >= args.cold_start_s and len(r["tics"]) >= 4
+        )
+        if not steady_ttfts:
+            parser.error(f"No TTFT samples after {args.cold_start_s}s: {history_path}")
+
+        conts = [r for r in reqs if r["expected_reusable_len"] > 0]
+        req_hit_rate = (
+            sum(min(r["expected_reusable_len"], r["cached_tokens"]) / r["expected_reusable_len"] for r in conts)
+            / len(conts)
+        )
+        hist_hit_rate = stats["cache"]["admitted_hit_fraction"]
+
+        engine_key = report.get("engine", report["api"]).lower()
+        if engine_key == "logstate":
+            engine_key = "logssms"
+        group = points.setdefault(engine_key, {})
+        if concurrency in group:
+            parser.error(f"Duplicate {engine_key} run at concurrency {concurrency}: {report_path}")
+        group[concurrency] = {
+            "stats": stats,
+            "ttft_p50": _quantile(steady_ttfts, 0.50),
+            "ttft_p90": _quantile(steady_ttfts, 0.90),
+            "request_hit_rate": req_hit_rate,
+            "historical_hit_rate": hist_hit_rate,
+            "throughput": stats["output_tok_per_s"],
+        }
+        print(f"{_SUMMARY_ENGINE_STYLES.get(engine_key, (engine_key,))[0]}, concurrency {concurrency}")
+        print_cache_stats(stats)
+
+    counts = sorted(fingerprints)
+    rank = {name: i for i, name in enumerate(_SUMMARY_ENGINE_ORDER)}
+    engines = sorted(points, key=lambda k: (rank.get(k, len(_SUMMARY_ENGINE_ORDER)), k))
+    styles = {
+        e: _SUMMARY_ENGINE_STYLES.get(e, (e, f"C{i % 10}"))
+        for i, e in enumerate(engines)
+    }
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import to_rgb
+    from matplotlib.gridspec import GridSpec
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    from matplotlib.ticker import PercentFormatter, StrMethodFormatter
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    with plt.rc_context({
+        "font.family": "DejaVu Sans",
+        "font.size": 8.8,
+        "axes.labelsize": 9.5,
+        "axes.titlesize": 9.8,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.axisbelow": True,
+        "axes.grid": True,
+        "axes.grid.axis": "y",
+        "grid.color": "#dfe4ec",
+        "grid.linewidth": 0.65,
+        "legend.frameon": False,
+        "pdf.fonttype": 42,
+    }):
+        fig = plt.figure(figsize=(8.0, 5.0), layout="constrained")
+        gs = GridSpec(2, 2, figure=fig, height_ratios=[1.02, 1.0], width_ratios=[1.06, 1.06], hspace=0.14, wspace=0.08)
+
+        ax_ttft = fig.add_subplot(gs[0, :])
+        ax_hit = fig.add_subplot(gs[1, 0])
+        ax_tput = fig.add_subplot(gs[1, 1])
+
+        engine_handles = [Patch(color=styles[e][1], label=styles[e][0]) for e in engines]
+        fig.legend(
+            handles=engine_handles,
+            loc="outside upper center",
+            ncol=len(engines),
+            fontsize=9.2,
+            columnspacing=1.2,
+            handlelength=1.3,
+        )
+
+        # (a) Top: TTFT (P50 & P90, excluding cold start)
+        width = 0.80 / len(engines)
+        ymax = args.ttft_ymax
+        for idx, e in enumerate(engines):
+            _, color = styles[e]
+            light = tuple(0.45 * ch + 0.55 for ch in to_rgb(color))
+            for pos, c in enumerate(counts):
+                if c not in points[e]:
+                    continue
+                p50 = points[e][c]["ttft_p50"]
+                p90 = points[e][c]["ttft_p90"]
+                x = pos + width * (idx - (len(engines) - 1) / 2)
+                bar_w = width * 0.88
+                clipped = p90 > ymax
+                p50_draw = min(p50, ymax)
+                p90_draw = min(p90, ymax)
+                ax_ttft.bar(x, p50_draw, width=bar_w, color=color, zorder=3)
+                if p90_draw > p50_draw:
+                    ax_ttft.bar(
+                        x, p90_draw - p50_draw, bottom=p50_draw, width=bar_w,
+                        color=light, edgecolor=color, linewidth=0.55, zorder=3,
+                    )
+                if clipped:
+                    by = ymax * 0.91
+                    ax_ttft.plot(
+                        [x - bar_w * 0.48, x + bar_w * 0.48], [by - 7, by + 7],
+                        color="white", linewidth=2.2, zorder=4,
+                    )
+                    ax_ttft.plot(
+                        [x - bar_w * 0.48, x + bar_w * 0.48], [by - 7, by + 7],
+                        color=color, linewidth=0.8, zorder=5,
+                    )
+                    ax_ttft.annotate(
+                        f"{p90:,.0f} ms",
+                        xy=(x, ymax),
+                        xytext=(x - 0.16, ymax * 0.955),
+                        ha="right", va="center",
+                        fontsize=8.0, fontweight="bold", color=color,
+                        arrowprops={"arrowstyle": "->", "color": color, "lw": 0.85, "shrinkA": 2, "shrinkB": 2},
+                        zorder=6,
+                    )
+
+        ttft_shade_handles = [
+            Patch(color="#303742", label="P50"),
+            Patch(facecolor="#c5cbd3", edgecolor="#303742", linewidth=0.55, label="P50 to P90"),
+        ]
+        ax_ttft.legend(handles=ttft_shade_handles, loc="upper left", ncol=2, fontsize=8.5)
+        ax_ttft.set(
+            xlabel=f"Concurrency ({unit.lower()})",
+            ylabel="TTFT (ms)",
+            ylim=(0, ymax * 1.06),
+        )
+        ax_ttft.set_xticks(range(len(counts)), counts)
+        ax_ttft.set_title("(a) TTFT (P50 & P90)", pad=5)
+
+        # (b) Bottom-left: Granularity-style Prefix Hit Rate across Engines
+        ax_hit.grid(True, axis="both", alpha=0.45)
+        for e in engines:
+            _, color = styles[e]
+            series = sorted(points[e].items())
+            xs = [pt["request_hit_rate"] for _, pt in series]
+            ys = [pt["historical_hit_rate"] for _, pt in series]
+            ax_hit.plot(xs, ys, "--", color=color, linewidth=1.2, alpha=0.85, zorder=2)
+            for c, pt in series:
+                ax_hit.scatter(
+                    pt["request_hit_rate"], pt["historical_hit_rate"],
+                    color=color, marker=_SUMMARY_CONCURRENCY_MARKERS.get(c, "o"),
+                    s=46, edgecolors="white", linewidths=0.55, zorder=4,
+                )
+
+        ax_hit.set(
+            xlabel="Request-level prefix hit rate",
+            ylabel="Historical prefix hit rate",
+        )
+        ax_hit.xaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+        ax_hit.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+        ax_hit.margins(x=0.09, y=0.10)
+        conc_handles = [
+            Line2D([], [], color="#465162", linestyle="None",
+                   marker=_SUMMARY_CONCURRENCY_MARKERS.get(c, "o"), markersize=5.8, label=str(c))
+            for c in counts
+        ]
+        ax_hit.legend(
+            handles=conc_handles, title="Concurrency", title_fontsize=8.2,
+            loc="lower right", ncol=2, frameon=True, facecolor="white",
+            framealpha=0.88, edgecolor="#dfe4ec", fontsize=8.0,
+        )
+        ax_hit.set_title("(b) Prefix Hit Rate across Concurrencies", pad=5)
+
+        # (c) Bottom-right: Output Throughput at peak concurrency
+        c_tput = args.throughput_concurrency
+        if c_tput not in counts:
+            c_tput = counts[-1]
+        tput_engines = [e for e in engines if c_tput in points[e]]
+        tput_vals = [points[e][c_tput]["throughput"] for e in tput_engines]
+        tput_colors = [styles[e][1] for e in tput_engines]
+        tput_labels = [styles[e][0] for e in tput_engines]
+
+        xs_t = range(len(tput_engines))
+        bars = ax_tput.bar(xs_t, tput_vals, width=0.58, color=tput_colors, zorder=3)
+        for bar, val, e in zip(bars, tput_vals, tput_engines, strict=True):
+            weight = "bold" if e == "logssms" else "normal"
+            ax_tput.text(
+                bar.get_x() + bar.get_width() / 2,
+                val + max(tput_vals) * 0.018,
+                f"{val:,.0f}",
+                ha="center", va="bottom", fontsize=8.0, fontweight=weight, color="#1f2937",
+            )
+        ax_tput.set(
+            ylabel="Output throughput (tok/s)",
+            ylim=(0, max(tput_vals) * 1.16),
+        )
+        ax_tput.yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+        ax_tput.set_xticks(list(xs_t), tput_labels, fontsize=7.8)
+        ax_tput.set_title(f"(c) Output Throughput (C = {c_tput})", pad=5)
+
+        for ext in ("pdf", "png"):
+            out_path = args.out_dir / f"{prefix}.{ext}"
+            fig.savefig(out_path, dpi=300)
+            print(f"Saved: {out_path}")
+        plt.close(fig)
+
     return 0

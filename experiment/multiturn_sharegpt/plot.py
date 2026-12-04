@@ -1,9 +1,9 @@
-"""Plot ShareGPT throughput, TTFT, and appendix figures from run directories."""
-from experiment.utils.metrics import plot_sweep
+"""Plot compact 3-panel ShareGPT summary figure from completed run directories."""
+from experiment.utils.metrics import plot_multiturn_summary
 
 
 def main(argv: list[str] | None = None) -> int:
-    return plot_sweep("Sessions", argv)
+    return plot_multiturn_summary("Sessions", "sharegpt_summary", argv)
 
 
 if __name__ == "__main__":
