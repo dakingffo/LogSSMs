@@ -154,7 +154,17 @@ def _shard_tensor(
         num_embeddings_per_partition = div_ceil(num_embeddings, n)
         vocab_start_idx = r * num_embeddings_per_partition
         vocab_end_idx = min((r + 1) * num_embeddings_per_partition, num_embeddings)
-        return value[vocab_start_idx:vocab_end_idx, :].clone()
+        shard = value[vocab_start_idx:vocab_end_idx].clone()
+        pad = num_embeddings_per_partition - shard.shape[0]
+        if pad > 0:
+            padded = torch.zeros(
+                (num_embeddings_per_partition, *shard.shape[1:]),
+                dtype=shard.dtype,
+                device=shard.device,
+            )
+            padded[: shard.shape[0]] = shard
+            return padded
+        return shard
     else:
         return value
 
