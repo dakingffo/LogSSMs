@@ -45,7 +45,7 @@ def write_cache_mapping(regions, page_table, state_table, page_size):
 @triton.jit
 def _slot_descriptors_kernel(
     indices, payload, conv, decay, payload_table, conv_table, decay_table,
-    PAYLOAD: tl.constexpr, CONV: tl.constexpr, CLEAR: tl.constexpr, BLOCK: tl.constexpr,
+    PAYLOAD: tl.constexpr, CONV: tl.constexpr, DECAY: tl.constexpr, CLEAR: tl.constexpr, BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     slot = tl.load(indices + row).to(tl.int64)
@@ -55,10 +55,10 @@ def _slot_descriptors_kernel(
     else:
         p = tl.load(payload + row * PAYLOAD + column, mask=column < PAYLOAD, other=-1)
         c = tl.load(conv + row * CONV + column, mask=column < CONV, other=-1)
-        d = tl.load(decay + row * 2 + column, mask=column < 2, other=-1)
+        d = tl.load(decay + row * DECAY + column, mask=column < DECAY, other=-1)
     tl.store(payload_table + slot * PAYLOAD + column, p, mask=column < PAYLOAD)
     tl.store(conv_table + slot * CONV + column, c, mask=column < CONV)
-    tl.store(decay_table + slot * 2 + column, d, mask=column < 2)
+    tl.store(decay_table + slot * DECAY + column, d, mask=column < DECAY)
 
 
 def write_slot_descriptors(indices, payload, conv, decay, payload_table, conv_table, decay_table):
@@ -67,8 +67,8 @@ def write_slot_descriptors(indices, payload, conv, decay, payload_table, conv_ta
     width = conv_table.shape[1] * conv_table.shape[2]
     _slot_descriptors_kernel[(indices.numel(),)](
         indices, payload, conv, decay, payload_table, conv_table, decay_table,
-        PAYLOAD=payload_table.shape[1], CONV=width, CLEAR=payload is None,
-        BLOCK=triton.next_power_of_2(max(payload_table.shape[1], width, 2)),
+        PAYLOAD=payload_table.shape[1], CONV=width, DECAY=decay_table.shape[1], CLEAR=payload is None,
+        BLOCK=triton.next_power_of_2(max(payload_table.shape[1], width, decay_table.shape[1])),
         num_warps=1,
     )
 
@@ -255,6 +255,33 @@ def gather_paged_indices(indices, page_table):
             table_stride=page_table.stride(0), page_size=indices.page_size, BLOCK=256,
         )
     return output
+
+
+@triton.jit(do_not_specialize=["count"])
+def _project_kv_indices(indices, table, output, count, out_stride: tl.constexpr,
+                        PAGE_FRAMES: tl.constexpr, LAYER_STRIPES: tl.constexpr,
+                        FRAME_STRIPES: tl.constexpr, BLOCK: tl.constexpr):
+    layer = tl.program_id(1)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    logical = tl.load(indices + i, i < count, other=0)
+    page = (logical // LAYER_STRIPES).to(tl.int64)
+    if LAYER_STRIPES == 1:
+        physical = tl.load(table + page * PAGE_FRAMES + layer, i < count, other=0)
+    else:
+        stripe = layer * LAYER_STRIPES + logical % LAYER_STRIPES
+        frame = tl.load(table + page * PAGE_FRAMES + stripe // FRAME_STRIPES, i < count, other=0)
+        physical = frame * FRAME_STRIPES + stripe % FRAME_STRIPES
+    tl.store(output + layer * out_stride + i, physical, i < count)
+
+
+def project_kv_indices(indices, table, output, layer_stripes, frame_stripes):
+    if not indices.numel():
+        return
+    assert output.shape[1] >= indices.numel()
+    _project_kv_indices[(triton.cdiv(indices.numel(), 256), output.shape[0])](
+        indices, table, output, indices.numel(), output.stride(0),
+        table.shape[1], layer_stripes, frame_stripes, 256,
+    )
 
 
 @triton.jit(do_not_specialize=["count"], do_not_specialize_on_alignment=["out_loc"])

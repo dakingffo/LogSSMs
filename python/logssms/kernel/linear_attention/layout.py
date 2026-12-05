@@ -110,3 +110,44 @@ def conv_pointer(storage, frames, slot, granule, elements,
     frame = tl.load(frames + (slot * GRANULES + granule) * FRAMES + elements // FRAME_ELEMS,
                     (slot >= 0) & valid, other=0)
     return storage + frame.to(tl.int64) * FRAME_ELEMS + elements % FRAME_ELEMS
+
+
+@triton.jit
+def decay_pointer(storage, frames, slot, elements, mask,
+                  FRAME_BYTES: tl.constexpr, DECAY_BYTES: tl.constexpr):
+    memory = storage.to(tl.pointer_type(tl.uint8))
+    if DECAY_BYTES <= FRAME_BYTES:
+        frame = tl.load(frames + slot * 2, mask, other=0).to(tl.int64)
+        tail = tl.load(frames + slot * 2 + 1, mask, other=0)
+        return (memory + frame * FRAME_BYTES + tail * DECAY_BYTES).to(tl.pointer_type(tl.float32)) + elements
+
+    FULL: tl.constexpr = DECAY_BYTES // FRAME_BYTES
+    TAIL: tl.constexpr = DECAY_BYTES % FRAME_BYTES
+    row = frames + slot.to(tl.int64) * (FULL + 2)
+    byte_offset = elements * 4
+    part = byte_offset // FRAME_BYTES
+    offset = byte_offset % FRAME_BYTES
+    if TAIL:
+        in_tail = part == FULL
+        frame = tl.load(row + tl.where(in_tail, 0, part + 2), mask, other=0).to(tl.int64)
+        tail = tl.load(row + tl.where(in_tail, 1, 0), mask & in_tail, other=0)
+        offset += tail * TAIL
+    else:
+        frame = tl.load(row + part + 2, mask, other=0).to(tl.int64)
+    return (memory + frame * FRAME_BYTES + offset).to(tl.pointer_type(tl.float32))
+
+
+@triton.jit
+def state_tile_pointer(storage, frames, base, slot, layer, head, rows, cols,
+                       HEADS: tl.constexpr, HEAD_BYTES: tl.constexpr, FRAME_BYTES: tl.constexpr,
+                       FRAMES_PER_SLOT: tl.constexpr, V: tl.constexpr):
+    if HEAD_BYTES <= FRAME_BYTES:
+        return base + rows[:, None] * V + cols[None, :]
+    else:
+        STATE_BYTES: tl.constexpr = 4 if storage.dtype.element_ty == tl.float32 else 2
+        if FRAME_BYTES % (V * STATE_BYTES) == 0:
+            row = state_pointer(storage, frames, slot, layer, head, rows * V,
+                                HEADS, HEAD_BYTES, FRAME_BYTES, FRAMES_PER_SLOT)
+            return row[:, None] + cols[None, :]
+        return state_pointer(storage, frames, slot, layer, head, rows[:, None] * V + cols[None, :],
+                             HEADS, HEAD_BYTES, FRAME_BYTES, FRAMES_PER_SLOT)

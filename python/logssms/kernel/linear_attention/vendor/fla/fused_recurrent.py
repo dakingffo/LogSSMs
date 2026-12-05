@@ -11,7 +11,7 @@ import triton
 import triton.language as tl
 
 from logssms.cache.logstate.layout import LOG_STATE_REPLAY_WINDOW
-from ...layout import log_pointer, slotted_state_offset, state_pointer
+from ...layout import decay_pointer, log_pointer, slotted_state_offset, state_pointer
 from ...tuning import decode_config, gdn_fp32_decode_config
 
 from .op import exp
@@ -20,12 +20,6 @@ from .op import exp
 @triton.jit
 def _softplus(x):
     return tl.where(x < 20.0, tl.log(1.0 + tl.exp(x)), x)
-
-
-@triton.jit
-def _frame_byte_offset(frame, frame_bytes: tl.constexpr):
-
-    return frame.to(tl.int64) * frame_bytes
 
 
 @triton.jit(
@@ -134,18 +128,13 @@ def _fused_recurrent_gated_delta_kernel(
         count = tl.load(replay_counts + batch_idx)
         log_slot = tl.load(log_slots + batch_idx)
         current_offset = tl.load(token_offsets + batch_idx)
-        decay_frame = tl.load(value_log_pool + log_slot * 2)
-        decay_index = tl.load(value_log_pool + log_slot * 2 + 1)
-        decay_head = (initial_state.to(tl.pointer_type(tl.uint8))
-            + _frame_byte_offset(decay_frame, FRAME_BYTES)
-            + decay_index * DECAY_RECORD_BYTES
-        ).to(tl.pointer_type(tl.float32))
         replay_index = tl.arange(0, REPLAY_WINDOW)
         prior_offsets = current_offset - count + replay_index
         valid = replay_index < count
         log_decays = tl.load(
-            decay_head + (LAYER * PAGE_SIZE + prior_offsets) * NUM_V_HEADS
-            + value_head,
+            decay_pointer(initial_state, value_log_pool, log_slot,
+                          (LAYER * PAGE_SIZE + prior_offsets) * NUM_V_HEADS + value_head,
+                          valid if DECAY_RECORD_BYTES > FRAME_BYTES else True, FRAME_BYTES, DECAY_RECORD_BYTES),
             mask=valid, other=0.0,
         )
         total_decay = tl.sum(log_decays, axis=0)
@@ -206,8 +195,10 @@ def _fused_recurrent_gated_delta_kernel(
         if REPLAY_WORK:
             if value_block == 0:
                 tl.store(
-                    decay_head + (LAYER * PAGE_SIZE + current_offset) * NUM_V_HEADS
-                    + value_head, log_decay,
+                    decay_pointer(initial_state, value_log_pool, log_slot,
+                                  (LAYER * PAGE_SIZE + current_offset) * NUM_V_HEADS + value_head,
+                                  True, FRAME_BYTES, DECAY_RECORD_BYTES),
+                    log_decay,
                 )
 
             state_k = tl.sum(state * k[:, None], axis=0) * decay
@@ -237,15 +228,9 @@ def _fused_recurrent_gated_delta_kernel(
                 LAYERS, NUM_V_HEADS, HEAD_K_DIM, HEAD_V_DIM, GRANULARITY, PAGE_SIZE,
                 HEAD_PAYLOAD_BYTES, FRAME_BYTES, FRAMES_PER_SLOT, True, NUM_K_HEADS,
             )
-            decay_frame = tl.load(value_log_pool + log_slot * 2)
-            decay_index = tl.load(value_log_pool + log_slot * 2 + 1)
-            decay_ptr = (initial_state.to(tl.pointer_type(tl.uint8))
-                + _frame_byte_offset(decay_frame, FRAME_BYTES)
-                + decay_index * DECAY_RECORD_BYTES
-            ).to(tl.pointer_type(tl.float32)) + (
-                (LAYER * PAGE_SIZE + token_offset) * NUM_V_HEADS
-                + value_head
-            )
+            decay_ptr = decay_pointer(initial_state, value_log_pool, log_slot,
+                                      (LAYER * PAGE_SIZE + token_offset) * NUM_V_HEADS + value_head,
+                                      True, FRAME_BYTES, DECAY_RECORD_BYTES)
             tl.store(residual_value_ptr, delta, mask=v_mask)
             if value_block == 0:
                 if value_head % (NUM_V_HEADS // NUM_K_HEADS) == 0:
@@ -308,7 +293,7 @@ def fused_recurrent_gated_delta_rule_to_logstate(
     assert head_v_dim == pool.layout.head_v_dim
     assert num_v_heads == pool.layout.num_value_heads
     assert replay_counts.shape == (batch_size,)
-    assert pool.frame_bytes % pool.head_payload_bytes == 0
+    assert pool.frame_bytes % pool.head_payload_bytes == 0 or pool.head_payload_bytes % pool.frame_bytes == 0
     output = torch.empty_like(value, memory_format=torch.contiguous_format) if out is None else out
     assert output.shape == value.shape and output.dtype == value.dtype and output.is_contiguous()
     query, key, value = (

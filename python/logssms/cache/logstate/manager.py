@@ -77,6 +77,8 @@ class LogStateCachePlan(CachePlan):
     num_states: int
     num_work_states: int
     state_units: int
+    num_frames: int
+    frame_bytes: int
 
 
 class LogStateCacheManager(BaseCacheManager):
@@ -317,6 +319,8 @@ class LogStateCacheManager(BaseCacheManager):
             self._execute_eviction_gpu_cmds(ev)
             res = self._core["try_allocate_batch"](rows, dev_lens, max_lens, cached_lens, pt_width)
 
+        if pool.segmented_kv:
+            pool.write_kv_descriptors(torch.from_dlpack(res["kv_pages"]), torch.from_dlpack(res["kv_payload"]))
         pool.write_descriptors_packed(*(torch.from_dlpack(res[k]) for k in ("slot_indices", "payload", "conv", "decay")))
         from logssms.kernel.metadata import write_cache_mapping
         regions, ps = torch.from_dlpack(res["regions"]).tolist(), self.page_size
@@ -556,25 +560,31 @@ class LogStateCacheFactory(BaseCacheFactory):
         )
         num_work_states = config.max_running_req + 1
         reserved_work = num_work_states + 1
-        payload_frames = div_ceil(spec.num_layers * num_v_heads * layout.head_payload_bytes(cache_per_page), cache_per_page)
-        conv_frames = div_ceil(layout.conv_state_bytes // layout.num_granules, cache_per_page)
-        assert layout.log_decay_bytes <= cache_per_page
-        state_units = div_ceil(layout.log_payload_bytes, cache_per_page) + layout.num_granules * conv_frames + 1
+        frame_bytes = layout.select_frame_bytes(cache_per_page, spec.recurrent_type)
+        kv_frames = cache_per_page // frame_bytes
+        payload_frames = div_ceil(spec.num_layers * num_v_heads * layout.head_payload_bytes(frame_bytes), frame_bytes)
+        conv_frames = div_ceil(layout.conv_state_bytes // layout.num_granules, frame_bytes)
+        log_frames = div_ceil(layout.log_payload_bytes, frame_bytes)
+        decay_full, decay_tail = divmod(layout.log_decay_bytes, frame_bytes)
+        state_units = log_frames + layout.num_granules * conv_frames + decay_full + bool(decay_tail)
         work_units = payload_frames + conv_frames
-        num_pages = available_memory // cache_per_page - 1
+        num_frames = layout.frame_capacity(available_memory, cache_per_page, frame_bytes)
         if config.num_page_override is not None:
-            num_pages = min(num_pages, config.num_page_override)
-        num_states = max(0, (num_pages - reserved_work * work_units - state_units) // state_units)
+            num_frames = min(num_frames, (config.num_page_override + 1) * kv_frames)
+        num_pages = num_frames // kv_frames - 1
+        remaining = num_frames - kv_frames - reserved_work * work_units - state_units
+        num_states = max(0, remaining // state_units)
         assert num_pages > 1 and num_states > 1, "Not enough memory for LogState cache allocation."
         num_tokens = num_pages * config.page_size
         max_seq_len = min(
             config.max_seq_len, num_tokens,
-            max(0, num_pages - reserved_work * work_units - state_units) // (1 + state_units) * config.page_size,
+            max(0, remaining) // (kv_frames + state_units) * config.page_size,
         )
         return LogStateCachePlan(
             linear_spec=spec, num_pages=num_pages, num_tokens=num_tokens, max_seq_len=max_seq_len,
             aligned_max_seq_len=align_ceil(max_seq_len, 32), num_states=num_states,
             num_work_states=num_work_states, state_units=state_units,
+            num_frames=num_frames, frame_bytes=frame_bytes,
         )
 
     def allocate(self, config: EngineConfig, plan: CachePlan, device: torch.device, dtype: torch.dtype) -> CacheResources:
@@ -588,7 +598,7 @@ class LogStateCacheFactory(BaseCacheFactory):
         num_v_heads, head_k_dim, head_v_dim = spec.state_shape
         conv_dim, state_len = spec.conv_shape
         shared_pool = MHALogStatePool(
-            num_frames=plan.num_pages + 1, page_size=config.page_size,
+            num_frames=plan.num_frames, frame_bytes=plan.frame_bytes, page_size=config.page_size,
             num_attention_layers=model.num_attention_layers,
             num_kv_heads=div_even(model.num_kv_heads, tp_info.size, allow_replicate=True),
             head_dim=model.head_dim, num_linear_layers=spec.num_layers, num_key_heads=spec.num_groups,
@@ -602,7 +612,7 @@ class LogStateCacheFactory(BaseCacheFactory):
         state_table = torch.full((config.max_running_req + 1, plan.aligned_max_seq_len), -1, dtype=torch.int32, device=device)
         work_state_table = torch.full((config.max_running_req + 1, 1), -1, dtype=torch.int32, device=device)
         logger.info(
-            f"Allocating {plan.num_pages + 1} shared cache frames, "
+            f"Allocating {plan.num_frames} shared cache frames ({plan.frame_bytes} bytes/frame), "
             f"up to {plan.num_work_states} work states (state_dtype={config.state_dtype}) = "
             f"{shared_pool.storage.numel() / (1 << 30):.2f} GiB"
         )

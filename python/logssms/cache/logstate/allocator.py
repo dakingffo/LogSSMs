@@ -14,6 +14,7 @@ _KIND_NAMES = ("free", "log", "work", "checkpoint")
 class DecayRecord:
     frame: int
     index: int
+    full_frames: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -37,17 +38,19 @@ class LogStateAllocator:
     def __init__(
         self, *, num_frames: int, frame_bytes: int, payload_bytes: int,
         conv_snapshot_bytes: int, decay_bytes: int, num_granules: int,
-        log_payload_bytes: int | None = None,
+        log_payload_bytes: int | None = None, kv_frames_per_page: int = 1,
     ) -> None:
         self._core = dict(load_logstate_core().make_allocator(
             num_frames, frame_bytes, payload_bytes, conv_snapshot_bytes,
             decay_bytes, num_granules, -1 if log_payload_bytes is None else log_payload_bytes,
+            kv_frames_per_page,
         ))
         self.core_id: int = int(self._core["_id"])
         for attr in (
             "num_frames", "frame_bytes", "payload_frames", "log_payload_frames",
             "descriptor_frames", "checkpoint_log_count", "conv_frames",
             "decay_records_per_frame", "num_granules", "materialize_log_count",
+            "kv_frames_per_page", "kv_page_capacity", "descriptor_slots", "decay_full_frames",
         ):
             setattr(self, attr, int(self._core[attr]))
 
@@ -79,7 +82,12 @@ class LogStateAllocator:
         kind, granules, df, di, n_p = _KIND_NAMES[flat[0]], flat[1], flat[2], flat[3], flat[4]
         off, cf = 5 + n_p, self.conv_frames
         conv = tuple(tuple(flat[off + g * cf:off + (g + 1) * cf]) for g in range(granules))
-        return LinearCacheSlot(tuple(flat[5:off]), conv, DecayRecord(df, di) if df >= 0 else None, kind)
+        full = tuple(flat[off + granules * cf:])
+        decay = DecayRecord(df, di, full) if df >= 0 or full else None
+        return LinearCacheSlot(tuple(flat[5:off]), conv, decay, kind)
+
+    def pack_kv_pages(self, pages: list[int]) -> torch.Tensor:
+        return torch.from_dlpack(self._core["pack_kv_pages"](pages))
 
     def seed_checkpoint_slot(self, slot: int) -> None:
         self._core["seed_checkpoint_slot"](int(slot))
@@ -120,7 +128,9 @@ class LogStateAllocator:
             rec = self.slot(s)
             ff += len(rec.payload) + sum(len(c) for c in rec.conv)
             if rec.decay is not None:
-                rel_decays.setdefault(rec.decay.frame, set()).add(rec.decay.index)
+                ff += len(rec.decay.full_frames)
+                if rec.decay.frame >= 0:
+                    rel_decays.setdefault(rec.decay.frame, set()).add(rec.decay.index)
         for frame, idxs in rel_decays.items():
             occ = sum(1 for s in self.allocated_slots if (d := self.slot(s).decay) and d.frame == frame)
             if len(idxs) < occ:
@@ -140,8 +150,8 @@ class LogStateAllocator:
         if evictable_slots is None and free_capacity is None:
             return int(self._core["admissible_pages"](int(evictable_kv_frames)))
         ff, fdr = self.projected_free_capacity(evictable_slots) if free_capacity is None else free_capacity
-        ff += evictable_kv_frames
-        pf = 1 + self.log_payload_frames + self.num_granules * self.conv_frames
+        ff += evictable_kv_frames * self.kv_frames_per_page
+        pf = self.kv_frames_per_page + self.log_payload_frames + self.decay_full_frames + self.num_granules * self.conv_frames
         wf = self.payload_frames + self.conv_frames
         lo, hi = 0, max(0, (ff - wf) // pf)
         while lo < hi:

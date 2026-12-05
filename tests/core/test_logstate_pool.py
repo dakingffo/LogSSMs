@@ -453,3 +453,32 @@ def test_cuda_store_qwen35_2b_layout_across_payload_frames():
     assert torch.all(head[63 * 128:64 * 128] == 3)
     assert torch.all(head[64 * 128 + 63 * 128:] == 5)
     assert torch.all(decay_view(pool, slot)[17, 63] == 0.75)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_segmented_log_construction_reads_the_bitmap_tail():
+    from logssms.kernel.linear_attention.logstate import restore_log_state_chains, store_log_states
+
+    pool = MHALogStatePool(
+        num_frames=700, page_size=16, granularity=16, num_attention_layers=3,
+        num_kv_heads=1, head_dim=64, num_linear_layers=22, num_key_heads=1, num_value_heads=3,
+        head_k_dim=128, head_v_dim=64, conv_dim=448, state_len=3,
+        device=torch.device("cuda"), dtype=torch.bfloat16, recurrent_type="mamba2",
+    )
+    assert pool.segmented_kv and pool.allocator.decay_full_frames == 1
+    _, (log,), (base, out) = pool.reserve(logs=1, works=2)
+    pool.storage.zero_()
+    device = pool.device
+    layer = pool.layout.num_linear_layers - 1
+    base_ids = torch.tensor([base], device=device)
+    base_value = torch.full((1, 3, 128, 64), 0.25, device=device, dtype=pool.state_dtype)
+    pool.write_states(base_ids, layer, base_value)
+    keys = torch.zeros((16, 1, 128), device=device, dtype=pool.dtype)
+    values = torch.zeros((16, 3, 64), device=device, dtype=pool.dtype)
+    decays = -torch.arange(1, 49, device=device, dtype=torch.float32).reshape(16, 3) / 500
+    store_log_states(pool, torch.full((16,), log, device=device, dtype=torch.int32),
+                     torch.arange(16, device=device, dtype=torch.int32), keys, values, decays, layer)
+    restore_log_state_chains(pool, [(base, [(log, 0, 16)], out)])
+    expected = base_value.float() * decays.sum(0).exp()[None, :, None, None]
+    actual = pool.read_states(torch.tensor([out], device=device), layer)
+    torch.testing.assert_close(actual.float(), expected, atol=1e-3, rtol=5e-3)

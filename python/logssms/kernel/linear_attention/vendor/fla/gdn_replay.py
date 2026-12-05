@@ -1,9 +1,9 @@
 import triton
 import triton.language as tl
 
-from .fused_recurrent import _frame_byte_offset, _softplus
+from .fused_recurrent import _softplus
 from .op import exp
-from ...layout import log_pointer, state_pointer
+from ...layout import decay_pointer, log_pointer, state_pointer, state_tile_pointer
 from ...replay import reconstruct_tile
 
 
@@ -38,13 +38,6 @@ def _gdn_replay_kernel(
     work_slot = tl.load(work_slots + batch_idx)
     log_slot = tl.load(log_slots + batch_idx)
     payload = storage.to(tl.pointer_type(query.dtype.element_ty))
-    decay_frame = tl.load(decay_frames + log_slot * 2)
-    decay_index = tl.load(decay_frames + log_slot * 2 + 1)
-    decay_head = (
-        storage.to(tl.pointer_type(tl.uint8))
-        + _frame_byte_offset(decay_frame, FRAME_BYTES)
-        + decay_index * DECAY_RECORD_BYTES
-    ).to(tl.pointer_type(tl.float32))
     position = tl.load(token_offsets + batch_idx)
     count = tl.load(replay_counts + batch_idx)
     replay_index = tl.arange(0, REPLAY_WINDOW)
@@ -67,7 +60,8 @@ def _gdn_replay_kernel(
         position - count, position,
     )
     log_decays = tl.load(
-        decay_head + (LAYER * PAGE_SIZE + prior_offsets) * NUM_V_HEADS + value_head,
+        decay_pointer(storage, decay_frames, log_slot, (LAYER * PAGE_SIZE + prior_offsets) * NUM_V_HEADS + value_head,
+                      valid if DECAY_RECORD_BYTES > FRAME_BYTES else True, FRAME_BYTES, DECAY_RECORD_BYTES),
         mask=valid, other=0.0,
     )
     total_log_decay = tl.sum(log_decays)
@@ -103,8 +97,11 @@ def _gdn_replay_kernel(
         k_offset = block * BLOCK_K + tl.arange(0, BLOCK_K)
         q = tl.load(q_ptr + k_offset, mask=k_offset < HEAD_K_DIM, other=0.0).to(tl.float32) * q_norm
         k = tl.load(k_ptr + k_offset, mask=k_offset < HEAD_K_DIM, other=0.0).to(tl.float32) * k_norm
+        tile = state_tile_pointer(storage, payload_frames, state_head, work_slot, LAYER, value_head,
+                                  k_offset, v_offset, NUM_V_HEADS, HEAD_PAYLOAD_BYTES,
+                                  FRAME_BYTES, FRAMES_PER_SLOT, HEAD_V_DIM)
         state = reconstruct_tile(
-            state_head, key_rows, scaled_values, valid, k_offset, v_offset,
+            tile, key_rows, scaled_values, valid, k_offset, v_offset,
             total_decay, HEAD_K_DIM, HEAD_V_DIM,
         )
         state_q += tl.sum(state * q[:, None], axis=0)
@@ -133,19 +130,23 @@ def _gdn_replay_kernel(
         delta, mask=v_mask,
     )
     if value_block == 0:
-        tl.store(decay_head + (LAYER * PAGE_SIZE + position) * NUM_V_HEADS + value_head, log_decay)
+        tl.store(decay_pointer(storage, decay_frames, log_slot, (LAYER * PAGE_SIZE + position) * NUM_V_HEADS + value_head,
+                               True, FRAME_BYTES, DECAY_RECORD_BYTES), log_decay)
 
     if (position + 1) % REPLAY_WINDOW == 0:
         for block in range(triton.cdiv(HEAD_K_DIM, BLOCK_K)):
             k_offset = block * BLOCK_K + tl.arange(0, BLOCK_K)
             k = tl.load(k_ptr + k_offset, mask=k_offset < HEAD_K_DIM, other=0.0).to(tl.float32) * k_norm
+            tile = state_tile_pointer(storage, payload_frames, state_head, work_slot, LAYER, value_head,
+                                      k_offset, v_offset, NUM_V_HEADS, HEAD_PAYLOAD_BYTES,
+                                      FRAME_BYTES, FRAMES_PER_SLOT, HEAD_V_DIM)
             state = reconstruct_tile(
-                state_head, key_rows, scaled_values, valid, k_offset, v_offset,
+                tile, key_rows, scaled_values, valid, k_offset, v_offset,
                 total_decay, HEAD_K_DIM, HEAD_V_DIM,
             )
             updated = state * decay + k[:, None] * delta[None, :]
             tl.store(
-                state_head + k_offset[:, None] * HEAD_V_DIM + v_offset[None, :],
+                tile,
                 updated.to(state_head.dtype.element_ty),
                 mask=(k_offset[:, None] < HEAD_K_DIM) & v_mask[None, :],
             )

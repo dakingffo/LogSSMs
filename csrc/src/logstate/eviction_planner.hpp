@@ -278,13 +278,7 @@ class EvictionPlannerCore {
     int32_t free_d = alloc.free_decay_records();
     int32_t kv_free = 0;
     auto fits = [&]() -> bool {
-      const int32_t req_decay =
-          (std::max<int32_t>(0, needed_states - free_d) + alloc.decay_records_per_frame - 1) /
-          alloc.decay_records_per_frame;
-      return needed_pages + needed_states * alloc.log_payload_frames +
-                 needed_works * alloc.payload_frames +
-                 (needed_states * alloc.num_granules + needed_works) * alloc.conv_frames +
-                 req_decay <= free_f + kv_free;
+      return alloc.required_frames(needed_pages, needed_states, needed_works, free_d) <= free_f + kv_free;
     };
     if (fits()) { res.ok = true; return res; }
 
@@ -410,7 +404,7 @@ class EvictionPlannerCore {
 
         res.pruned_nodes.push_back(nid);
         for (const auto& [f, cnt] : tree.node(nid).kv_frame_counts) {
-          if (add_kv_released_(f, cnt) == tree.cached_page_tokens(f)) ++kv_free;
+          if (add_kv_released_(f, cnt) == tree.cached_page_tokens(f)) kv_free += alloc.kv_frames_per_page;
           for (int32_t u : kv_users_[f]) mark_sim_leaf(u);
         }
         for (const auto& e : tree.node(nid).entries) {
@@ -628,7 +622,7 @@ class EvictionPlannerCore {
       if (get_decay_released_(f) + cnt == alloc.decay_count(f)) ++credit;
     }
     for (const auto& [f, cnt] : tree.node(nid).kv_frame_counts) {
-      if (get_kv_released_(f) + cnt == tree.cached_page_tokens(f)) ++credit;
+      if (get_kv_released_(f) + cnt == tree.cached_page_tokens(f)) credit += alloc.kv_frames_per_page;
     }
     return credit;
   }

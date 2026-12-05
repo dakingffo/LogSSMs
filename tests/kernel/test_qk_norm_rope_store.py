@@ -266,3 +266,63 @@ def test_fused_qkv_with_flashinfer_prefill_decode_verify(monkeypatch, layout):
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(pool.k_cache(1)[0, :cached_len], old_prefix, rtol=0, atol=0)
         cached_len += tokens
+
+
+@pytest.mark.parametrize("frame_bytes,attention_page", [(1024, 4), (8192, 16)])
+def test_flashinfer_reads_segmented_kv_after_graph_rebind(monkeypatch, frame_bytes, attention_page):
+    from logssms.cache.logstate.frame_pool import MHALogStatePool
+    from logssms.core import Batch, Request
+    from logssms.distributed import DistributedInfo, tp_override
+    from logssms.layers.attention_backend import fi
+
+    device, dtype = torch.device("cuda"), torch.bfloat16
+    pool = MHALogStatePool(
+        num_frames=128, page_size=16, granularity=16, frame_bytes=frame_bytes,
+        num_attention_layers=4, num_kv_heads=1, head_dim=64, num_linear_layers=1,
+        num_key_heads=1, num_value_heads=1, head_k_dim=32, head_v_dim=32, conv_dim=96,
+        state_len=3, device=device, dtype=dtype,
+    )
+    pages, _, _ = pool.reserve(kv=2)
+    assert pool.attention_page_size == attention_page
+    ctx = SimpleNamespace(kv_cache=pool, page_table=torch.empty((1, 16), dtype=torch.int32, device=device))
+    monkeypatch.setattr(fi, "get_global_ctx", lambda: ctx)
+    with tp_override(DistributedInfo(0, 1)):
+        backend = fi.FlashInferBackend(SimpleNamespace(num_qo_heads=2, num_kv_heads=1, head_dim=64))
+    request = Request(torch.zeros(16, dtype=torch.int32), 0, 15, 1, 0, None, None, 16)
+    batch = Batch([request], "decode")
+    batch.padded_reqs = batch.reqs
+    layer = 1
+    q = torch.randn((1, 2, 64), dtype=dtype, device=device)
+
+    def bind(page, seed):
+        torch.manual_seed(seed)
+        loc = page * 16 + torch.arange(16, device=device, dtype=torch.int32)
+        ctx.page_table[0].copy_(loc)
+        k = torch.randn((16, 1, 64), dtype=dtype, device=device)
+        v = torch.randn_like(k)
+        identity_rope = torch.cat((torch.ones((16, 16), device=device), torch.zeros((16, 16), device=device)), dim=1)
+        qk_norm_rope_store(
+            q.expand(16, -1, -1), k, v, loc % 16, identity_rope, loc,
+            pool.k_cache(layer), pool.v_cache(layer),
+            kv_frame_table=pool.kv_frame_table, layer=layer,
+            layer_stripes=pool.kv_stripes_per_layer, frame_stripes=pool.kv_stripes_per_frame,
+        )
+        reference = torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(0, 1).unsqueeze(0),
+            k.transpose(0, 1).expand(2, -1, -1).unsqueeze(0),
+            v.transpose(0, 1).expand(2, -1, -1).unsqueeze(0),
+        ).squeeze(0).transpose(0, 1)
+        return reference
+
+    expected = bind(pages[0], 12)
+    backend.init_capture_graph(16, [1])
+    backend.prepare_for_capture(batch)
+    torch.testing.assert_close(backend.forward(q, layer, batch), expected, atol=3e-3, rtol=2e-2)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = backend.forward(q, layer, batch)
+    expected = bind(pages[1], 21)
+    backend.prepare_metadata(batch)
+    backend.prepare_for_replay(batch)
+    graph.replay()
+    torch.testing.assert_close(result, expected, atol=3e-3, rtol=2e-2)

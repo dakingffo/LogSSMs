@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from math import gcd
 from time import perf_counter_ns
 
 import torch
@@ -18,7 +19,7 @@ class MHALogStatePool:
         num_linear_layers: int, num_key_heads: int, num_value_heads: int,
         head_k_dim: int, head_v_dim: int, conv_dim: int, state_len: int,
         device: torch.device, dtype: torch.dtype, recurrent_type: str = "gdn",
-        state_dtype: torch.dtype | None = None,
+        state_dtype: torch.dtype | None = None, frame_bytes: int | None = None,
     ) -> None:
         resolved_state_dtype = dtype if state_dtype is None else state_dtype
         layout = LogStateSlotLayout(
@@ -27,14 +28,18 @@ class MHALogStatePool:
             num_value_heads=num_value_heads, head_k_dim=head_k_dim, head_v_dim=head_v_dim,
             conv_dim=conv_dim, state_len=state_len, dtype=dtype, state_dtype=resolved_state_dtype,
         )
-        frame_bytes = 2 * num_attention_layers * page_size * num_kv_heads * head_dim * dtype.itemsize
+        kv_page_bytes = 2 * num_attention_layers * page_size * num_kv_heads * head_dim * dtype.itemsize
+        if frame_bytes is None:
+            frame_bytes = layout.select_frame_bytes(kv_page_bytes, recurrent_type)
+        assert kv_page_bytes % frame_bytes == 0
+        self.segmented_kv = kv_page_bytes != frame_bytes
         head_payload_bytes = layout.head_payload_bytes(frame_bytes)
         allocator = LogStateAllocator(
             num_frames=num_frames, frame_bytes=frame_bytes,
             payload_bytes=num_linear_layers * num_value_heads * head_payload_bytes,
             conv_snapshot_bytes=layout.conv_state_bytes // layout.num_granules,
             decay_bytes=layout.log_decay_bytes, num_granules=layout.num_granules,
-            log_payload_bytes=layout.log_payload_bytes,
+            log_payload_bytes=layout.log_payload_bytes, kv_frames_per_page=kv_page_bytes // frame_bytes,
         )
         self.layout, self.kernels, self.allocator = layout, SUPPORTED_LOG_STATE_KERNELS[recurrent_type], allocator
         self.shared_keys = num_key_heads < num_value_heads
@@ -46,15 +51,24 @@ class MHALogStatePool:
 
         self.storage = torch.empty((num_frames, frame_bytes), dtype=torch.uint8, device=device)
         self._device = self.storage.device
-        self.payload_frame_table = torch.full((num_frames, allocator.descriptor_frames), -1, dtype=torch.int32, device=device)
-        self.conv_frame_table = torch.full((num_frames, layout.num_granules, allocator.conv_frames), -1, dtype=torch.int32, device=device)
-        self.decay_frame_table = torch.full((num_frames, 2), -1, dtype=torch.int32, device=device)
+        slots = allocator.descriptor_slots
+        self.payload_frame_table = torch.full((slots, allocator.descriptor_frames), -1, dtype=torch.int32, device=device)
+        self.conv_frame_table = torch.full((slots, layout.num_granules, allocator.conv_frames), -1, dtype=torch.int32, device=device)
+        self.decay_frame_table = torch.full((slots, 2 + allocator.decay_full_frames), -1, dtype=torch.int32, device=device)
+        if self.segmented_kv:
+            self.kv_frame_table = torch.full((allocator.kv_page_capacity, allocator.kv_frames_per_page),
+                                             -1, dtype=torch.int32, device=device)
 
         layer_bytes = 2 * granularity * num_kv_heads * head_dim * dtype.itemsize
         k_bytes = granularity * num_kv_heads * head_dim * dtype.itemsize
-        assert frame_bytes // layout.num_granules == layer_bytes * num_attention_layers
-        self._k_buffer = [self._kv_view(l * layer_bytes) for l in range(num_attention_layers)]
-        self._v_buffer = [self._kv_view(l * layer_bytes + k_bytes) for l in range(num_attention_layers)]
+        self._num_attention_layers = num_attention_layers
+        self.attention_page_size = self.kv_page_size
+        if not self.segmented_kv:
+            assert frame_bytes // layout.num_granules == layer_bytes * num_attention_layers
+            self._k_buffer = [self._kv_view(l * layer_bytes) for l in range(num_attention_layers)]
+            self._v_buffer = [self._kv_view(l * layer_bytes + k_bytes) for l in range(num_attention_layers)]
+        else:
+            self._init_segmented_kv(granularity)
 
         is_cuda = self._device.type == "cuda"
         self._maint_stream = torch.cuda.Stream(device=self._device) if is_cuda else None
@@ -71,7 +85,7 @@ class MHALogStatePool:
     @property
     def state_dtype(self) -> torch.dtype: return self._state_dtype
     @property
-    def num_layers(self) -> int: return len(self._k_buffer)
+    def num_layers(self) -> int: return self._num_attention_layers
     def k_cache(self, layer: int) -> torch.Tensor: return self._k_buffer[layer]
     def v_cache(self, layer: int) -> torch.Tensor: return self._v_buffer[layer]
 
@@ -84,9 +98,60 @@ class MHALogStatePool:
             storage_offset=byte_offset // sz,
         )
 
+    def _init_segmented_kv(self, granularity: int) -> None:
+        token_bytes = 2 * self._k_heads * self._head_dim * self.dtype.itemsize
+        stripe_bytes = gcd(self.frame_bytes, granularity * token_bytes)
+        if stripe_bytes % token_bytes:
+            raise ValueError("A physical frame must hold a whole attention KV token")
+        self.attention_page_size = stripe_bytes // token_bytes
+        self.kv_stripes_per_frame = self.frame_bytes // stripe_bytes
+        self.kv_stripes_per_layer = granularity // self.attention_page_size
+        row = self._k_heads * self._head_dim
+        stripe_elems = stripe_bytes // self.dtype.itemsize
+        storage = self.storage.view(self.dtype)
+        # Layers whose whole KV slice shares a frame use the same index row.
+        if self.kv_stripes_per_layer == 1:
+            self.kv_layers_per_index_row = self.kv_stripes_per_frame
+            shape = (self.allocator.num_frames, self.attention_page_size, self._k_heads, self._head_dim)
+            strides = (self.frame_bytes // self.dtype.itemsize, row, self._head_dim, 1)
+            offsets = [layer % self.kv_stripes_per_frame * stripe_elems for layer in range(self.num_layers)]
+            self._k_buffer = [torch.as_strided(storage, shape, strides, off) for off in offsets]
+            self._v_buffer = [torch.as_strided(storage, shape, strides, off + stripe_elems // 2) for off in offsets]
+        else:
+            self.kv_layers_per_index_row = 1
+            shape = (self.allocator.num_frames * self.kv_stripes_per_frame, self.attention_page_size,
+                     self._k_heads, self._head_dim)
+            strides = (stripe_elems, row, self._head_dim, 1)
+            k = torch.as_strided(storage, shape, strides)
+            v = torch.as_strided(storage, shape, strides, storage_offset=stripe_elems // 2)
+            self._k_buffer = [k] * self.num_layers
+            self._v_buffer = [v] * self.num_layers
+        self.kv_index_rows = (self.num_layers + self.kv_layers_per_index_row - 1) // self.kv_layers_per_index_row
+
+    def write_kv_descriptors(self, pages: torch.Tensor, frames: torch.Tensor) -> None:
+        self.kv_frame_table.index_copy_(0, pages.to(device=self.device, dtype=torch.int64, non_blocking=True),
+                                        frames.to(self.device, non_blocking=True))
+
+    def project_kv_indices(self, indices: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
+        from logssms.kernel.metadata import project_kv_indices
+        if output is None:
+            output = torch.empty((self.kv_index_rows, indices.numel()), dtype=torch.int32, device=self.device)
+        project_kv_indices(indices, self.kv_frame_table, output,
+                           self.kv_stripes_per_layer, self.kv_stripes_per_frame)
+        return output
+
     def store_kv(self, k: torch.Tensor, v: torch.Tensor, out_loc: torch.Tensor, layer_id: int) -> None:
-        pages = torch.div(out_loc, self.kv_page_size, rounding_mode="floor").long()
-        offsets = (out_loc % self.kv_page_size).long()
+        if self.segmented_kv:
+            logical = (out_loc // self.attention_page_size).long()
+            stripe = layer_id * self.kv_stripes_per_layer + logical % self.kv_stripes_per_layer
+            frame = self.kv_frame_table[logical // self.kv_stripes_per_layer, stripe // self.kv_stripes_per_frame].long()
+            pages = frame if self.kv_stripes_per_layer == 1 else (
+                frame * self.kv_stripes_per_frame + stripe % self.kv_stripes_per_frame
+            )
+            offsets = (out_loc % self.attention_page_size).long()
+        else:
+            pages = torch.div(out_loc, self.kv_page_size, rounding_mode="floor").long()
+            offsets = (out_loc % self.kv_page_size).long()
         shape = (out_loc.numel(), self._k_heads, self._head_dim)
         self._k_buffer[layer_id][pages, offsets] = k.reshape(shape)
         self._v_buffer[layer_id][pages, offsets] = v.reshape(shape)
@@ -186,6 +251,12 @@ class MHALogStatePool:
         for layer in range(self.layout.num_linear_layers):
             self.write_conv(slots, grans, layer, vals)
 
+    def zero_decay_tail(self, frame: int, index: int) -> None:
+        if frame >= 0:
+            size = self.layout.log_decay_bytes - self.allocator.decay_full_frames * self.frame_bytes
+            start = index * size
+            self.storage[frame, start:start + size].zero_()
+
     def zero_work_slots(self, slots: Sequence[int]) -> None:
         frames: list[int] = []
         for slot in slots:
@@ -241,7 +312,7 @@ class MHALogStatePool:
         n, idx_l = indices.numel(), indices.to(device=self.device, dtype=torch.int64)
         self.payload_frame_table.index_copy_(0, idx_l, payload.to(self.device).reshape(n, -1))
         self.conv_frame_table.index_copy_(0, idx_l, conv.to(self.device).reshape(n, self.layout.num_granules, self.allocator.conv_frames))
-        self.decay_frame_table.index_copy_(0, idx_l, decay.to(self.device).reshape(n, 2))
+        self.decay_frame_table.index_copy_(0, idx_l, decay.to(self.device).reshape(n, self.decay_frame_table.shape[1]))
 
     def reserve(
         self, *, kv: int = 0, logs: int = 0, works: int = 0, timings: dict[str, float] | None = None,
@@ -254,6 +325,9 @@ class MHALogStatePool:
             if timings is not None:
                 timings["failed"] = 1
             return None
+        if self.segmented_kv and allocated[0]:
+            pages = allocated[0]
+            self.write_kv_descriptors(torch.tensor(pages, dtype=torch.int32), self.allocator.pack_kv_pages(pages))
         self._write_descriptors(allocated[1] + allocated[2])
         if timings is not None:
             timings["descriptor_write_ms"] = (perf_counter_ns() - t0) / 1e6

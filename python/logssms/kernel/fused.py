@@ -217,7 +217,7 @@ def _norm_rope(
 @triton.jit
 def _qk_norm_rope_store_kernel(
     query, key, value, positions, cos_sin, out_loc,
-    k_cache, v_cache, q_weight, k_weight, output,
+    k_cache, v_cache, q_weight, k_weight, output, kv_frame_table, layer,
     Q_TOKEN_STRIDE : tl.constexpr,
     Q_HEAD_STRIDE  : tl.constexpr,
     K_TOKEN_STRIDE : tl.constexpr,
@@ -231,6 +231,9 @@ def _qk_norm_rope_store_kernel(
     VC_TOKEN_STRIDE: tl.constexpr,
     VC_HEAD_STRIDE : tl.constexpr,
     PAGE_SIZE      : tl.constexpr,
+    KV_PAGE_FRAMES : tl.constexpr,
+    LAYER_STRIPES  : tl.constexpr,
+    FRAME_STRIPES  : tl.constexpr,
     Q_HEADS        : tl.constexpr,
     KV_HEADS       : tl.constexpr,
     HEAD_DIM       : tl.constexpr,
@@ -267,6 +270,14 @@ def _qk_norm_rope_store_kernel(
         )
         location = tl.load(out_loc + token).to(tl.int64)
         page, offset = location // PAGE_SIZE, location % PAGE_SIZE
+        if KV_PAGE_FRAMES > 1:
+            stripe = layer * LAYER_STRIPES + page % LAYER_STRIPES
+            frame = tl.load(kv_frame_table + page // LAYER_STRIPES * KV_PAGE_FRAMES
+                            + stripe // FRAME_STRIPES, location >= 0, other=0)
+            if LAYER_STRIPES == 1:
+                page = frame.to(tl.int64)
+            else:
+                page = frame.to(tl.int64) * FRAME_STRIPES + stripe % FRAME_STRIPES
         key_out = k_cache + page * KC_PAGE_STRIDE + offset * KC_TOKEN_STRIDE + head * KC_HEAD_STRIDE
         value_out = v_cache + page * VC_PAGE_STRIDE + offset * VC_TOKEN_STRIDE + head * VC_HEAD_STRIDE
         mask = (columns < HEAD_DIM) & (location >= 0)
@@ -293,6 +304,10 @@ def qk_norm_rope_store(
     q_zero_centered: bool = False,
     k_zero_centered: bool = False,
     k_scale        : float = 1.,
+    kv_frame_table : torch.Tensor | None = None,
+    layer          : int = 0,
+    layer_stripes  : int = 1,
+    frame_stripes  : int = 1,
 ) -> torch.Tensor:
     assert query.ndim == key.ndim == value.ndim == 3
     tokens, q_heads, head_dim = query.shape
@@ -324,10 +339,11 @@ def qk_norm_rope_store(
         return output
     _qk_norm_rope_store_kernel[(tokens * (q_heads + key.shape[1]),)](
         query, key, value, positions, cos_sin, out_loc,
-        k_cache, v_cache, q_weight, k_weight, output,
+        k_cache, v_cache, q_weight, k_weight, output, kv_frame_table, layer,
         *query.stride()[:2], *key.stride()[:2], *value.stride()[:2],
         *k_cache.stride()[:3], *v_cache.stride()[:3],
-        k_cache.shape[1], q_heads, key.shape[1], head_dim, rotary_dim,
+        k_cache.shape[1], 1 if kv_frame_table is None else kv_frame_table.shape[1],
+        layer_stripes, frame_stripes, q_heads, key.shape[1], head_dim, rotary_dim,
         q_weight is not None, k_weight is not None,
         q_zero_centered, k_zero_centered, q_eps, k_eps, k_scale,
         triton.next_power_of_2(head_dim),

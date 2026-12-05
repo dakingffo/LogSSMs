@@ -4,11 +4,11 @@ import triton.language as tl
 
 @triton.jit
 def reconstruct_tile(
-    state_head, key_rows, scaled_values, valid, k_offset, v_offset, total_decay,
+    state_tile, key_rows, scaled_values, valid, k_offset, v_offset, total_decay,
     HEAD_K_DIM: tl.constexpr, HEAD_V_DIM: tl.constexpr,
 ):
     state = tl.load(
-        state_head + k_offset[:, None] * HEAD_V_DIM + v_offset[None, :],
+        state_tile,
         mask=(k_offset[:, None] < HEAD_K_DIM) & (v_offset[None, :] < HEAD_V_DIM), other=0.0,
     ).to(tl.float32)
     keys = tl.load(

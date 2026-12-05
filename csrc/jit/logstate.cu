@@ -6,6 +6,8 @@
 #include <logssms/tensor.hpp>
 #include <logssms/utils.hpp>
 
+#include "logstate_decay.cuh"
+
 namespace logssms {
 
 struct LogStoreParams {
@@ -35,7 +37,7 @@ struct LogStoreParams {
 };
 
 template <std::size_t kPageSize, std::size_t kHeadKDim, std::size_t kHeadVDim,
-          std::size_t kGranularity>
+          std::size_t kGranularity, bool kSegmentedDecay>
 __global__ void log_store_kernel(
   const __grid_constant__ LogStoreParams params
 ) {
@@ -103,19 +105,15 @@ __global__ void log_store_kernel(
     }
   }
   if (threadIdx.x == 0) {
-    const auto decay_frame = params.decay_frames[slot * 2];
-    const auto decay_index = params.decay_frames[slot * 2 + 1];
-    auto *decay = reinterpret_cast<float *>(
-      params.storage + decay_frame * params.frame_bytes
-      + decay_index * params.decay_record_bytes
-    );
-    decay[(params.layer * kPageSize + position) * params.num_heads + head]
-      = params.decays[token * params.decay_row + head];
+    const auto element = (params.layer * kPageSize + position) * params.num_heads + head;
+    auto* decay = logstate_decay_address<kSegmentedDecay>(
+      params.storage, params.decay_frames, slot, element, params.frame_bytes, params.decay_record_bytes);
+    *reinterpret_cast<float*>(decay) = params.decays[token * params.decay_row + head];
   }
 }
 
 template <std::size_t page_size, std::size_t head_k_dim, std::size_t head_v_dim,
-          std::size_t granularity>
+          std::size_t granularity, bool segmented_decay = false>
 struct LogStateKernel {
   static_assert(granularity > 0 && page_size % granularity == 0);
   static void store(
@@ -153,7 +151,7 @@ struct LogStateKernel {
         .with_dtype<std::int32_t>()
         .with_device(device)
         .verify(payload_frames);
-    TensorMatcher({num_slots, 2})
+    TensorMatcher({num_slots, segmented_decay ? 2 + decay_record_bytes / frame_bytes.unwrap() : 2})
         .with_strides({-1, 1})
         .with_dtype<std::int32_t>()
         .with_device(device)
@@ -188,7 +186,7 @@ struct LogStateKernel {
     runtime_assert(num_layers * num_heads.unwrap() * head_payload_bytes
       <= num_payload_frames.unwrap() * frame_bytes.unwrap());
     runtime_assert(frame_bytes.unwrap() % head_payload_bytes == 0 || head_payload_bytes % frame_bytes.unwrap() == 0);
-    runtime_assert(decay_record_bytes > 0 && decay_record_bytes <= frame_bytes.unwrap());
+    runtime_assert(decay_record_bytes > 0 && segmented_decay == (decay_record_bytes > frame_bytes.unwrap()));
     runtime_assert(frame_bytes.unwrap() % itemsize == 0);
     if (num_tokens.unwrap() == 0) {
       return;
@@ -220,7 +218,7 @@ struct LogStateKernel {
       .decay_row = decays.stride(0),
     };
     LaunchKernel(params.num_tokens * params.num_heads, 128, device.unwrap())(
-      log_store_kernel<page_size, head_k_dim, head_v_dim, granularity>, params
+      log_store_kernel<page_size, head_k_dim, head_v_dim, granularity, segmented_decay>, params
     );
   }
 };

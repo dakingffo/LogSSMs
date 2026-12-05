@@ -299,3 +299,58 @@ def test_fragmentation_cannot_prevent_a_frame_reservation():
     assert allocated is not None
     assert allocator.free_frames == 60 - 30 - (4 * 7 + 1)
     allocator.check_integrity()
+
+
+@pytest.mark.parametrize("decay_bytes,tail_capacity", [(128, 0), (132, 16)])
+def test_segmented_kv_and_decay_reclaim_physical_frames(decay_bytes, tail_capacity):
+    allocator = LogStateAllocator(
+        num_frames=80, frame_bytes=64, payload_bytes=256, log_payload_bytes=192,
+        conv_snapshot_bytes=80, decay_bytes=decay_bytes, num_granules=1, kv_frames_per_page=3,
+    )
+    old, logs, _ = allocator.reserve(kv=2, logs=2)
+    old_frames = allocator.pack_kv_pages(old)
+    first, second = [allocator.slot(slot).decay for slot in logs]
+    assert first and second
+    assert len(first.full_frames) == len(second.full_frames) == 2
+    assert allocator.decay_records_per_frame == tail_capacity
+    if tail_capacity:
+        assert first.frame == second.frame and first.index != second.index
+    else:
+        assert first.frame == second.frame == -1
+
+    allocator.release_kv([old[0]])
+    work = allocator.reserve(states=1)[2]
+    pages = allocator.reserve(kv=1)[0]
+    assert pages == old[:1]
+    assert not torch.equal(old_frames[:1], allocator.pack_kv_pages(pages))
+    before = allocator.free_frames
+    for slot in logs:
+        allocator.set_reclaimable(slot, True)
+    assert allocator.projected_free_capacity()[0] == before + 14 + bool(tail_capacity)
+    allocator.release_slot(logs[0])
+    assert allocator.free_frames == before + 7
+    allocator.release_slot(logs[1])
+    assert allocator.free_frames == before + 14 + bool(tail_capacity)
+    allocator.release_slot(work[0])
+    allocator.release_kv(old[1:] + pages)
+    assert allocator.free_frames == allocator.num_frames
+    allocator.check_integrity()
+
+
+@pytest.mark.parametrize(
+    "layers,heads,key_heads,key_dim,conv_dim,state_dtype,kv_bytes,expected,recurrent_type",
+    [
+        (48, 24, 8, 128, 5120, torch.float32, 512 << 10, 512 << 10, "gdn"),
+        (72, 16, 1, 256, 2560, torch.bfloat16, 1152 << 10, 1152 << 10, "mamba2"),
+        (44, 12, 1, 256, 2048, torch.bfloat16, 352 << 10, 32 << 10, "mamba2"),
+    ],
+)
+def test_logstate_layout_preserves_compatible_kv_frames(
+    layers, heads, key_heads, key_dim, conv_dim, state_dtype, kv_bytes, expected, recurrent_type,
+):
+    layout = LogStateSlotLayout(
+        page_size=16, num_linear_layers=layers, num_key_heads=key_heads, num_value_heads=heads,
+        head_k_dim=key_dim, head_v_dim=128, conv_dim=conv_dim, state_len=3,
+        dtype=torch.bfloat16, state_dtype=state_dtype,
+    )
+    assert layout.select_frame_bytes(kv_bytes, recurrent_type) == expected

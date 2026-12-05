@@ -12,6 +12,8 @@
 #include <logssms/tensor.hpp>
 #include <logssms/utils.hpp>
 
+#include "logstate_decay.cuh"
+
 namespace logssms {
 
 template <std::size_t kAlignment>
@@ -179,6 +181,7 @@ LOGSSMS_DEVICE T *state_pointer(
   return payload_pointer<T, kHeadKDim, kHeadVDim>(params, slot, layer, head, element);
 }
 
+template <bool kSegmentedDecay>
 LOGSSMS_DEVICE const float *decay_pointer(
   const LogStateKernelParams& params,
   std::int32_t slot,
@@ -187,12 +190,9 @@ LOGSSMS_DEVICE const float *decay_pointer(
   std::int32_t token,
   std::int64_t page_size
 ) {
-  const auto frame = params.decay_frames[slot * 2];
-  const auto index = params.decay_frames[slot * 2 + 1];
-  return reinterpret_cast<const float *>(
-    params.frame_storage + frame * params.frame_bytes
-    + index * params.decay_record_bytes
-  ) + (layer * page_size + token) * params.num_heads + head;
+  const auto element = (layer * page_size + token) * params.num_heads + head;
+  return reinterpret_cast<const float *>(logstate_decay_address<kSegmentedDecay>(
+    params.frame_storage, params.decay_frames, slot, element, params.frame_bytes, params.decay_record_bytes));
 }
 
 
@@ -294,7 +294,7 @@ __device__ void write_state_tiles(
   }
 }
 
-template <typename LogT, typename StateT, int kHeadKDim, int kHeadVDim, bool kPrefetchNextSegment = false>
+template <typename LogT, typename StateT, int kHeadKDim, int kHeadVDim, bool kPrefetchNextSegment = false, bool kSegmentedDecay = false>
 __global__ __launch_bounds__(128)
 void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
   using namespace nvcuda;
@@ -393,12 +393,19 @@ void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
     const int length = params.log_ends[segment] - begin;
     if (threadIdx.x == 0) {
       float sum = 0.f;
-      const auto *decays = length > 0
-        ? decay_pointer(params, slot, layer, head, begin, params.page_size)
-        : nullptr;
-      for (int token = length - 1; token >= 0; --token) {
-        suffix[token] = expf(sum);
-        sum += decays[token * params.num_heads];
+      if constexpr (kSegmentedDecay) {
+        for (int token = length - 1; token >= 0; --token) {
+          suffix[token] = expf(sum);
+          sum += *decay_pointer<true>(params, slot, layer, head, begin + token, params.page_size);
+        }
+      } else {
+        const auto *decays = length > 0
+          ? decay_pointer<false>(params, slot, layer, head, begin, params.page_size)
+          : nullptr;
+        for (int token = length - 1; token >= 0; --token) {
+          suffix[token] = expf(sum);
+          sum += decays[token * params.num_heads];
+        }
       }
       gamma = expf(sum);
     }

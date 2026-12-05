@@ -89,8 +89,8 @@ def _warmup_storage(engine, lengths):
                 frames.extend(record.payload)
                 frames.extend(frame for group in record.conv for frame in group)
                 if record.decay is not None:
-                    start = record.decay.index * pool.layout.log_decay_bytes
-                    pool.storage[record.decay.frame, start:start + pool.layout.log_decay_bytes].zero_()
+                    frames.extend(record.decay.full_frames)
+                    pool.zero_decay_tail(record.decay.frame, record.decay.index)
             pool.storage.index_fill_(0, torch.tensor(frames, device=engine.device), 0)
         else:
             kv = engine.cache_manager.free_pages[:sum(kv_counts)]
@@ -284,7 +284,7 @@ class PiecewiseGraphRunner:
                         batch.padded_reqs = reqs
                         if engine.config.cache_type == "logstate":
                             batch.cache_metadata = LogStateCacheMetadata(first_offsets=[0] * len(reqs))
-                        page_size = getattr(engine.kv_cache, "kv_page_size", 1)
+                        page_size = getattr(engine.kv_cache, "attention_page_size", getattr(engine.kv_cache, "kv_page_size", 1))
                         packet = batch.prepared_indices = BatchIndices.make(batch, engine.device, page_size)
                         batch.positions, mapping, batch.out_loc = make_batch_mapping(
                             packet, engine.ctx.page_table, decode=engine.attn_backend.uses_paged_indices,

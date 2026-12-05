@@ -4,7 +4,7 @@ import triton
 import triton.language as tl
 
 from logssms.cache.logstate.layout import LOG_STATE_REPLAY_WINDOW
-from ....layout import log_pointer, state_pointer
+from ....layout import decay_pointer, log_pointer, state_pointer, state_tile_pointer
 from ....replay import reconstruct_tile
 from ....tuning import mamba2_decode_config
 
@@ -37,9 +37,6 @@ def _mamba2_replay_kernel(
         H, HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES,
     )
     log_slot = tl.load(LogSlots + req)
-    decay_frame = tl.load(DecayFrames + log_slot * 2).to(tl.int64)
-    decay_index = tl.load(DecayFrames + log_slot * 2 + 1).to(tl.int64)
-    decay_head = (Storage + decay_frame * FRAME_BYTES + decay_index * DECAY_BYTES).to(tl.pointer_type(tl.float32))
     position = tl.load(Positions + req)
     do_flush = EAGER or ((position + 1) % WINDOW == 0)
 
@@ -58,7 +55,8 @@ def _mamba2_replay_kernel(
             LAYERS, H, K, V, GRANULARITY, PAGE, HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES,
             True, G, position - count, position,
         )
-        decays = tl.load(decay_head + (LAYER * PAGE + previous) * H + head, valid, other=0)
+        decays = tl.load(decay_pointer(Storage, DecayFrames, log_slot, (LAYER * PAGE + previous) * H + head,
+                                      valid if DECAY_BYTES > FRAME_BYTES else True, FRAME_BYTES, DECAY_BYTES), valid, other=0)
         total = tl.sum(decays)
         total_decay = tl.exp(total)
         suffix = tl.exp(total - tl.cumsum(decays))
@@ -82,17 +80,19 @@ def _mamba2_replay_kernel(
     for ki in range(tl.cdiv(K, BK)):
         k = ki * BK + tl.arange(0, BK)
         mask = (k[:, None] < K) & (v[None, :] < V)
+        tile = state_tile_pointer(State, Payload, state_head, read, LAYER, head, k, v, H,
+                                  HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES, V)
         if not EAGER:
-            state = reconstruct_tile(state_head, key_rows, scaled, valid, k, v, total_decay, K, V)
+            state = reconstruct_tile(tile, key_rows, scaled, valid, k, v, total_decay, K, V)
         else:
-            state = tl.load(state_head + k[:, None] * V + v[None, :], mask, other=0).to(tl.float32)
+            state = tl.load(tile, mask, other=0).to(tl.float32)
         key = tl.load(key_head + k, k < K, other=0).to(tl.float32)
         query = tl.load(query_head + k, k < K, other=0).to(tl.float32)
         state_q += tl.sum(state * query[:, None], 0)
         kq += tl.sum(key * query)
         if do_flush:
             updated = state * decay + key[:, None] * update[None, :]
-            tl.store(state_head + k[:, None] * V + v[None, :],
+            tl.store(tile,
                      updated.to(state_head.dtype.element_ty), mask)
 
     y = decay * state_q + kq * update + x * tl.load(D + head).to(tl.float32)
@@ -105,7 +105,8 @@ def _mamba2_replay_kernel(
                 payload, Payload, log_slot, LAYER, head, position, columns,
                 LAYERS, H, K, V, GRANULARITY, PAGE, HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES, False, G,
             ), key, columns < K)
-        tl.store(decay_head + (LAYER * PAGE + position) * H + head, log_decay)
+        tl.store(decay_pointer(Storage, DecayFrames, log_slot, (LAYER * PAGE + position) * H + head,
+                               True, FRAME_BYTES, DECAY_BYTES), log_decay)
     tl.store(log_pointer(
         payload, Payload, log_slot, LAYER, head, position, v,
         LAYERS, H, K, V, GRANULARITY, PAGE, HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES, True, G,

@@ -61,6 +61,13 @@ def analyze(data, records, case, digest, variant):
     concurrency = case["tree_concurrency"]
     expected_gran = case.get("marconi_block_size", 128) if variant == "marconi" else case["granularity"]
     expected_hit_mat = variant != "marconi"
+    if variant == "marconi":
+        frame_bytes = data["frame_bytes"]
+        num_frames = case["cache_bytes_per_rank"] // frame_bytes
+    else:
+        from experiment.utils.cpu_replay.scheduler import logstate_replay_layout
+
+        *_, frame_bytes, num_frames = logstate_replay_layout(case, case["max_seq_len"])
     if (data["trace_sha256"] != digest or data["mode"] != variant
             or data["trace_mode"] != "virtual_clock" or data["clock_step_ms"] != case["clock_step_ms"]
             or data["arrival_batch_size"] != case["arrival_batch_size"]
@@ -72,7 +79,7 @@ def analyze(data, records, case, digest, variant):
             or any((row["history_tokens"], row["output_cap"]) != records[row["uid"]][:2] for row in rows)
             or data["enable_hit_materialization"] != expected_hit_mat
             or data["granularity"] != expected_gran
-            or data["num_frames"] != case["cache_bytes_per_rank"] // data["frame_bytes"]):
+            or data["frame_bytes"] != frame_bytes or data["num_frames"] != num_frames):
         raise RuntimeError(f"Workload or cache configuration mismatch for {variant}")
 
     counts = sorted(row["historical_recompute"] for row in rows if row["history_tokens"])

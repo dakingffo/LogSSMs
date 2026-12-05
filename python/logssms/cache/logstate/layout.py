@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import gcd
+
+from logssms.utils import div_ceil
 
 import torch
 
@@ -80,6 +83,18 @@ class LogStateSlotLayout:
             raise ValueError("Linear head payload cannot be aligned within a KV frame")
         return padded
 
+    def select_frame_bytes(self, kv_page_bytes: int, recurrent_type: str) -> int:
+        try:
+            head_bytes = self.head_payload_bytes(kv_page_bytes)
+        except ValueError:
+            pass
+        else:
+            if self.log_decay_bytes <= kv_page_bytes and (
+                recurrent_type != "gdn" or kv_page_bytes % head_bytes == 0
+            ):
+                return kv_page_bytes
+        return gcd(kv_page_bytes, self.log_payload_bytes, self.head_recurrent_state_bytes)
+
     @property
     def log_decay_bytes(self) -> int:
         return (
@@ -93,3 +108,31 @@ class LogStateSlotLayout:
             self.num_linear_layers * self.num_granules * self.conv_dim
             * self.state_len * self.dtype.itemsize
         )
+
+    def frame_capacity(self, available_bytes: int, kv_page_bytes: int, frame_bytes: int) -> int:
+        frames = available_bytes // frame_bytes
+        if frame_bytes == kv_page_bytes and self.log_decay_bytes <= frame_bytes:
+            return frames
+        kv_frames = kv_page_bytes // frame_bytes
+        state_frames = div_ceil(
+            self.num_linear_layers * self.num_value_heads * self.head_payload_bytes(frame_bytes), frame_bytes,
+        )
+        log_frames = div_ceil(self.log_payload_bytes, frame_bytes)
+        conv_frames = div_ceil(self.conv_state_bytes // self.num_granules, frame_bytes)
+        decay_frames = self.log_decay_bytes // frame_bytes
+        if self.log_decay_bytes == frame_bytes:
+            decay_frames = 0  # The one-record bitmap still owns this frame.
+        min_slot_frames = min(state_frames + conv_frames,
+                              log_frames + self.num_granules * conv_frames + decay_frames)
+        descriptor_bytes = 4 * (max(state_frames, log_frames) + self.num_granules * conv_frames + decay_frames + 2)
+
+        low, high = 0, frames
+        while low < high:
+            mid = (low + high + 1) // 2
+            kv_descriptor_bytes = mid // kv_frames * kv_frames * 4 if kv_frames > 1 else 0
+            used = mid * frame_bytes + mid // min_slot_frames * descriptor_bytes + kv_descriptor_bytes
+            if used <= available_bytes:
+                low = mid
+            else:
+                high = mid - 1
+        return low

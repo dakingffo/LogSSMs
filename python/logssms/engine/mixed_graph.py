@@ -87,7 +87,7 @@ class MixedGraphRunner:
         batch.prefill_token_capacity = sum(partition)
         prefill.prefill_token_capacity = batch.prefill_token_capacity
         batch.prefill_partition = partition
-        page_size = getattr(engine.kv_cache, "kv_page_size", 1)
+        page_size = getattr(engine.kv_cache, "attention_page_size", getattr(engine.kv_cache, "kv_page_size", 1))
         packet, pp, dp = BatchIndices.make_mixed(batch, engine.device, page_size)
         batch.prepared_indices = packet
         batch.positions, mapping, batch.out_loc = make_batch_mapping(packet, engine.page_table, decode=True)

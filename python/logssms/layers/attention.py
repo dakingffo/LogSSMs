@@ -41,6 +41,11 @@ def _prepare_cached_query(
         q_zero_centered=q_norm.zero_centered if q_norm is not None else False,
         k_zero_centered=k_norm.zero_centered if k_norm is not None else False,
         k_scale=key_scale,
+        **({
+            "kv_frame_table": ctx.kv_cache.kv_frame_table, "layer": layer_id,
+            "layer_stripes": ctx.kv_cache.kv_stripes_per_layer,
+            "frame_stripes": ctx.kv_cache.kv_stripes_per_frame,
+        } if getattr(ctx.kv_cache, "segmented_kv", False) else {}),
     )
 
 

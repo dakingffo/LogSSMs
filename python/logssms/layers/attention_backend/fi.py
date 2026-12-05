@@ -57,6 +57,7 @@ class FIMetadata(BaseAttnMetadata):
     wrapper:            BatchPrefillWithPagedKVCacheWrapper | BatchDecodeWithPagedKVCacheWrapper
     initialized:        bool = False
     plan_cpu_ms:        dict | None = None
+    physical_indices:   torch.Tensor | None = None
     # fmt: on
 
     def __post_init__(self) -> None:
@@ -98,6 +99,7 @@ class FIMixedMetadata(BaseAttnMetadata):
 
 class FlashInferBackend(BaseAttnBackend):
     uses_paged_indices = True
+    segmented_kv = False
 
     def __init__(self, config: ModelConfig) -> None:
         from flashinfer import (
@@ -108,6 +110,8 @@ class FlashInferBackend(BaseAttnBackend):
         self.config = config
         self.profile_plan = os.getenv("LOGSSMS_PROFILE_SCHEDULER", "0").lower() in ("1", "true", "yes")
         self.kvcache = get_global_ctx().kv_cache
+        self.segmented_kv = getattr(self.kvcache, "segmented_kv", False)
+        self._graph_physical_indices = {}
         self.device = self.kvcache.device
         self.float_workspace_buffer = torch.empty(
             256 * 1024 * 1024, dtype=torch.uint8, device=self.device
@@ -149,6 +153,8 @@ class FlashInferBackend(BaseAttnBackend):
         from flashinfer import BatchDecodeWithPagedKVCacheWrapper
 
         metadata.initialized = True
+        if self.segmented_kv:
+            metadata.physical_indices = self.kvcache.project_kv_indices(metadata.indices, metadata.physical_indices)
         started = perf_counter_ns() if self.profile_plan else 0
         event = self._plan_events.get(metadata.wrapper)
         if event is not None:
@@ -212,7 +218,10 @@ class FlashInferBackend(BaseAttnBackend):
                 if part.page_size == 1:
                     kv_cache = tuple(cache.view(-1, 1, cache.shape[2], cache.shape[3])
                                      for cache in kv_cache)
-                part.wrapper.run(q=q[begin:end], paged_kv_cache=kv_cache, out=out[begin:end])
+                if self.segmented_kv:
+                    self._run_segmented(part, layer_id, q[begin:end], kv_cache, out[begin:end])
+                else:
+                    part.wrapper.run(q=q[begin:end], paged_kv_cache=kv_cache, out=out[begin:end])
             return out
         assert isinstance(metadata, FIMetadata)
         self._initialize_metadata_once(metadata)
@@ -223,14 +232,35 @@ class FlashInferBackend(BaseAttnBackend):
                 cache.view(-1, 1, cache.shape[2], cache.shape[3])
                 for cache in kv_cache
             )
+        if self.segmented_kv:
+            return self._run_segmented(metadata, layer_id, q, kv_cache)
         return metadata.wrapper.run(q=q, paged_kv_cache=kv_cache)
+
+    def _run_segmented(self, metadata, layer_id, q, kv_cache, out=None):
+        wrapper = metadata.wrapper
+        indices = wrapper._paged_kv_indices_buf
+        try:
+            # FA2 plan uses sequence lengths. Only the page indices passed to run vary by layer.
+            wrapper._paged_kv_indices_buf = metadata.physical_indices[layer_id // self.kvcache.kv_layers_per_index_row]
+            return wrapper.run(q=q, paged_kv_cache=kv_cache, out=out)
+        finally:
+            wrapper._paged_kv_indices_buf = indices
+
+    def _capture_physical_indices(self, kind, capacity):
+        if kind not in self._graph_physical_indices:
+            self._graph_physical_indices[kind] = torch.empty(
+                (self.kvcache.kv_index_rows, capacity), dtype=torch.int32, device=self.device,
+            )
+        result = self._graph_physical_indices[kind]
+        assert result.shape[1] >= capacity
+        return result
 
     @nvtx_annotate("FlashInfer::metadata")
     def prepare_metadata(self, batch: Batch) -> None:
         from logssms.kernel.metadata import gather_paged_indices
         from logssms.utils.batch import BatchIndices
 
-        page_size = getattr(self.kvcache, "kv_page_size", 1)
+        page_size = getattr(self.kvcache, "attention_page_size", getattr(self.kvcache, "kv_page_size", 1))
         packet = batch.prepared_indices
         if packet is None:
             packet = BatchIndices.make(batch, self.device, page_size)
@@ -259,6 +289,9 @@ class FlashInferBackend(BaseAttnBackend):
         capture.page_table = capture.page_table.view(-1)
         self.max_graph_bs = max_bs
         self.capture = capture
+        self._decode_index_capacity = max_bs * div_ceil(
+            max_seq_len, getattr(self.kvcache, "attention_page_size", 1),
+        ) if self.segmented_kv else 0
         self.capture_bs = sorted(bs_list)
 
     @cached_property
@@ -289,6 +322,8 @@ class FlashInferBackend(BaseAttnBackend):
         metadata = batch.attn_metadata
         assert isinstance(metadata, FIMetadata)
         metadata.wrapper = self.graph_wrappers[bs]
+        if self.segmented_kv:
+            metadata.physical_indices = self._capture_physical_indices("decode", self._decode_index_capacity)
         self._initialize_metadata_once(metadata)
 
     @nvtx_annotate("FlashInfer::prepare_replay")
@@ -297,6 +332,8 @@ class FlashInferBackend(BaseAttnBackend):
         assert isinstance(metadata, FIMetadata) and not metadata.initialized
         assert self.capture is not None and bs in self.capture_bs
         metadata.wrapper = self.graph_wrappers[bs]
+        if self.segmented_kv:
+            metadata.physical_indices = self._capture_physical_indices("decode", self._decode_index_capacity)
         self._initialize_metadata_once(metadata)
 
     @cached_property
@@ -321,7 +358,7 @@ class FlashInferBackend(BaseAttnBackend):
         from logssms.utils.batch import BatchIndices
 
         assert batch.is_mixed and batch.prefill_count > 0
-        page_size = getattr(self.kvcache, "kv_page_size", 1)
+        page_size = getattr(self.kvcache, "attention_page_size", getattr(self.kvcache, "kv_page_size", 1))
         packet = batch.prepared_indices
         if packet is None:
             packet = BatchIndices.make(batch, self.device, page_size)
@@ -389,7 +426,13 @@ class FlashInferBackend(BaseAttnBackend):
             # Planning and replay are ordered on the model stream. The two
             # parts need separate buffers because both plans precede replay.
             wrapper._int_workspace_buffer = self._mixed_wrappers[index]._int_workspace_buffer
-            planned = replace(source, wrapper=wrapper, cu_seqlens_q_gpu=qo, initialized=False)
+            physical = None
+            if self.segmented_kv:
+                # Buckets share storage by phase. Size each phase for the largest graph batch.
+                capacity = self.max_graph_bs * div_ceil(max_seq_len, source.page_size)
+                physical = self._capture_physical_indices("mixed_" + field, max(capacity, pages.numel()))
+            planned = replace(source, wrapper=wrapper, cu_seqlens_q_gpu=qo, initialized=False,
+                              physical_indices=physical)
             setattr(metadata, field, planned)
             self._initialize_metadata_once(planned)
 
@@ -397,7 +440,8 @@ class FlashInferBackend(BaseAttnBackend):
         for field in ("prefill", "decode"):
             source = getattr(runtime.attn_metadata, field)
             target = getattr(captured.attn_metadata, field)
-            planned = replace(source, wrapper=target.wrapper, initialized=False)
+            planned = replace(source, wrapper=target.wrapper, initialized=False,
+                              physical_indices=target.physical_indices)
             self._initialize_metadata_once(planned)
             source.plan_cpu_ms = planned.plan_cpu_ms
 

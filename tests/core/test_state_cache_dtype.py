@@ -287,7 +287,8 @@ def test_logstate_cuda_construction_bf16_log_fp32_state(dims):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("eager", [False, True])
 @pytest.mark.parametrize("dims", [(128, 128), (64, 64)])
-def test_gdn_logstate_prefill_and_decode_bf16_log_fp32_state(eager, dims):
+@pytest.mark.parametrize("segmented", [False, True])
+def test_gdn_logstate_prefill_and_decode_bf16_log_fp32_state(eager, dims, segmented):
     from logssms.kernel.linear_attention.vendor.fla import (
         ChunkLogIO,
         ChunkStateIO,
@@ -301,7 +302,8 @@ def test_gdn_logstate_prefill_and_decode_bf16_log_fp32_state(eager, dims):
     H, HV, layers = 2, 4, 2
     device = torch.device("cuda")
     pool = MHALogStatePool(
-        num_frames=256,
+        num_frames=1024 if segmented else 256,
+        frame_bytes=4096 if segmented else None,
         page_size=64,
         granularity=16,
         num_attention_layers=2,
@@ -411,7 +413,8 @@ def test_gdn_logstate_prefill_and_decode_bf16_log_fp32_state(eager, dims):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("eager", [False, True])
-def test_mamba2_logstate_bf16_log_fp32_state(eager):
+@pytest.mark.parametrize("segmented", [False, True])
+def test_mamba2_logstate_bf16_log_fp32_state(eager, segmented):
     from logssms.kernel.linear_attention.vendor.fla.mamba2 import (
         mamba2_decode_to_logstate,
         mamba2_decode_to_slots,
@@ -426,7 +429,8 @@ def test_mamba2_logstate_bf16_log_fp32_state(eager):
     config = Mamba2Config(4, 2, 64, 128, 3, 0)
     device = torch.device("cuda")
     pool = MHALogStatePool(
-        num_frames=256,
+        num_frames=1024 if segmented else 256,
+        frame_bytes=4096 if segmented else None,
         page_size=64,
         granularity=16,
         num_attention_layers=2,

@@ -215,7 +215,7 @@ class OnlineAnalysisScheduler {
     int32_t tr_peak = prompt_frames + alloc->required_frames(tr, tr, 0, 0);
     if (dp <= w) return tr_peak;
     int32_t cf = alloc->payload_frames + alloc->conv_frames;
-    int32_t steady = pp + (1 + static_cast<int32_t>(is_new)) * cf + alloc->required_frames(dp, w, 0, 0);
+    int32_t steady = pp * alloc->kv_frames_per_page + (1 + static_cast<int32_t>(is_new)) * cf + alloc->required_frames(dp, w, 0, 0);
     return std::min(prompt_frames + alloc->required_frames(dp, dp, 0, 0), std::max(tr_peak, steady));
   }
 
@@ -232,7 +232,7 @@ class OnlineAnalysisScheduler {
     return alloc->required_frames(kv, kv, is_new ? 1 : 0, 0);
   }
 
-  int32_t admission_capacity() const { return alloc->projected_free_capacity().first + tree.evictable_kv_frames(); }
+  int32_t admission_capacity() const { return alloc->projected_free_capacity().first + tree.evictable_kv_frames() * alloc->kv_frames_per_page; }
   int32_t available_size() const { return alloc->admissible_pages(tree.evictable_kv_frames()) * tree.page_size; }
 
   void release_cached_kv(const std::vector<std::pair<int32_t, int32_t>>& kv_rel) {
@@ -246,10 +246,11 @@ class OnlineAnalysisScheduler {
 };
 
 Result make_allocator_ffi(Int num_frames, Int frame_bytes, Int payload_bytes,
-                          Int conv_snapshot_bytes, Int decay_bytes, Int num_granules, Int log_payload_bytes) {
+                          Int conv_snapshot_bytes, Int decay_bytes, Int num_granules, Int log_payload_bytes, Int kv_frames_per_page) {
   auto alloc = std::make_shared<AllocatorCore>(
       static_cast<int32_t>(num_frames), frame_bytes, payload_bytes,
-      conv_snapshot_bytes, decay_bytes, static_cast<int32_t>(num_granules), log_payload_bytes);
+      conv_snapshot_bytes, decay_bytes, static_cast<int32_t>(num_granules), log_payload_bytes,
+      static_cast<int32_t>(kv_frames_per_page));
   Result r;
   r.Set("_id", alloc_registry().insert(alloc));
   r.Set("num_frames", static_cast<Int>(alloc->num_frames));
@@ -262,6 +263,20 @@ Result make_allocator_ffi(Int num_frames, Int frame_bytes, Int payload_bytes,
   r.Set("decay_records_per_frame", static_cast<Int>(alloc->decay_records_per_frame));
   r.Set("num_granules", static_cast<Int>(alloc->num_granules));
   r.Set("materialize_log_count", static_cast<Int>(alloc->materialize_log_count));
+  r.Set("kv_frames_per_page", static_cast<Int>(alloc->kv_frames_per_page));
+  r.Set("kv_page_capacity", static_cast<Int>(alloc->kv_page_capacity()));
+  r.Set("descriptor_slots", static_cast<Int>(alloc->descriptor_slots));
+  r.Set("decay_full_frames", static_cast<Int>(alloc->decay_full_frames));
+  reg(r, "pack_kv_pages", [alloc](const List& pages) {
+    const auto ids = from_list(pages);
+    auto t = make_i32_2d(ids.size(), alloc->kv_frames_per_page);
+    auto* dst = static_cast<int32_t*>(t.data_ptr());
+    for (int32_t page : ids) {
+      const auto* src = alloc->kv_page_frames(page);
+      dst = std::copy_n(src, alloc->kv_frames_per_page, dst);
+    }
+    return t;
+  });
 
   reg(r, "free_frames", [alloc]() -> Int { return alloc->free_frames_count(); });
   reg(r, "free_decay_records", [alloc]() -> Int { return alloc->free_decay_records(); });
@@ -307,7 +322,7 @@ Result make_allocator_ffi(Int num_frames, Int frame_bytes, Int payload_bytes,
     auto idx_t = to_i32_tensor(sids);
     auto p_t = make_i32_tensor(n * alloc->descriptor_frames);
     auto c_t = make_i32_tensor(n * alloc->num_granules * alloc->conv_frames);
-    auto d_t = make_i32_tensor(n * 2);
+    auto d_t = make_i32_tensor(n * alloc->decay_descriptor_width());
     alloc->pack_descriptors(sids, static_cast<int32_t*>(p_t.data_ptr()),
                             static_cast<int32_t*>(c_t.data_ptr()), static_cast<int32_t*>(d_t.data_ptr()));
     Result out;
@@ -316,13 +331,15 @@ Result make_allocator_ffi(Int num_frames, Int frame_bytes, Int payload_bytes,
   });
   reg(r, "slot_info", [alloc](Int slot) -> tvm::ffi::Tensor {
     const auto& sr = alloc->slot(static_cast<int32_t>(slot));
-    const Int np = static_cast<Int>(sr.payload.size()), nc = static_cast<Int>(sr.conv.size());
-    auto t = make_i32_tensor(5 + np + nc);
+    const int32_t nf = sr.kind == logstate::SlotKind::kLog ? alloc->decay_full_frames : 0;
+    const Int np = static_cast<Int>(sr.payload.size()) - nf, nc = static_cast<Int>(sr.conv.size());
+    auto t = make_i32_tensor(5 + np + nc + nf);
     auto* p = static_cast<int32_t*>(t.data_ptr());
     p[0] = static_cast<int32_t>(sr.kind); p[1] = sr.conv_granules;
     p[2] = sr.decay.frame; p[3] = sr.decay.index; p[4] = static_cast<int32_t>(np);
     if (np > 0) std::memcpy(p + 5, sr.payload.data(), static_cast<size_t>(np) * sizeof(int32_t));
     if (nc > 0) std::memcpy(p + 5 + np, sr.conv.data(), static_cast<size_t>(nc) * sizeof(int32_t));
+    if (nf > 0) std::copy_n(sr.payload.data() + np, nf, p + 5 + np + nc);
     return t;
   });
   reg(r, "usage_stats", [alloc]() -> Result {
@@ -437,7 +454,7 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
             auto [kvf, lks] = core->tree.lock_footprint(static_cast<int32_t>(rnode), static_cast<int32_t>(clen));
             for (int32_t s : rslots) if (core->tree.is_evictable_slot(s)) lks.push_back(s);
             std::sort(lks.begin(), lks.end()); lks.erase(std::unique(lks.begin(), lks.end()), lks.end());
-            avail -= kvf + core->alloc->lock_frame_cost(lks);
+            avail -= kvf * core->alloc->kv_frames_per_page + core->alloc->lock_frame_cost(lks);
           }
           if (total_len > avail) { out.Set("admitted", false); return out; }
         }
@@ -576,9 +593,17 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         }
         auto p_t = make_i32_tensor(needed * core->alloc->descriptor_frames);
         auto c_t = make_i32_tensor(needed * core->alloc->num_granules * core->alloc->conv_frames);
-        auto d_t = make_i32_tensor(needed * 2);
+        auto d_t = make_i32_tensor(needed * core->alloc->decay_descriptor_width());
         core->alloc->pack_descriptors(res.log_slots, static_cast<int32_t*>(p_t.data_ptr()),
                                       static_cast<int32_t*>(c_t.data_ptr()), static_cast<int32_t*>(d_t.data_ptr()));
+        if (core->alloc->kv_frames_per_page > 1) {
+          const int32_t width = core->alloc->kv_frames_per_page;
+          auto ids = make_i32_2d(needed, width);
+          auto* dst = static_cast<int32_t*>(ids.data_ptr());
+          for (int32_t page : res.kv_frames) dst = std::copy_n(core->alloc->kv_page_frames(page), width, dst);
+          out.Set("kv_pages", to_i32_tensor(res.kv_frames));
+          out.Set("kv_payload", ids);
+        }
         out.Set("ok", true); out.Set("regions", regions_t);
         out.Set("slot_indices", to_i32_tensor(res.log_slots));
         out.Set("payload", p_t); out.Set("conv", c_t); out.Set("decay", d_t);
@@ -1050,7 +1075,7 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
     int64_t total_kv = 0;
     std::unordered_set<int32_t> exp_kv, exp_slots;
     if (core->dummy_kv_frame >= 0) exp_kv.insert(core->dummy_kv_frame);
-    for (int32_t f = 0; f < core->alloc->num_frames; ++f) {
+    for (int32_t f = 0; f < core->alloc->kv_page_capacity(); ++f) {
       int32_t c = core->tree.cached_page_tokens(f);
       total_kv += c;
       if (c > 0) exp_kv.insert(f);

@@ -54,16 +54,21 @@ class AllocatorCore {
   int32_t num_frames = 0, payload_frames = 0, log_payload_frames = 0, descriptor_frames = 0;
   int32_t checkpoint_log_count = 0, conv_frames = 0, decay_records_per_frame = 0;
   int32_t num_granules = 0, materialize_log_count = 0;
+  int32_t kv_frames_per_page = 1, decay_full_frames = 0, descriptor_slots = 0;
   int64_t frame_bytes = 0;
 
   AllocatorCore(int32_t num_frames_, int64_t frame_bytes_, int64_t payload_bytes,
                 int64_t conv_snapshot_bytes, int64_t decay_bytes,
-                int32_t num_granules_, int64_t log_payload_bytes = -1)
+                int32_t num_granules_, int64_t log_payload_bytes = -1, int32_t kv_frames_per_page_ = 1)
       : num_frames(num_frames_), num_granules(num_granules_), frame_bytes(frame_bytes_) {
     check(num_frames > 0 && frame_bytes > 0 && payload_bytes > 0 &&
               conv_snapshot_bytes > 0 && decay_bytes > 0 && num_granules > 0,
           "Invalid LogState allocator configuration");
-    check(decay_bytes <= frame_bytes, "decay records must fit within one frame");
+    kv_frames_per_page = kv_frames_per_page_;
+    check(kv_frames_per_page > 0 && kv_frames_per_page <= num_frames, "Invalid KV page size");
+    const bool direct = kv_frames_per_page == 1 && decay_bytes <= frame_bytes;
+    decay_full_frames = decay_bytes <= frame_bytes ? 0 : static_cast<int32_t>(decay_bytes / frame_bytes);
+    const int64_t tail_bytes = decay_bytes - decay_full_frames * frame_bytes;
     payload_frames = static_cast<int32_t>((payload_bytes + frame_bytes - 1) / frame_bytes);
     log_payload_frames = log_payload_bytes < 0
                              ? payload_frames
@@ -72,10 +77,16 @@ class AllocatorCore {
     descriptor_frames = std::max(payload_frames, log_payload_frames);
     checkpoint_log_count = (payload_frames + log_payload_frames - 1) / log_payload_frames;
     conv_frames = static_cast<int32_t>((conv_snapshot_bytes + frame_bytes - 1) / frame_bytes);
-    decay_records_per_frame = static_cast<int32_t>(frame_bytes / decay_bytes);
-    materialize_log_count = std::max(
-        checkpoint_log_count,
-        (payload_frames + conv_frames) / (log_payload_frames + num_granules * conv_frames) + 1);
+    decay_records_per_frame = tail_bytes == 0 ? 0 : static_cast<int32_t>(frame_bytes / tail_bytes);
+    const int32_t owned_log_frames = log_payload_frames + num_granules * conv_frames + decay_full_frames;
+    materialize_log_count = (payload_frames + conv_frames) / owned_log_frames + 1;
+    if (direct) materialize_log_count = std::max(checkpoint_log_count, materialize_log_count);
+    descriptor_slots = direct ? num_frames
+        : num_frames / std::min(owned_log_frames, payload_frames + conv_frames);
+    if (kv_frames_per_page > 1) {
+      kv_page_frames_.assign(static_cast<size_t>(kv_page_capacity()) * kv_frames_per_page, -1);
+      kv_free_ids_.reserve(kv_page_capacity());
+    }
     words_per_frame_ = (decay_records_per_frame + 63) / 64;
     free_frames_.resize(num_frames);
     for (int32_t i = 0; i < num_frames; ++i) free_frames_[i] = num_frames - 1 - i;
@@ -86,7 +97,16 @@ class AllocatorCore {
     reclaimable_decay_counts_.assign(num_frames, 0);
     open_decay_pos_.assign(num_frames, -1);
     dirty_decay_flag_.assign(num_frames, 0);
-    slots_.reserve(num_frames);
+    slots_.reserve(descriptor_slots);
+  }
+
+  int32_t kv_page_capacity() const { return num_frames / kv_frames_per_page; }
+  int32_t decay_descriptor_width() const { return decay_full_frames + 2; }
+  const int32_t* kv_page_frames(int32_t page) const {
+    check(kv_frames_per_page > 1 && page >= 0 && page < next_kv_page_, "Invalid KV page ID");
+    const auto* frames = kv_page_frames_.data() + static_cast<size_t>(page) * kv_frames_per_page;
+    check(frames[0] >= 0, "KV page is free");
+    return frames;
   }
 
   int32_t free_frames_count() const { return static_cast<int32_t>(free_frames_.size()); }
@@ -114,8 +134,10 @@ class AllocatorCore {
 
   int32_t required_frames(int32_t kv, int32_t logs, int32_t states, int32_t free_decay_override = -1) const {
     const int32_t avail = free_decay_override < 0 ? free_decay_records_ : free_decay_override;
-    const int32_t df = (std::max<int32_t>(0, logs - avail) + decay_records_per_frame - 1) / decay_records_per_frame;
-    return kv + logs * log_payload_frames + states * payload_frames + (logs * num_granules + states) * conv_frames + df;
+    const int32_t tail_frames = decay_records_per_frame == 0 ? 0 :
+        (std::max<int32_t>(0, logs - avail) + decay_records_per_frame - 1) / decay_records_per_frame;
+    return kv * kv_frames_per_page + logs * (log_payload_frames + decay_full_frames) +
+        states * payload_frames + (logs * num_granules + states) * conv_frames + tail_frames;
   }
 
   std::pair<int32_t, int32_t> projected_free_capacity() const {
@@ -140,8 +162,8 @@ class AllocatorCore {
 
   int32_t admissible_pages(int32_t evictable_kv_frames) const {
     auto [ff, fdr] = projected_free_capacity();
-    ff += evictable_kv_frames;
-    const int32_t pf = 1 + log_payload_frames + num_granules * conv_frames;
+    ff += evictable_kv_frames * kv_frames_per_page;
+    const int32_t pf = kv_frames_per_page + log_payload_frames + decay_full_frames + num_granules * conv_frames;
     const int32_t wf = payload_frames + conv_frames;
     int32_t lo = 0, hi = std::max<int32_t>(0, (ff - wf) / pf);
     while (lo < hi) {
@@ -156,13 +178,26 @@ class AllocatorCore {
     check(kv >= 0 && logs >= 0 && states >= 0, "Invalid reserve counts");
     ReserveResult res;
     if (required_frames(kv, logs, states) > free_frames_count()) return res;
+    if (descriptor_slots != num_frames && logs + states > descriptor_slots - allocated_slots_count_) return res;
     res.ok = true;
     res.kv_frames.reserve(kv);
-    for (int32_t i = 0; i < kv; ++i) {
-      int32_t f = take_frame_();
-      is_kv_[f] = 1;
-      ++kv_count_;
-      res.kv_frames.push_back(f);
+    if (kv_frames_per_page == 1) {
+      for (int32_t i = 0; i < kv; ++i) {
+        int32_t f = take_frame_();
+        is_kv_[f] = 1;
+        ++kv_count_;
+        res.kv_frames.push_back(f);
+      }
+    } else {
+      for (int32_t i = 0; i < kv; ++i) {
+        const int32_t page = kv_free_ids_.empty() ? next_kv_page_++ : kv_free_ids_.back();
+        if (!kv_free_ids_.empty()) kv_free_ids_.pop_back();
+        auto* frames = kv_page_frames_.data() + static_cast<size_t>(page) * kv_frames_per_page;
+        take_frames_(frames, kv_frames_per_page);
+        for (int32_t j = 0; j < kv_frames_per_page; ++j) is_kv_[frames[j]] = 1;
+        kv_count_ += kv_frames_per_page;
+        res.kv_frames.push_back(page);
+      }
     }
     res.log_slots.reserve(logs);
     for (int32_t i = 0; i < logs; ++i) res.log_slots.push_back(new_slot_(SlotKind::kLog));
@@ -209,7 +244,7 @@ class AllocatorCore {
     std::vector<int32_t> terminal(last_rec.conv.end() - conv_frames, last_rec.conv.end());
 
     std::vector<int32_t> frames;
-    frames.reserve(slot_ids.size() * (log_payload_frames + num_granules * conv_frames));
+    frames.reserve(slot_ids.size() * (log_payload_frames + decay_full_frames + num_granules * conv_frames));
     for (auto it = slot_ids.rbegin(); it != slot_ids.rend(); ++it) {
       const auto& p = slot(*it).payload;
       frames.insert(frames.end(), p.begin(), p.end());
@@ -268,6 +303,19 @@ class AllocatorCore {
   }
 
   void release_kv(const std::vector<int32_t>& frames) {
+    if (kv_frames_per_page > 1) {
+      for (int32_t page : frames) {
+        const int32_t* owned = kv_page_frames(page);
+        for (int32_t i = 0; i < kv_frames_per_page; ++i) {
+          is_kv_[owned[i]] = 0;
+          free_frames_.push_back(owned[i]);
+        }
+        kv_page_frames_[static_cast<size_t>(page) * kv_frames_per_page] = -1;
+        kv_count_ -= kv_frames_per_page;
+        kv_free_ids_.push_back(page);
+      }
+      return;
+    }
     for (int32_t f : frames) {
       check(f >= 0 && f < num_frames && is_kv_[f], "Releasing unallocated KV frame");
       is_kv_[f] = 0;
@@ -304,7 +352,8 @@ class AllocatorCore {
       const auto& rec = slot(slot_ids[i]);
       int32_t* pr = payload_out + i * descriptor_frames;
       std::fill_n(pr, descriptor_frames, -1);
-      std::copy(rec.payload.begin(), rec.payload.end(), pr);
+      const int32_t full = rec.kind == SlotKind::kLog ? decay_full_frames : 0;
+      std::copy(rec.payload.begin(), rec.payload.end() - full, pr);
       int32_t* cr = conv_out + i * cw;
       std::fill_n(cr, cw, -1);
       if (rec.kind == SlotKind::kLog || rec.kind == SlotKind::kWork) {
@@ -312,7 +361,9 @@ class AllocatorCore {
       } else if (rec.kind == SlotKind::kCheckpoint && !rec.conv.empty()) {
         std::copy(rec.conv.begin(), rec.conv.end(), cr + (num_granules - 1) * conv_frames);
       }
-      int32_t* dr = decay_out + i * 2;
+      int32_t* dr = decay_out + i * decay_descriptor_width();
+      std::fill_n(dr + 2, decay_full_frames, -1);
+      std::copy(rec.payload.end() - full, rec.payload.end(), dr + 2);
       dr[0] = rec.decay.valid() ? rec.decay.frame : -1;
       dr[1] = rec.decay.valid() ? rec.decay.index : -1;
     }
@@ -328,6 +379,10 @@ class AllocatorCore {
     for (const auto& rec : slots_) {
       if (rec.kind == SlotKind::kFree) continue;
       int32_t pf = static_cast<int32_t>(rec.payload.size()), cf = static_cast<int32_t>(rec.conv.size());
+      if (rec.kind == SlotKind::kLog) {
+        pf -= decay_full_frames;
+        u.decay_frames += decay_full_frames;
+      }
       u.payload_frames += pf;
       u.conv_frames += cf;
       if (rec.kind == SlotKind::kLog) { ++u.log_slots; u.log_payload_conv += pf + cf; }
@@ -347,8 +402,22 @@ class AllocatorCore {
       ++owned;
     };
     for (int32_t f : free_frames_) mark(f);
+    if (kv_frames_per_page > 1) {
+      for (int32_t page : allocated_kv_list()) {
+        const auto* frames = kv_page_frames(page);
+        for (int32_t i = 0; i < kv_frames_per_page; ++i) {
+          const auto f = frames[i];
+          mark(f);
+          check(is_kv_[f], "KV page refers to a frame it does not own");
+        }
+      }
+    }
     for (int32_t f = 0; f < num_frames; ++f) {
-      if (is_kv_[f]) { mark(f); ++kv_chk; }
+      if (is_kv_[f]) {
+        if (kv_frames_per_page == 1) mark(f);
+        else check(seen[f], "KV frame has no owning page");
+        ++kv_chk;
+      }
       if (decay_counts_[f] > 0) mark(f);
     }
     check(kv_chk == kv_count_, "KV frame count mismatch");
@@ -361,7 +430,7 @@ class AllocatorCore {
       ++alloc_s;
       for (int32_t f : rec.payload) mark(f);
       for (int32_t f : rec.conv) mark(f);
-      check(rec.decay.valid() == (rec.kind == SlotKind::kLog), "Decay record must belong only to Log slot");
+      check(rec.decay.valid() == (rec.kind == SlotKind::kLog && decay_records_per_frame > 0), "Invalid decay tail ownership");
       if (rec.decay.valid()) {
         check(get_decay_bit_(decay_masks_, rec.decay.frame, rec.decay.index), "Missing decay bit");
         ++d_rec;
@@ -385,8 +454,14 @@ class AllocatorCore {
 
   std::vector<int32_t> allocated_kv_list() const {
     std::vector<int32_t> out;
-    out.reserve(kv_count_);
-    for (int32_t f = 0; f < num_frames; ++f) if (is_kv_[f]) out.push_back(f);
+    out.reserve(kv_count_ / kv_frames_per_page);
+    if (kv_frames_per_page == 1) {
+      for (int32_t f = 0; f < num_frames; ++f) if (is_kv_[f]) out.push_back(f);
+    } else {
+      for (int32_t page = 0; page < next_kv_page_; ++page) {
+        if (kv_page_frames_[static_cast<size_t>(page) * kv_frames_per_page] >= 0) out.push_back(page);
+      }
+    }
     return out;
   }
   std::vector<int32_t> allocated_slot_list() const {
@@ -411,6 +486,8 @@ class AllocatorCore {
   int32_t reclaimable_decay_records_ = 0, reclaimable_decay_frames_ = 0;
   int64_t next_retire_id_ = 0;
 
+  int32_t next_kv_page_ = 0;
+  std::vector<int32_t> kv_page_frames_, kv_free_ids_;
   std::vector<int32_t> free_frames_, free_slot_ids_, decay_counts_, reclaimable_decay_counts_;
   std::vector<int32_t> open_decay_frames_, open_decay_pos_, dirty_decay_frames_;
   std::vector<uint8_t> is_kv_, dirty_decay_flag_;
@@ -459,6 +536,11 @@ class AllocatorCore {
     free_frames_.pop_back();
     return f;
   }
+  void take_frames_(int32_t* dst, int32_t count) {
+    std::copy_n(free_frames_.rbegin(), count, dst);
+    free_frames_.resize(free_frames_.size() - count);
+  }
+
   DecayRecord take_decay_() {
     if (!open_decay_frames_.empty()) {
       int32_t f = open_decay_frames_.front(), idx = -1;
@@ -505,18 +587,31 @@ class AllocatorCore {
   int32_t new_slot_(SlotKind kind) {
     int32_t sid;
     if (!free_slot_ids_.empty()) { sid = free_slot_ids_.back(); free_slot_ids_.pop_back(); }
-    else { sid = static_cast<int32_t>(slots_.size()); slots_.emplace_back(); }
+    else {
+      sid = static_cast<int32_t>(slots_.size());
+      check(sid < descriptor_slots, "LogState descriptor slot capacity exceeded");
+      slots_.emplace_back();
+    }
     auto& rec = slots_[sid];
     rec.kind = kind;
     rec.reclaimable = false;
-    const int32_t pc = (kind == SlotKind::kLog) ? log_payload_frames : payload_frames;
+    const bool is_log = kind == SlotKind::kLog;
+    const int32_t pc = is_log ? log_payload_frames : payload_frames;
     const int32_t cg = (kind == SlotKind::kLog) ? num_granules : 1;
-    rec.payload.resize(pc);
-    for (int32_t i = 0; i < pc; ++i) rec.payload[i] = take_frame_();
+    rec.payload.resize(pc + (is_log ? decay_full_frames : 0));
+    if (kv_frames_per_page == 1 && decay_full_frames == 0) {
+      for (int32_t i = 0; i < pc; ++i) rec.payload[i] = take_frame_();
+    } else {
+      take_frames_(rec.payload.data(), static_cast<int32_t>(rec.payload.size()));
+    }
     rec.conv_granules = cg;
     rec.conv.resize(cg * conv_frames);
-    for (int32_t i = 0; i < cg * conv_frames; ++i) rec.conv[i] = take_frame_();
-    rec.decay = (kind == SlotKind::kLog) ? take_decay_() : DecayRecord{-1, -1};
+    if (kv_frames_per_page == 1 && decay_full_frames == 0) {
+      for (int32_t i = 0; i < cg * conv_frames; ++i) rec.conv[i] = take_frame_();
+    } else {
+      take_frames_(rec.conv.data(), static_cast<int32_t>(rec.conv.size()));
+    }
+    rec.decay = (is_log && decay_records_per_frame > 0) ? take_decay_() : DecayRecord{-1, -1};
     ++allocated_slots_count_;
     return sid;
   }

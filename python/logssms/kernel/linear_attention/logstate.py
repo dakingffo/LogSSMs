@@ -14,8 +14,9 @@ if TYPE_CHECKING:
 
 
 @functools.cache
-def _load_logstate_module(page_size: int, head_k_dim: int, head_v_dim: int, granularity: int):
-    args = make_cpp_args(page_size, head_k_dim, head_v_dim, granularity)
+def _load_logstate_module(page_size: int, head_k_dim: int, head_v_dim: int, granularity: int,
+                          segmented_decay: bool = False):
+    args = make_cpp_args(page_size, head_k_dim, head_v_dim, granularity, *((True,) if segmented_decay else ()))
     return load_jit(
         "logstate", *args,
         cuda_files=["logstate.cu"],
@@ -24,8 +25,9 @@ def _load_logstate_module(page_size: int, head_k_dim: int, head_v_dim: int, gran
 
 
 @functools.cache
-def _load_construction_module(page_size: int, head_k_dim: int, head_v_dim: int, granularity: int):
-    args = make_cpp_args(page_size, head_k_dim, head_v_dim, granularity)
+def _load_construction_module(page_size: int, head_k_dim: int, head_v_dim: int, granularity: int,
+                          segmented_decay: bool = False):
+    args = make_cpp_args(page_size, head_k_dim, head_v_dim, granularity, *((True,) if segmented_decay else ()))
     return load_jit(
         "logstate_construction", *args,
         cuda_files=["logstate_construction.cu"],
@@ -73,7 +75,8 @@ def restore_log_state_chains(
         "State output required"
     )
     module = _load_construction_module(
-        pool.page_size, pool.layout.head_k_dim, pool.layout.head_v_dim, pool.layout.granularity
+        pool.page_size, pool.layout.head_k_dim, pool.layout.head_v_dim, pool.layout.granularity,
+        pool.allocator.decay_full_frames > 0,
     )
     segments = [entry for _base, logs, _out in chains for entry in logs]
     offsets = [0]
@@ -107,7 +110,8 @@ def store_log_states(
         return
     assert keys.is_cuda and keys.device == pool.device
     module = _load_logstate_module(
-        pool.page_size, pool.layout.head_k_dim, pool.layout.head_v_dim, pool.layout.granularity
+        pool.page_size, pool.layout.head_k_dim, pool.layout.head_v_dim, pool.layout.granularity,
+        pool.allocator.decay_full_frames > 0,
     )
     call_cuda_ffi(module.store,
         pool.storage,
@@ -131,6 +135,7 @@ def copy_states(pool: MHALogStatePool, sources: Sequence[int], destinations: Seq
         return
     assert pool.device.type == "cuda"
     module = _load_construction_module(pool.page_size, pool.layout.head_k_dim,
-                                  pool.layout.head_v_dim, pool.layout.granularity)
+                                  pool.layout.head_v_dim, pool.layout.granularity,
+                                  pool.allocator.decay_full_frames > 0)
     vectors = make_device_vectors([sources, destinations], pool.device)
     call_cuda_ffi(module.copy, *_construction_args(pool), *vectors, *_construction_dims(pool))

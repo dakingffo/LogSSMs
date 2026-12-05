@@ -320,7 +320,7 @@ class Engine:
             from logssms.kernel.metadata import make_batch_mapping
             from logssms.utils.batch import BatchIndices
 
-            page_size = getattr(self.ctx.kv_cache, "kv_page_size", 1)
+            page_size = getattr(self.ctx.kv_cache, "attention_page_size", getattr(self.ctx.kv_cache, "kv_page_size", 1))
             packet, p_packet, d_packet = BatchIndices.make_mixed(batch, self.device, page_size)
             batch.prepared_indices = packet
             batch.positions, mapping, batch.out_loc = make_batch_mapping(
@@ -495,7 +495,7 @@ class Engine:
         from logssms.kernel.metadata import make_batch_mapping
         from logssms.utils.batch import BatchIndices
 
-        page_size = getattr(self.ctx.kv_cache, "kv_page_size", 1)
+        page_size = getattr(self.ctx.kv_cache, "attention_page_size", getattr(self.ctx.kv_cache, "kv_page_size", 1))
         indices = BatchIndices.make(batch, self.device, page_size)
         batch.prepared_indices = indices
         batch.positions, mapping, batch.out_loc = make_batch_mapping(

@@ -12,6 +12,7 @@ import torch
 from logssms.cache import CacheResources
 from logssms.cache.config import LogStateCacheConfig, MarconiCacheConfig
 from logssms.cache.logstate.frame_pool import MHALogStatePool
+from logssms.cache.logstate.layout import LogStateSlotLayout
 from logssms.cache.logstate.manager import LogStateCacheManager
 from logssms.cache.marconi.block_pool import HybridBlockPool
 from logssms.cache.marconi.manager import (
@@ -93,6 +94,8 @@ class MetadataPool(MHALogStatePool):
         self.kernels = NumericalKernels()
         for name in ("payload_frame_table", "conv_frame_table", "decay_frame_table"):
             setattr(self, name, torch.full_like(getattr(self, name), -1, device="cpu"))
+        if self.segmented_kv:
+            self.kv_frame_table = torch.full_like(self.kv_frame_table, -1, device="cpu")
         self.min_free_frames = self.allocator.free_frames
 
     def reserve(self, **kwargs):
@@ -300,6 +303,28 @@ def _make_marconi_manager(case, max_seq_len, *, block_size=128, bootstrap_multip
     return MarconiCacheManager(resources, config, plan)
 
 
+def logstate_replay_layout(case, max_seq_len):
+    tp, g = case["tp_size"], case.get("granularity", LogStateCacheConfig.granularity)
+    assert tp == case["gpu_count"] == 2
+    model_config = _build_model_config(case, max_seq_len)
+    spec = model_config.make_linear_cache_spec(tp)
+    state_dtype = _resolve_state_dtype(case, model_config, torch.bfloat16)
+    kv_heads_per_rank = div_even(model_config.num_kv_heads, tp, allow_replicate=True)
+    kv_page_bytes = (2 * model_config.num_attention_layers * g * kv_heads_per_rank
+                     * model_config.head_dim * torch.bfloat16.itemsize)
+    num_v_heads, head_k_dim, head_v_dim = spec.state_shape
+    conv_dim, state_len = spec.conv_shape
+    layout = LogStateSlotLayout(
+        page_size=g, granularity=g, num_linear_layers=spec.num_layers,
+        num_key_heads=spec.num_groups, num_value_heads=num_v_heads,
+        head_k_dim=head_k_dim, head_v_dim=head_v_dim, conv_dim=conv_dim, state_len=state_len,
+        dtype=torch.bfloat16, state_dtype=state_dtype,
+    )
+    frame_bytes = layout.select_frame_bytes(kv_page_bytes, spec.recurrent_type)
+    num_frames = layout.frame_capacity(case["cache_bytes_per_rank"], kv_page_bytes, frame_bytes)
+    return model_config, spec.recurrent_type, kv_heads_per_rank, layout, frame_bytes, num_frames
+
+
 def make_manager(case, mode, max_seq_len, window, half_life, *, enable_hit_materialization=False,
                  block_size=128, bootstrap_multiplier=5):
     if mode == "marconi":
@@ -309,28 +334,19 @@ def make_manager(case, mode, max_seq_len, window, half_life, *, enable_hit_mater
             block_size=case.get("marconi_block_size", block_size),
             bootstrap_multiplier=case.get("marconi_bootstrap_multiplier", bootstrap_multiplier),
         )
-    tp, g = case["tp_size"], case.get("granularity", LogStateCacheConfig.granularity)
-    assert tp == case["gpu_count"] == 2
-    model_config = _build_model_config(case, max_seq_len)
-    spec = model_config.make_linear_cache_spec(tp)
-    state_dtype = _resolve_state_dtype(case, model_config, torch.bfloat16)
-    kv_heads_per_rank = div_even(model_config.num_kv_heads, tp, allow_replicate=True)
-    frame_bytes = (2 * model_config.num_attention_layers * g * kv_heads_per_rank
-                   * model_config.head_dim * torch.bfloat16.itemsize)
-    num_v_heads, head_k_dim, head_v_dim = spec.state_shape
-    conv_dim, state_len = spec.conv_shape
+    model_config, recurrent_type, kv_heads_per_rank, layout, frame_bytes, num_frames = logstate_replay_layout(
+        case, max_seq_len,
+    )
+    g = layout.granularity
     pool = MetadataPool(
-        num_frames=case["cache_bytes_per_rank"] // frame_bytes,
-        page_size=g, granularity=g,
+        num_frames=num_frames, frame_bytes=frame_bytes, page_size=g, granularity=g,
         num_attention_layers=model_config.num_attention_layers,
         num_kv_heads=kv_heads_per_rank, head_dim=model_config.head_dim,
-        num_linear_layers=spec.num_layers,
-        num_key_heads=spec.num_groups,
-        num_value_heads=num_v_heads,
-        head_k_dim=head_k_dim, head_v_dim=head_v_dim,
-        conv_dim=conv_dim, state_len=state_len,
-        dtype=torch.bfloat16, recurrent_type=spec.recurrent_type,
-        state_dtype=state_dtype,
+        num_linear_layers=layout.num_linear_layers,
+        num_key_heads=layout.num_key_heads, num_value_heads=layout.num_value_heads,
+        head_k_dim=layout.head_k_dim, head_v_dim=layout.head_v_dim,
+        conv_dim=layout.conv_dim, state_len=layout.state_len,
+        dtype=layout.dtype, recurrent_type=recurrent_type, state_dtype=layout.state_dtype,
     )
     rows = case["max_running_requests"] + 1
     resources = CacheResources(
@@ -341,7 +357,7 @@ def make_manager(case, mode, max_seq_len, window, half_life, *, enable_hit_mater
     )
     with patch.dict("os.environ", {"LOGSSMS_PROFILE_SCHEDULER": "1"}):
         manager = LogStateCacheManager(
-            num_pages=pool.allocator.num_frames - 1, num_states=pool.allocator.num_frames,
+            num_pages=pool.allocator.kv_page_capacity - 1, num_states=pool.allocator.descriptor_slots,
             num_work_states=rows, page_size=g, resources=resources, granularity=g,
             enable_merge_adjustment=mode == "online",
             enable_hit_materialization=enable_hit_materialization,

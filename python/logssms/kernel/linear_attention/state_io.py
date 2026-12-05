@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .layout import log_pointer, slotted_state_offset, state_pointer
+from .layout import decay_pointer, log_pointer, slotted_state_offset, state_pointer
 
 
 @dataclass(frozen=True)
@@ -116,9 +116,7 @@ def _store_chunk_log(
                 position[:, None], columns[None, :], LAYERS, HV, K, V, GRANULARITY,
                 PAGE_SIZE, HEAD_PAYLOAD_BYTES, FRAME_BYTES, FRAMES_PER_SLOT, False, LOG_KEY_HEADS,
             ), keys, active[:, None] & (columns[None, :] < K))
-        frame = tl.load(decay_frames + slot * 2, active, other=0).to(tl.int64)
-        record = tl.load(decay_frames + slot * 2 + 1, active, other=0).to(tl.int64)
-        decay = storage.to(tl.pointer_type(tl.uint8)) + frame * FRAME_BYTES + record * DECAY_RECORD_BYTES
-        decay = decay.to(tl.pointer_type(tl.float32)) + (LAYER * PAGE_SIZE + position) * HV + head
+        decay = decay_pointer(storage, decay_frames, slot, (LAYER * PAGE_SIZE + position) * HV + head,
+                              active, FRAME_BYTES, DECAY_RECORD_BYTES)
         values = tl.load(gate + rows.to(tl.int64) * HV + head, token_mask, other=0)
         tl.store(decay, values, active)

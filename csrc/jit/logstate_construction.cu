@@ -3,7 +3,7 @@
 namespace logssms {
 
 template <std::size_t page_size, std::size_t head_k_dim, std::size_t head_v_dim,
-          std::size_t granularity>
+          std::size_t granularity, bool segmented_decay = false>
 struct LogStateConstructionKernel {
   static_assert(granularity > 0 && page_size % granularity == 0);
 private:
@@ -39,7 +39,7 @@ private:
         .with_dtype<std::int32_t>()
         .with_device(device)
         .verify(payload_frames);
-    TensorMatcher({num_slots, 2})
+    TensorMatcher({num_slots, segmented_decay ? 2 + decay_record_bytes / frame_bytes.unwrap() : 2})
         .with_strides({-1, 1})
         .with_dtype<std::int32_t>()
         .with_device(device)
@@ -57,7 +57,7 @@ private:
     runtime_assert(num_layers * num_heads * head_payload_bytes
       <= num_payload_frames.unwrap() * frame_bytes.unwrap());
     runtime_assert(decay_record_bytes == num_layers * num_heads * page_size * 4);
-    runtime_assert(decay_record_bytes <= frame_bytes.unwrap());
+    runtime_assert(segmented_decay == (decay_record_bytes > frame_bytes.unwrap()));
     return Views{
       .params = LogStateKernelParams{
         .frame_storage = static_cast<std::uint8_t *>(storage.data_ptr()),
@@ -92,13 +92,13 @@ private:
   ) {
     if (state_dtype_code == 0) {
       host::LaunchKernel(blocks, 128, device)(
-        log_state_kernel<LogT, __half, head_k_dim, head_v_dim>, params);
+        log_state_kernel<LogT, __half, head_k_dim, head_v_dim, false, segmented_decay>, params);
     } else if (state_dtype_code == 1) {
       host::LaunchKernel(blocks, 128, device)(
-        log_state_kernel<LogT, __nv_bfloat16, head_k_dim, head_v_dim>, params);
+        log_state_kernel<LogT, __nv_bfloat16, head_k_dim, head_v_dim, false, segmented_decay>, params);
     } else {
       host::LaunchKernel(blocks, 128, device)(
-        log_state_kernel<LogT, float, head_k_dim, head_v_dim>, params);
+        log_state_kernel<LogT, float, head_k_dim, head_v_dim, false, segmented_decay>, params);
     }
   }
 
@@ -158,7 +158,7 @@ public:
     if constexpr (page_size == 16 && granularity == 16 && head_k_dim == 128 && head_v_dim == 128) {
       if (log_dtype_code == 1 && state_dtype_code == 2 && num_segments >= 8 * num_tasks) {
         host::LaunchKernel(blocks, 128, views.device)(
-          log_state_kernel<__nv_bfloat16, float, head_k_dim, head_v_dim, true>, params);
+          log_state_kernel<__nv_bfloat16, float, head_k_dim, head_v_dim, true, segmented_decay>, params);
         return;
       }
     }
