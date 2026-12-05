@@ -409,12 +409,12 @@ def plot_sweep(unit: str, argv: list[str] | None = None) -> int:
 
 _SUMMARY_ENGINE_ORDER = ("logssms", "logstate", "marconi", "flashstates", "vllm", "sglang")
 _SUMMARY_ENGINE_STYLES = {
-    "logssms": ("LogSSMs", "#2563a6"),
-    "logstate": ("LogSSMs", "#2563a6"),
-    "marconi": ("MARCONI", "#7062a3"),
-    "flashstates": ("FlashStates", "#aa4679"),
-    "vllm": ("vLLM", "#b45c17"),
-    "sglang": ("SGLang", "#237c63"),
+    "logssms": ("LogSSMs", "#1B4F72", ""),
+    "logstate": ("LogSSMs", "#1B4F72", ""),
+    "marconi": ("MARCONI", "#6C5B7B", "///"),
+    "flashstates": ("FlashStates", "#A9325A", "\\\\\\"),
+    "vllm": ("vLLM", "#C06C2B", "xxx"),
+    "sglang": ("SGLang", "#1E7E6C", "..."),
 }
 _SUMMARY_CONCURRENCY_MARKERS = {16: "o", 32: "s", 48: "^", 64: "D"}
 
@@ -496,7 +496,7 @@ def plot_multiturn_summary(
     rank = {name: i for i, name in enumerate(_SUMMARY_ENGINE_ORDER)}
     engines = sorted(points, key=lambda k: (rank.get(k, len(_SUMMARY_ENGINE_ORDER)), k))
     styles = {
-        e: _SUMMARY_ENGINE_STYLES.get(e, (e, f"C{i % 10}"))
+        e: _SUMMARY_ENGINE_STYLES.get(e, (e, f"C{i % 10}", ""))
         for i, e in enumerate(engines)
     }
 
@@ -514,104 +514,129 @@ def plot_multiturn_summary(
 
     with plt.rc_context({
         "font.family": "DejaVu Sans",
-        "font.size": 8.8,
-        "axes.labelsize": 9.5,
-        "axes.titlesize": 9.8,
+        "font.size": 8.6,
+        "axes.labelsize": 9.2,
+        "axes.titlesize": 9.6,
+        "axes.titleweight": "bold",
+        "axes.edgecolor": "#222222",
+        "axes.linewidth": 0.8,
+        "xtick.direction": "out",
+        "ytick.direction": "out",
+        "xtick.major.width": 0.75,
+        "ytick.major.width": 0.75,
+        "xtick.major.size": 3.0,
+        "ytick.major.size": 3.0,
         "axes.spines.top": False,
         "axes.spines.right": False,
         "axes.axisbelow": True,
         "axes.grid": True,
         "axes.grid.axis": "y",
-        "grid.color": "#dfe4ec",
-        "grid.linewidth": 0.65,
+        "grid.color": "#cfd5de",
+        "grid.linestyle": "--",
+        "grid.linewidth": 0.55,
+        "hatch.linewidth": 0.45,
         "legend.frameon": False,
         "pdf.fonttype": 42,
     }):
-        fig = plt.figure(figsize=(8.0, 5.0), layout="constrained")
-        gs = GridSpec(2, 2, figure=fig, height_ratios=[1.02, 1.0], width_ratios=[1.06, 1.06], hspace=0.14, wspace=0.08)
+        fig = plt.figure(figsize=(7.6, 4.7), layout="constrained")
+        gs = GridSpec(2, 2, figure=fig, height_ratios=[1.02, 1.0], width_ratios=[1.04, 1.08], hspace=0.15, wspace=0.09)
 
         ax_ttft = fig.add_subplot(gs[0, :])
         ax_hit = fig.add_subplot(gs[1, 0])
         ax_tput = fig.add_subplot(gs[1, 1])
 
-        engine_handles = [Patch(color=styles[e][1], label=styles[e][0]) for e in engines]
+        engine_handles = [
+            Patch(facecolor=styles[e][1], edgecolor="#222222", linewidth=0.55,
+                  hatch=styles[e][2], label=styles[e][0])
+            for e in engines
+        ]
         fig.legend(
             handles=engine_handles,
             loc="outside upper center",
             ncol=len(engines),
-            fontsize=9.2,
-            columnspacing=1.2,
-            handlelength=1.3,
+            fontsize=8.8,
+            columnspacing=1.25,
+            handlelength=1.45,
+            handleheight=0.95,
         )
 
-        # (a) Top: TTFT (P50 & P90, excluding cold start)
-        width = 0.80 / len(engines)
+        # (a) Top: TTFT (P50 & P90)
+        width = 0.78 / len(engines)
         ymax = args.ttft_ymax
         for idx, e in enumerate(engines):
-            _, color = styles[e]
-            light = tuple(0.45 * ch + 0.55 for ch in to_rgb(color))
+            _, color, hatch = styles[e]
+            light = tuple(0.38 * ch + 0.62 for ch in to_rgb(color))
             for pos, c in enumerate(counts):
                 if c not in points[e]:
                     continue
                 p50 = points[e][c]["ttft_p50"]
                 p90 = points[e][c]["ttft_p90"]
                 x = pos + width * (idx - (len(engines) - 1) / 2)
-                bar_w = width * 0.88
+                bar_w = width * 0.86
                 clipped = p90 > ymax
                 p50_draw = min(p50, ymax)
                 p90_draw = min(p90, ymax)
-                ax_ttft.bar(x, p50_draw, width=bar_w, color=color, zorder=3)
+                ax_ttft.bar(
+                    x, p50_draw, width=bar_w, color=color,
+                    edgecolor="#222222", linewidth=0.55, hatch=hatch, zorder=3,
+                )
                 if p90_draw > p50_draw:
                     ax_ttft.bar(
                         x, p90_draw - p50_draw, bottom=p50_draw, width=bar_w,
-                        color=light, edgecolor=color, linewidth=0.55, zorder=3,
+                        color=light, edgecolor="#222222", linewidth=0.55, hatch=hatch, zorder=3,
                     )
                 if clipped:
-                    by = ymax * 0.91
-                    ax_ttft.plot(
-                        [x - bar_w * 0.48, x + bar_w * 0.48], [by - 7, by + 7],
-                        color="white", linewidth=2.2, zorder=4,
-                    )
-                    ax_ttft.plot(
-                        [x - bar_w * 0.48, x + bar_w * 0.48], [by - 7, by + 7],
-                        color=color, linewidth=0.8, zorder=5,
-                    )
+                    for offset in (-5.5, 5.5):
+                        by = ymax * 0.90 + offset
+                        ax_ttft.plot(
+                            [x - bar_w * 0.52, x + bar_w * 0.52], [by - 6, by + 6],
+                            color="white", linewidth=2.2, zorder=4,
+                        )
+                        ax_ttft.plot(
+                            [x - bar_w * 0.52, x + bar_w * 0.52], [by - 6, by + 6],
+                            color="#222222", linewidth=0.75, zorder=5,
+                        )
                     ax_ttft.annotate(
                         f"{p90:,.0f} ms",
                         xy=(x, ymax),
                         xytext=(x - 0.16, ymax * 0.955),
                         ha="right", va="center",
-                        fontsize=8.0, fontweight="bold", color=color,
+                        fontsize=7.8, fontweight="bold", color=color,
                         arrowprops={"arrowstyle": "->", "color": color, "lw": 0.85, "shrinkA": 2, "shrinkB": 2},
                         zorder=6,
                     )
 
         ttft_shade_handles = [
-            Patch(color="#303742", label="P50"),
-            Patch(facecolor="#c5cbd3", edgecolor="#303742", linewidth=0.55, label="P50 to P90"),
+            Patch(facecolor="#3a424e", edgecolor="#222222", linewidth=0.55, label="P50"),
+            Patch(facecolor="#d1d6de", edgecolor="#222222", linewidth=0.55, label="P50 to P90"),
         ]
-        ax_ttft.legend(handles=ttft_shade_handles, loc="upper left", ncol=2, fontsize=8.5)
+        ax_ttft.legend(
+            handles=ttft_shade_handles, loc="upper left", ncol=2, fontsize=8.2,
+            frameon=True, facecolor="white", framealpha=0.9, edgecolor="#cfd5de",
+        )
         ax_ttft.set(
             xlabel=f"Concurrency ({unit.lower()})",
             ylabel="TTFT (ms)",
-            ylim=(0, ymax * 1.06),
+            ylim=(0, ymax * 1.07),
         )
         ax_ttft.set_xticks(range(len(counts)), counts)
         ax_ttft.set_title("(a) TTFT (P50 & P90)", pad=5)
 
         # (b) Bottom-left: Granularity-style Prefix Hit Rate across Engines
-        ax_hit.grid(True, axis="both", alpha=0.45)
+        ax_hit.spines["top"].set_visible(True)
+        ax_hit.spines["right"].set_visible(True)
+        ax_hit.grid(True, axis="both", linestyle="--", linewidth=0.5, alpha=0.75)
         for e in engines:
-            _, color = styles[e]
+            _, color, _ = styles[e]
             series = sorted(points[e].items())
             xs = [pt["request_hit_rate"] for _, pt in series]
             ys = [pt["historical_hit_rate"] for _, pt in series]
-            ax_hit.plot(xs, ys, "--", color=color, linewidth=1.2, alpha=0.85, zorder=2)
+            ax_hit.plot(xs, ys, "--", color=color, linewidth=1.25, alpha=0.9, zorder=2)
             for c, pt in series:
                 ax_hit.scatter(
                     pt["request_hit_rate"], pt["historical_hit_rate"],
                     color=color, marker=_SUMMARY_CONCURRENCY_MARKERS.get(c, "o"),
-                    s=46, edgecolors="white", linewidths=0.55, zorder=4,
+                    s=46, edgecolors="white", linewidths=0.65, zorder=4,
                 )
 
         ax_hit.set(
@@ -622,14 +647,14 @@ def plot_multiturn_summary(
         ax_hit.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
         ax_hit.margins(x=0.09, y=0.10)
         conc_handles = [
-            Line2D([], [], color="#465162", linestyle="None",
-                   marker=_SUMMARY_CONCURRENCY_MARKERS.get(c, "o"), markersize=5.8, label=str(c))
+            Line2D([], [], color="#222222", linestyle="None",
+                   marker=_SUMMARY_CONCURRENCY_MARKERS.get(c, "o"), markersize=5.4, label=str(c))
             for c in counts
         ]
         ax_hit.legend(
-            handles=conc_handles, title="Concurrency", title_fontsize=8.2,
+            handles=conc_handles, title="Concurrency", title_fontsize=7.8,
             loc="lower right", ncol=2, frameon=True, facecolor="white",
-            framealpha=0.88, edgecolor="#dfe4ec", fontsize=8.0,
+            framealpha=0.92, edgecolor="#cfd5de", fontsize=7.6,
         )
         ax_hit.set_title("(b) Prefix Hit Rate across Concurrencies", pad=5)
 
@@ -640,24 +665,31 @@ def plot_multiturn_summary(
         tput_engines = [e for e in engines if c_tput in points[e]]
         tput_vals = [points[e][c_tput]["throughput"] for e in tput_engines]
         tput_colors = [styles[e][1] for e in tput_engines]
+        tput_hatches = [styles[e][2] for e in tput_engines]
         tput_labels = [styles[e][0] for e in tput_engines]
 
         xs_t = range(len(tput_engines))
-        bars = ax_tput.bar(xs_t, tput_vals, width=0.58, color=tput_colors, zorder=3)
+        bars = []
+        for x_i, val, col, hat in zip(xs_t, tput_vals, tput_colors, tput_hatches, strict=True):
+            b = ax_tput.bar(
+                x_i, val, width=0.56, color=col,
+                edgecolor="#222222", linewidth=0.55, hatch=hat, zorder=3,
+            )[0]
+            bars.append(b)
         for bar, val, e in zip(bars, tput_vals, tput_engines, strict=True):
             weight = "bold" if e == "logssms" else "normal"
             ax_tput.text(
                 bar.get_x() + bar.get_width() / 2,
-                val + max(tput_vals) * 0.018,
+                val + max(tput_vals) * 0.022,
                 f"{val:,.0f}",
-                ha="center", va="bottom", fontsize=8.0, fontweight=weight, color="#1f2937",
+                ha="center", va="bottom", fontsize=7.8, fontweight=weight, color="#111111",
             )
         ax_tput.set(
             ylabel="Output throughput (tok/s)",
-            ylim=(0, max(tput_vals) * 1.16),
+            ylim=(0, max(tput_vals) * 1.18),
         )
         ax_tput.yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
-        ax_tput.set_xticks(list(xs_t), tput_labels, fontsize=7.8)
+        ax_tput.set_xticks(list(xs_t), tput_labels, fontsize=7.6)
         ax_tput.set_title(f"(c) Output Throughput (C = {c_tput})", pad=5)
 
         for ext in ("pdf", "png"):

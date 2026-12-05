@@ -69,10 +69,14 @@ def mamba2_decode_config(batch_size, heads, state_dim, head_dim, *, replay):
     return decode_config(batch_size)
 
 
-def mamba2_prefill_state_config(requests: int, chunk_size: int, state_dim: int, head_dim: int):
+def mamba2_prefill_state_config(
+    requests: int, chunk_size: int, state_dim: int, head_dim: int, heads: int = 0,
+):
     if (state_dim, head_dim) == (256, 64):
-        if requests == 1:
-            return 32, 1, dict(BV=64 if chunk_size >= 32 else 32, num_warps=8, num_stages=2)
+        if requests == 1 and chunk_size >= 32:
+            return 32, 1, dict(BV=64, num_warps=8, num_stages=2)
+        if requests == 1 and (heads == 0 or requests * heads < 48):
+            return 32, 1, dict(BV=32, num_warps=8, num_stages=2)
         return 64, 1, dict(BV=32, num_warps=4, num_stages=3)
     k_blocks = (state_dim + 63) // 64
     return 64, k_blocks, prefill_state_config(requests, chunk_size)
