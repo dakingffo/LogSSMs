@@ -54,7 +54,7 @@ def test_replay_recovers_an_existing_kv_prefix(tmp_path, mode, repeat, hit_mater
         for i, (uid, parent, ids, output) in enumerate(requests)
     ]}))
     result = replay(case, history, mode, batch_size=1, enable_hit_materialization=hit_materialization)
-    assert result["execution"] == "production-scheduler-v1"
+    assert result["execution"] == "production-scheduler-v2"
     assert result["overlap"] and not result["numerical_values"]
     records = {r["uid"]: r for r in result["requests_detail"]}
     assert records["b"]["tree_match"] == 32
@@ -169,7 +169,7 @@ def test_replay_holds_tree_slot_across_turns(tmp_path, granularity):
     assert result["request_hit_rate"] == pytest.approx(result["historical_hit_rate"])
 
 
-def test_virtual_clock_releases_parallel_subagents_and_preserves_prefix(tmp_path):
+def test_dependencies_release_parallel_subagents_and_preserve_prefix(tmp_path):
     case = make_case()
     case.update(max_running_requests=4, output_cap=64)
 
@@ -178,18 +178,25 @@ def test_virtual_clock_releases_parallel_subagents_and_preserves_prefix(tmp_path
                     out=out, hash_ids=blocks)
 
     history = tmp_path / "agent.jsonl"
+    subagents = [dict(type="subagent", requests=[request(0., [block], 64)]) for block in range(5, 15)]
     session = dict(id="session", block_size=64, hash_id_scope="local", requests=[
         request(0., [0], 64),
-        dict(type="subagent", requests=[request(0., [3], 64)]),
+        *subagents,
         request(180., [0, 1, 2], 4),
         request(182., [0, 4], 4),
     ])
     history.write_text(json.dumps(session) + "\n")
-    result = replay(case, history, "default", trace_mode="virtual_clock", tree_concurrency=1)
-    first, subagent, continuation, rewrite = result["requests_detail"]
-    assert first["admitted_iteration"] == subagent["admitted_iteration"]
-    assert continuation["arrival_time_s"] == 180.
-    assert rewrite["arrival_time_s"] == 182.
+    result = replay(case, history, "default", batch_size=1, trace_mode="dependencies", tree_concurrency=1)
+    first, *parallel, continuation, rewrite = result["requests_detail"]
+    assert result["arrival_batch_size"] is None
+    assert first["arrival_iteration"] == 1
+    assert all(row["arrival_iteration"] == 1 for row in parallel)
+    assert first["admitted_iteration"] == parallel[0]["admitted_iteration"]
+    assert parallel[-1]["admitted_iteration"] > first["admitted_iteration"]
+    assert continuation["arrival_iteration"] > first["arrival_iteration"]
+    assert rewrite["arrival_iteration"] > continuation["arrival_iteration"]
+    assert continuation["trace_time_s"] == 180.
+    assert rewrite["trace_time_s"] == 182.
     assert continuation["history_tokens"] == 128
     assert continuation["recoverable"] >= 96
     assert rewrite["history_tokens"] == 64
@@ -197,45 +204,43 @@ def test_virtual_clock_releases_parallel_subagents_and_preserves_prefix(tmp_path
     assert result["peak_tree_concurrency"] == 1
 
 
-@pytest.mark.parametrize("recover", [False, True])
-def test_virtual_clock_waits_for_arrivals_with_blocked_prefill(tmp_path, monkeypatch, recover):
+def test_trace_overlap_releases_independent_requests_in_recorded_order(tmp_path, monkeypatch):
     from experiment.utils.cpu_replay.scheduler import ReplayScheduler
-    from logssms.scheduler.prefill import PrefillAdder
 
-    arrivals = []
-    make_message = ReplayScheduler._make_message
-    try_add_one = PrefillAdder.try_add_one
-
-    def record_arrival(scheduler, uid):
-        arrivals.append((uid, scheduler.clock.now))
-        return make_message(scheduler, uid)
-
-    def try_add(adder, pending):
-        if pending.uid == 0 and (not recover or len(arrivals) == 1):
-            return None
-        return try_add_one(adder, pending)
-
-    monkeypatch.setattr(ReplayScheduler, "_make_message", record_arrival)
-    monkeypatch.setattr(PrefillAdder, "try_add_one", try_add)
     case = make_case()
-    case["output_cap"] = 1
-    history = tmp_path / "history.json"
-    history.write_text(json.dumps({"requests": [
-        dict(uid=str(i), parent=None, tree_id="session", depth=0, dispatch_index=i,
-             t=t, prompt_token_ids=[10 + i], generated_token_ids=[20 + i])
-        for i, t in enumerate((0, 180))
-    ]}))
+    case.update(max_running_requests=4, output_cap=64)
 
-    if recover:
-        result = replay(case, history, "default", trace_mode="virtual_clock")
-        assert all(req["admission_time_s"] == 180 for req in result["requests_detail"])
-    else:
-        with pytest.raises(RuntimeError, match=r"stalled at iteration 2; pending=2, running=0"):
-            replay(case, history, "default", trace_mode="virtual_clock")
-    assert arrivals == [(0, 0), (1, 180_000_000_000)]
+    def request(t, duration, blocks, out):
+        return dict(type="s", t=t, api_time=duration, hash_ids=blocks,
+                    **{"in": len(blocks) * 64, "out": out})
+
+    history = tmp_path / "agent.jsonl"
+    history.write_text(json.dumps(dict(id="session", block_size=64, hash_id_scope="local", requests=[
+        request(0., 2., [0], 64),
+        dict(type="subagent", requests=[request(1., 2., [4], 64)]),
+        dict(type="subagent", requests=[request(3., 1., [6], 4)]),
+        request(4., 1., [0, 1, 2], 4),
+    ])) + "\n")
+    completed = {}
+    send_result = ReplayScheduler.send_result
+
+    def observe_completion(self, replies):
+        for reply in replies:
+            if reply.finished:
+                completed[reply.uid] = self.iteration
+        send_result(self, replies)
+
+    monkeypatch.setattr(ReplayScheduler, "send_result", observe_completion)
+    result = replay(case, history, "default", trace_mode="trace_overlap", tree_concurrency=1)
+    first, overlapping, late, child = result["requests_detail"]
+    assert first["arrival_iteration"] == overlapping["arrival_iteration"] == 1
+    assert late["arrival_iteration"] > max(completed[0], completed[1])
+    assert child["arrival_iteration"] > completed[2]
+    assert child["history_tokens"] == 128
+    assert result["peak_session_inflight"] == 2
 
 
-def test_marconi_replay_runs_virtual_clock_and_pressure_eviction(tmp_path):
+def test_marconi_replay_runs_dependencies_and_pressure_eviction(tmp_path):
     case = make_case()
     case.update(
         max_running_requests=2,
@@ -260,7 +265,7 @@ def test_marconi_replay_runs_virtual_clock_and_pressure_eviction(tmp_path):
     history = tmp_path / "history.json"
     history.write_text(json.dumps({"requests": requests}))
     result = replay(
-        case, history, "marconi", batch_size=2, trace_mode="virtual_clock",
+        case, history, "marconi", batch_size=2, trace_mode="dependencies",
         block_size=128, bootstrap_multiplier=1, record_state_usage=True,
     )
     assert result["mode"] == "marconi"
@@ -271,3 +276,64 @@ def test_marconi_replay_runs_virtual_clock_and_pressure_eviction(tmp_path):
     assert result["state_usage"][-1]["completed"] == 9
     assert len(result["batches"]) > 0
     assert len(result["final_layout"]) > 0
+
+
+@pytest.mark.parametrize("mode", ["default", "online"])
+def test_agent_fork_hits_a_published_decode_granule_before_parent_finishes(tmp_path, monkeypatch, mode):
+    from experiment.utils.cpu_replay.scheduler import ReplayScheduler
+
+    case = make_case()
+    case.update(granularity=16, max_running_requests=4, cache_bytes_per_rank=800 * 1024**2, output_cap=64)
+    eos = case["eos_token_id"]
+    prompt = list(range(64))
+    output = [*range(64, 127), eos]
+    fork_prompt = prompt + output[:17] + [1000, 1001, 1002]
+    history = tmp_path / "fork.json"
+    history.write_text(json.dumps({"requests": [
+        dict(uid="parent", parent=None, tree_id="agent", depth=1, dispatch_index=0,
+             prompt_token_ids=prompt, generated_token_ids=output),
+        dict(uid="child", parent="parent", tree_id="agent", depth=2, dispatch_index=1,
+             prompt_token_ids=fork_prompt, generated_token_ids=[2000, eos]),
+    ]}))
+
+    original = ReplayScheduler.send_result
+    parent_events = {}
+
+    def fork_on_stream(self, replies):
+        original(self, replies)
+        if len(self.returned_tokens.get(0, ())) == 17 and "fork" not in parent_events:
+            assert 0 not in self.finished
+            parent_events["fork"] = self.iteration
+            self.ready.extend(self.children[0])
+            self.children[0].clear()
+        if 0 in self.finished and "finish" not in parent_events:
+            parent_events["finish"] = self.iteration
+
+    monkeypatch.setattr(ReplayScheduler, "send_result", fork_on_stream)
+    result = replay(case, history, mode, trace_mode="dependencies", tree_concurrency=1)
+    parent, child = result["requests_detail"]
+    assert parent["recoverable"] == 0
+    assert child["arrival_iteration"] == parent_events["fork"] + 1
+    assert child["admitted_iteration"] < parent_events["finish"]
+    assert child["recoverable"] == child["tree_match"] == 80
+    assert child["prefill_tokens"] == len(fork_prompt) - 80
+    assert result["forward_batches"]["mixed"] > 0
+
+
+def test_identical_live_decodes_share_published_granules_then_diverge(tmp_path):
+    case = make_case()
+    case.update(granularity=16, max_running_requests=4, cache_bytes_per_rank=800 * 1024**2, output_cap=64)
+    eos = case["eos_token_id"]
+    common = list(range(64, 96))
+    prompt = list(range(64))
+    records = [
+        dict(uid=f"r{i}", parent=None, tree_id=f"tree{i}", depth=1, dispatch_index=i,
+             prompt_token_ids=prompt, generated_token_ids=common + list(range(1000 * (i+1), 1000 * (i+1) + 20)) + [eos])
+        for i in range(2)
+    ]
+    history = tmp_path / "overlap.json"
+    history.write_text(json.dumps({"requests": records}))
+    result = replay(case, history, "online", batch_size=2, tree_concurrency=2)
+    assert result["requests"] == 2
+    assert len([n for n in result["final_layout"] if n["begin"] == 96]) == 2
+    assert any(n["end"] == 96 and n["protected"] for n in result["final_layout"])

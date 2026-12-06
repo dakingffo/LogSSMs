@@ -249,6 +249,9 @@ class BaseCacheManager(ABC):
     def prepare_batch(self, batch: Batch) -> None:
         return None
 
+    def publish_completed_decode(self, batch: Batch, ongoing_event=None) -> None:
+        return None
+
     def after_forward(self, batch: Batch) -> None:
         return None
 

@@ -136,10 +136,13 @@ class ReuseModelCore {
     return id;
   }
 
-  void publish(int32_t cid, int32_t tail) {
+  void publish(int32_t cid, int32_t tail, bool refit = true) {
     if (cid <= 0 || cid >= static_cast<int32_t>(chains_.size())) return;
     auto& c = chains_[cid];
-    if (c.tail != tail) { fit_epoch_ = -1; c.tail = tail; }
+    if (c.tail != tail) {
+      if (refit) fit_epoch_ = -1;
+      c.tail = tail;
+    }
     if (tail > c.origin) c.published = true;
   }
 
@@ -221,13 +224,6 @@ class ReuseModelCore {
     const auto& c = chains_[cid];
     int32_t tail = std::max(c.tail, n.depth);
     return cached_chain_density_(cid, c, tail);
-  }
-
-  const DensityModel& active_density(int32_t cid, int32_t tail) {
-    tail = std::max(g, tail);
-    if (!enabled || cid <= 0) return default_density_(tail);
-    refresh(nullptr, cid);
-    return cached_chain_density_(cid, chains_[cid], tail);
   }
 
  private:

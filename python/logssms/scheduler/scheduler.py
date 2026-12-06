@@ -51,6 +51,10 @@ class Scheduler(SchedulerIOMixin):
         torch.cuda.set_stream(self.stream)
 
 
+        self._init_scheduling(config, load_tokenizer(config.model_path).eos_token_id, speculator_data_plane)
+
+    def _init_scheduling(self, config: SchedulerConfig, eos_token_id: int,
+                         speculator_data_plane: DataPlane | None = None) -> None:
         self.config = config
         self.speculator_data_plane = speculator_data_plane
         self.cache_resources = self.engine.cache_resources
@@ -58,8 +62,7 @@ class Scheduler(SchedulerIOMixin):
             config.max_running_req, self.cache_resources.page_table
         )
         self.cache_manager = self.engine.cache_manager
-        self.tokenizer = load_tokenizer(config.model_path)
-        self.eos_token_id = self.tokenizer.eos_token_id
+        self.eos_token_id = eos_token_id
         self.token_pool = self.table_manager.token_pool
         self.speculator_client = (
             make_speculator_client(self, config)
@@ -151,6 +154,11 @@ class Scheduler(SchedulerIOMixin):
 
         phase = last_input.batch.phase
         with self.profiler.record_process(phase, last_input.batch):
+            if phase in ("decode", "mixed"):
+                with self.profiler.record_process_step(phase, "cache_publish"):
+                    self.cache_manager.publish_completed_decode(
+                        last_input.batch, ongoing_data[1].copy_done_event if ongoing_data else None,
+                    )
             with self.profiler.record_process_step(phase, "ar_process"):
                 reply, finished_reqs = self.ar_manager.process(
                     self.engine.ctx, last_input, last_output

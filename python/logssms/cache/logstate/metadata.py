@@ -8,6 +8,7 @@ from ..metadata import CacheMetadata
 @dataclass
 class LogStateCacheMetadata(CacheMetadata):
     first_offsets: list[int] | None = None
+    decode_boundaries: list[tuple[int, int]] | None = None
 
 
 class ReclamationChanges:
