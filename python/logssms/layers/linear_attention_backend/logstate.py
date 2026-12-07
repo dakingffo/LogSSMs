@@ -114,14 +114,14 @@ class LogStateLinearAttnBackend(BaseLinearAttnBackend):
         if batch.is_decode and packet is not None and state_table.is_cuda:
             from logssms.kernel.metadata import gather_linear_slots
 
-            slots = gather_linear_slots(
+            work_slots, log_slots, token_offsets, conv_read_granules = gather_linear_slots(
                 packet, state_table, work_table=work_state_table,
                 out_loc=batch.out_loc, page_size=pool.page_size,
-            )
+            ).unbind(0)
             batch.linear_attn_metadata = LogStateLinearAttnMetadata(
-                phase=batch.phase, work_slots=slots[0], log_slots=slots[1],
-                token_offsets=slots[2], conv_read_slots=slots[0],
-                conv_read_granules=slots[3], replay_counts=packet.replay_counts,
+                phase=batch.phase, work_slots=work_slots, log_slots=log_slots,
+                token_offsets=token_offsets, conv_read_slots=work_slots,
+                conv_read_granules=conv_read_granules, replay_counts=packet.replay_counts,
             )
             return
 
@@ -262,7 +262,16 @@ class LogStateLinearAttnBackend(BaseLinearAttnBackend):
         self.prepare_metadata(batch)
         metadata = batch.linear_attn_metadata
         assert isinstance(metadata, LogStateLinearAttnMetadata)
-        batch.linear_attn_metadata = self._copy_to_capture(metadata, bs)
+        work, logs, offsets, conv_slots, conv_granules, counts = self._copy_to_capture(metadata, bs)
+        batch.linear_attn_metadata = LogStateLinearAttnMetadata(
+            phase="decode",
+            work_slots=work,
+            log_slots=logs,
+            token_offsets=offsets,
+            conv_read_slots=conv_slots,
+            conv_read_granules=conv_granules,
+            replay_counts=counts,
+        )
 
     def prepare_for_replay(self, batch: Batch) -> None:
         metadata = batch.linear_attn_metadata
@@ -275,28 +284,18 @@ class LogStateLinearAttnBackend(BaseLinearAttnBackend):
         self,
         metadata: LogStateLinearAttnMetadata,
         bs      : int,
-    ) -> LogStateLinearAttnMetadata:
+    ) -> tuple[torch.Tensor, ...]:
         assert self.capture is not None
         from logssms.kernel.metadata import copy_metadata
 
-        names = (
-            "work_slots",
-            "log_slots",
-            "token_offsets",
-            "conv_read_slots",
-            "conv_read_granules",
-            "replay_counts",
+        capture = self.capture
+        outputs = (
+            capture.work_slots[:bs], capture.log_slots[:bs], capture.token_offsets[:bs],
+            capture.conv_read_slots[:bs], capture.conv_read_granules[:bs], capture.replay_counts[:bs],
         )
         copy_metadata(
-            tuple(getattr(metadata, name) for name in names),
-            tuple(getattr(self.capture, name)[:bs] for name in names),
+            (metadata.work_slots, metadata.log_slots, metadata.token_offsets,
+             metadata.conv_read_slots, metadata.conv_read_granules, metadata.replay_counts),
+            outputs,
         )
-        return LogStateLinearAttnMetadata(
-            phase="decode",
-            work_slots=self.capture.work_slots[:bs],
-            log_slots=self.capture.log_slots[:bs],
-            token_offsets=self.capture.token_offsets[:bs],
-            conv_read_slots=self.capture.conv_read_slots[:bs],
-            conv_read_granules=self.capture.conv_read_granules[:bs],
-            replay_counts=self.capture.replay_counts[:bs],
-        )
+        return outputs

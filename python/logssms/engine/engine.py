@@ -457,9 +457,6 @@ class Engine:
                 if mixed_graph:
                     with profiler.record_stage("mixed_graph_replay"):
                         logits = self.mixed_graph_runner.replay(batch, profiler=profiler)
-                    plan_cpu_ms = getattr(batch.attn_metadata, "plan_cpu_ms", None)
-                    if plan_cpu_ms is not None:
-                        sample["attention_plan_cpu_ms"] = plan_cpu_ms
                 elif decode_graph:
                     logits = self.decode_graph_runner.replay(batch, profiler=profiler)
                 else:
@@ -470,9 +467,9 @@ class Engine:
                     if piecewise_graph:
                         sample["piece_replays"] = piecewise_runner.replays - replays
                         sample["piece_padding"] = piecewise_runner.padded_tokens - padded
-                    plan_cpu_ms = getattr(batch.attn_metadata, "plan_cpu_ms", None)
-                    if plan_cpu_ms is not None:
-                        sample["attention_plan_cpu_ms"] = plan_cpu_ms
+            plan_cpu_ms = getattr(batch.attn_metadata, "plan_cpu_ms", None)
+            if plan_cpu_ms is not None:
+                sample["attention_plan_cpu_ms"] = plan_cpu_ms
             with profiler.record_stage("sampling"):
                 self.cache_manager.after_forward(batch)
                 next_tokens_gpu = self._sample_batch(logits, batch, args)

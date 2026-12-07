@@ -327,10 +327,10 @@ def project_kv_indices(indices, table, output, layer_stripes, frame_stripes):
     )
 
 
-@triton.jit(do_not_specialize=["count"], do_not_specialize_on_alignment=["out_loc"])
+@triton.jit(do_not_specialize=["count", "output_stride"], do_not_specialize_on_alignment=["out_loc"])
 def _linear_slots_kernel(
     tables, cached, state_table, work_table, out_loc,
-    output, count, output_stride: tl.constexpr, table_stride: tl.constexpr,
+    output, count, output_stride, table_stride: tl.constexpr,
     table_width: tl.constexpr,
     work_stride: tl.constexpr, page_size: tl.constexpr,
     LOGSTATE: tl.constexpr, BLOCK: tl.constexpr,
@@ -360,15 +360,16 @@ def _linear_slots_kernel(
 def gather_linear_slots(indices, state_table, *, work_table=None, out_loc=None, page_size=1):
     count = len(indices.table_ids)
     logstate = work_table is not None
-    stride = triton.cdiv(state_table.shape[0], 4) * 4
+    stride = triton.cdiv(count, 4) * 4 if logstate else 0
     output = torch.empty((4, stride) if logstate else (count, 2),
                          dtype=torch.int32 if logstate else torch.int64,
                          device=state_table.device)
-    _linear_slots_kernel[(triton.cdiv(count, 128),)](
-        indices.table_ids, indices.cached_lens, state_table, work_table, out_loc, output,
-        count=count, output_stride=stride, table_stride=state_table.stride(0),
-        table_width=state_table.shape[1],
-        work_stride=work_table.stride(0) if logstate else 0,
-        page_size=page_size, LOGSTATE=logstate, BLOCK=128,
-    )
+    if count:
+        _linear_slots_kernel[(triton.cdiv(count, 128),)](
+            indices.table_ids, indices.cached_lens, state_table, work_table, out_loc, output,
+            count=count, output_stride=stride, table_stride=state_table.stride(0),
+            table_width=state_table.shape[1],
+            work_stride=work_table.stride(0) if logstate else 0,
+            page_size=page_size, LOGSTATE=logstate, BLOCK=128,
+        )
     return output[:, :count] if logstate else output

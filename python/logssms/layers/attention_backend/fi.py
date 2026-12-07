@@ -158,7 +158,8 @@ class FlashInferBackend(BaseAttnBackend):
         started = perf_counter_ns() if self.profile_plan else 0
         event = self._plan_events.get(metadata.wrapper)
         if event is not None:
-            event.synchronize()
+            if not event.query():
+                event.synchronize()
         else:
             event = self._plan_events[metadata.wrapper] = torch.cuda.Event()
         ready = perf_counter_ns() if self.profile_plan else 0

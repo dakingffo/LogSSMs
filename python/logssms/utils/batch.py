@@ -1,9 +1,51 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import accumulate
+from threading import local
 
+import numpy as np
 import torch
+
+from logssms.core import ChunkedRequest
+
+
+_decode_staging = local()
+_DECODE_STAGING_RING_SIZE = 8
+
+
+@lru_cache(maxsize=32)
+def _decode_cu_q(size: int) -> np.ndarray:
+    return np.arange(size + 1, dtype=np.int32)
+
+
+def _decode_host_buffer(size: int, device: torch.device):
+    event = ring = None
+    if device.type == "cuda":
+        if not hasattr(_decode_staging, "cuda"):
+            _decode_staging.cuda = {}
+        ring = _decode_staging.cuda.get(device)
+        if ring is None:
+            ring = _decode_staging.cuda[device] = deque()
+        if ring and ring[0][2].query():
+            host, values, event = ring.popleft()
+        elif len(ring) == _DECODE_STAGING_RING_SIZE:
+            host, values, event = ring.popleft()
+            event.synchronize()
+        else:
+            host = values = None
+            event = torch.cuda.Event()
+    else:
+        host, values = getattr(_decode_staging, "cpu", (None, None))
+    if host is None or host.numel() < size:
+        capacity = max(size, 2 * host.numel() if host is not None else 1)
+        host = torch.empty(capacity, dtype=torch.int32, device="cpu", pin_memory=ring is not None)
+        values = host.numpy()
+    if ring is None:
+        _decode_staging.cpu = (host, values)
+    return host, values, event, ring
 
 
 @dataclass
@@ -40,9 +82,96 @@ class BatchIndices:
         return cls._make(batch, device, page_size, split=batch.prefill_count)
 
     @classmethod
-    def _make(cls, batch, device, page_size: int, split: int | None = None):
-        from logssms.core import ChunkedRequest
+    def _make_decode(cls, batch, device: torch.device, page_size: int):
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        reqs = batch.padded_reqs
+        n = len(reqs)
+        if not n:
+            return None
+        real = len(batch.reqs)
+        counts = batch.cache_metadata.replay_counts if batch.cache_metadata is not None else None
+        assert counts is None or len(counts) == n
 
+        # Keep the CPU fields contiguous for a single snapshot and align every vector.
+        stride = (n + 4) // 4 * 4
+        tail_stride = (real + 3) // 4 * 4
+        tail_start = 8 * stride
+        host, values, event, ring = _decode_host_buffer(tail_start + 4 * tail_stride, device)
+        lengths, cu_q, cu_k, last_page, tables, cached, previous, replay = (
+            values[:tail_start].reshape(8, stride)
+        )
+        write_tables, write_positions, sample_tokens, sample_requests = (
+            values[tail_start:tail_start + 4 * tail_stride].reshape(4, tail_stride)
+        )
+
+        cu_k[0] = 0
+        num_pages = max_pages = selected = 0
+        for i, req in enumerate(reqs):
+            length = req.device_len
+            start = req.cached_len
+            if length - start != 1:
+                return None
+            table = req.table_idx
+            pages, offset = divmod(start, page_size)
+            pages += 1
+            num_pages += pages
+            max_pages = max(max_pages, pages)
+            tables[i] = table
+            cached[i] = start
+            previous[i] = start - 1
+            lengths[i] = length
+            cu_k[i + 1] = num_pages
+            last_page[i] = offset + 1
+            if i < real and not isinstance(req, ChunkedRequest):
+                write_tables[selected] = table
+                write_positions[selected] = length if req.can_decode else -1
+                sample_tokens[selected] = i
+                sample_requests[selected] = i
+                selected += 1
+        cu_q[:n + 1] = _decode_cu_q(n)
+        replay[:n] = counts if counts is not None else 0
+
+        end = tail_start + 3 * tail_stride + selected if selected else tail_start
+        staging = host[:end]
+        if ring is not None:
+            # FlashInfer can consume these tensors asynchronously after this transfer.
+            # Give the batch its own pinned storage so the ring can be reused independently.
+            cpu = torch.empty(4 * stride, dtype=torch.int32, device="cpu", pin_memory=True)
+            cpu.copy_(host[:4 * stride])
+            packed = staging.to(device, non_blocking=True)
+            event.record(torch.cuda.current_stream(device))
+            ring.append((host, values, event))
+        else:
+            packed = staging.to(device, copy=True)
+            cpu = packed
+
+        tail = packed[tail_start:].to(torch.int64)
+        write_tables, write_positions, sample_tokens, sample_requests = (
+            tail[i * tail_stride:i * tail_stride + selected] for i in range(4)
+        )
+        return cls(
+            packed[4 * stride:4 * stride + n],
+            packed[5 * stride:5 * stride + n],
+            packed[6 * stride:6 * stride + n],
+            cpu[:n], packed[:n],
+            cpu[stride:stride + n + 1], packed[stride:stride + n + 1],
+            cpu[2 * stride:2 * stride + n + 1], packed[2 * stride:2 * stride + n + 1],
+            cpu[3 * stride:3 * stride + n], packed[7 * stride:7 * stride + n],
+            (write_tables, write_positions), page_size, n, num_pages, 1, max_pages,
+            (sample_tokens, sample_requests),
+        )
+
+    @classmethod
+    def _make(cls, batch, device, page_size: int, split: int | None = None):
+        if batch.is_decode and split is None:
+            decode = cls._make_decode(batch, device, page_size)
+            if decode is not None:
+                return (decode,)
+        return cls._make_general(batch, device, page_size, split)
+
+    @classmethod
+    def _make_general(cls, batch, device, page_size: int, split: int | None = None):
         reqs = batch.padded_reqs
         tables = [req.table_idx for req in reqs]
         cached = [req.cached_len for req in reqs]
