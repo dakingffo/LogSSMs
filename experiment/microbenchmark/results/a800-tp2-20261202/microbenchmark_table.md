@@ -7,13 +7,13 @@
 
 ### Serving run with concurrency 64
 
-95.1% of reusable history tokens hit, including 272,809 parent-generated tokens. Pure-phase GPU timings exclude 472 mixed batches recorded by the server.
+95.5% of reusable history tokens hit, including 271,471 parent-generated tokens. Pure-phase GPU timings exclude 490 mixed batches recorded by the server.
 
 | Stage | Unit | Samples | P50 | P95 | P99 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Total forward | ms | 11157 | 27.04 | 30.39 | 31.67 |
-| Prepare | ms | 11157 | 0.05 | 1.82 | 2.06 |
-| Graph replay | ms | 11157 | 26.79 | 29.07 | 30.47 |
-| Match request | µs | 614 | 446.87 | 535.39 | 624.36 |
-| Allocate and evict | µs | 11650 | 1329.42 | 5736.68 | 8696.42 |
-| Process output | µs | 11650 | 1135.46 | 1700.63 | 2426.98 |
+| Total forward | ms | 10534 | 27.57 | 30.59 | 32.59 |
+| Prepare | ms | 10534 | 0.05 | 2.03 | 3 |
+| Graph replay | ms | 10534 | 27.22 | 29.41 | 31.27 |
+| Match request | µs | 614 | 461.77 | 633.87 | 933.22 |
+| Allocate and evict | µs | 11038 | 1198.41 | 5884.5 | 8950.75 |
+| Process output | µs | 11038 | 274.49 | 609.22 | 1373.19 |
