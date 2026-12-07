@@ -16,6 +16,10 @@ _DESCRIPTOR_RING_CAPACITY = 256
 _PRESSURE_WORK_SLOTS = 8
 
 
+def extra_pressure_work_slots(num_frames: int, dummy_frames: int, work_frames: int) -> int:
+    return _PRESSURE_WORK_SLOTS - 1 if (num_frames - dummy_frames) >= max(128, 32 * work_frames) else 0
+
+
 class MHALogStatePool:
     def __init__(
         self, *, num_frames: int, page_size: int, granularity: int,
@@ -54,9 +58,9 @@ class MHALogStatePool:
         self._k_heads, self._head_dim, self._num_value_heads = num_kv_heads, head_dim, num_value_heads
 
         work_frames = allocator.payload_frames + allocator.conv_frames
-        free_after_dummies = num_frames - allocator.required_frames(1, 1, 2)
-        self._extra_pressure_slots = (_PRESSURE_WORK_SLOTS - 1
-                                      if free_after_dummies >= max(128, 32 * work_frames) else 0)
+        self._extra_pressure_slots = extra_pressure_work_slots(
+            num_frames, allocator.required_frames(1, 1, 2), work_frames,
+        )
         # Keep temporary construction outputs outside the cache's frame and descriptor budgets.
         scratch_frames = self._extra_pressure_slots * work_frames
         self.storage = torch.empty((num_frames + scratch_frames, frame_bytes), dtype=torch.uint8, device=device)

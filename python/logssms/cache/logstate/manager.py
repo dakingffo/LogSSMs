@@ -10,7 +10,7 @@ import torch
 from logssms.cache.base import BaseCacheManager, CacheResources, PrefillAdmission, PrefillAllocation
 from logssms.cache.factory import SUPPORTED_CACHE_FACTORIES, BaseCacheFactory, CachePlan
 from logssms.cache.logstate import prefix_cache as _prefix_cache_mod
-from logssms.cache.logstate.frame_pool import MHALogStatePool
+from logssms.cache.logstate.frame_pool import MHALogStatePool, extra_pressure_work_slots
 from logssms.cache.logstate.layout import LOG_STATE_GRANULARITY, LOG_STATE_REPLAY_WINDOW, LogStateSlotLayout
 from logssms.cache.logstate.metadata import LogStateCacheMetadata
 from logssms.cache.logstate.native import load_logstate_core
@@ -593,6 +593,13 @@ class LogStateCacheFactory(BaseCacheFactory):
         num_frames = layout.frame_capacity(available_memory, cache_per_page, frame_bytes)
         if config.num_page_override is not None:
             num_frames = min(num_frames, (config.num_page_override + 1) * kv_frames)
+        else:
+            dummy_frames = kv_frames + state_units + 2 * work_units
+            extra_slots = extra_pressure_work_slots(num_frames, dummy_frames, work_units)
+            if (extra_slots and extra_pressure_work_slots(
+                num_frames - extra_slots * work_units, dummy_frames, work_units,
+            ) == extra_slots):
+                num_frames -= extra_slots * work_units
         num_pages = num_frames // kv_frames - 1
         remaining = num_frames - kv_frames - reserved_work * work_units - state_units
         num_states = max(0, remaining // state_units)
