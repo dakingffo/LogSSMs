@@ -14,7 +14,9 @@ from logssms.cache.logstate.frame_pool import MHALogStatePool
 from logssms.cache.logstate.layout import LOG_STATE_GRANULARITY, LOG_STATE_REPLAY_WINDOW, LogStateSlotLayout
 from logssms.cache.logstate.metadata import LogStateCacheMetadata
 from logssms.cache.logstate.native import load_logstate_core
-from logssms.cache.logstate.prefix_cache import LogStateCacheHandle, LogRadixTree
+from logssms.cache.logstate.prefix_cache import (
+    LogStateCacheHandle, LogStateEntry, LogStateKind, LogRadixTree, LogStateRecovery,
+)
 from logssms.cache.prefix_cache import BaseCacheHandle, MatchResult
 from logssms.core import Request
 from logssms.utils import align_ceil, align_down, div_ceil, init_logger
@@ -38,7 +40,7 @@ class LogStateCapacityError(RuntimeError):
 class RestoreTask:
     output_slot: int
     base_slot: int | None
-    logs: tuple[tuple[int, int, int], ...]
+    logs: tuple[LogStateEntry, ...]
     source_conv_slot: int
     source_conv_granule: int
     output_conv_granule: int
@@ -58,7 +60,7 @@ class LogStateConstruction:
         if direct:
             assert all(t.base_slot is not None for t in direct)
             pool.copy_states([t.base_slot for t in direct], [t.output_slot for t in direct])
-        chains = [(t.base_slot, t.logs, t.output_slot)
+        chains = [(t.base_slot, [(e.slot, 0, e.end - e.begin) for e in t.logs], t.output_slot)
                   for t in restores if t.logs]
         conv_vectors = make_device_vectors([
             [t.source_conv_slot for t in restores], [t.source_conv_granule for t in restores],
@@ -197,8 +199,10 @@ class LogStateCacheManager(BaseCacheManager):
             req.uid, 0 if tr is None else tr.node_id, 0 if tr is None else tr.matched_len,
             True if tr is None else tr.is_exact, False if tr is None else tr.has_children,
             handle.node_id, handle.cached_len,
-            -1 if handle.base_checkpoint_slot is None else handle.base_checkpoint_slot,
+            -1 if handle.recovery.base_checkpoint_slot is None else handle.recovery.base_checkpoint_slot,
             handle.recovery_slots_t, admission.reserved + peak, True,
+            [r.table_idx for r, _ in admission.active_decode if r.can_decode],
+            [r.confirmed_decode_prefix_len for r, _ in admission.active_decode if r.can_decode],
             handle.analysis_group, handle.source_owner,
         )
         if res["admitted"]:
@@ -224,11 +228,14 @@ class LogStateCacheManager(BaseCacheManager):
         if handle.cached_len > 0:
             self.page_table[table_idx, :handle.cached_len].copy_(handle.kv_indices.to(self.device, non_blocking=True))
         self.state_table[table_idx].fill_(-1)
-        tr = handle.match_trace
+        rec, tr = handle.recovery, handle.match_trace
         self._core["init_request"](
-            table_idx, work_slot, handle.cached_len, handle.request_end, handle.node_id, handle.analysis_owner,
-            0 if tr is None else tr.node_id, 0 if tr is None else tr.matched_len,
-            handle.trace_input_len, handle.trace_revision,
+            table_idx, -1 if handle.query_uid is None else handle.query_uid, work_slot,
+            handle.cached_len, handle.request_end, handle.node_id, handle.analysis_owner,
+            list(handle.protected_endpoints), 0 if tr is None else tr.node_id,
+            0 if tr is None else tr.matched_len, handle.trace_input_len, handle.trace_revision,
+            -1 if rec.base_checkpoint_slot is None else rec.base_checkpoint_slot,
+            -1 if rec.conv_slot is None else rec.conv_slot, -1 if rec.conv_granule is None else rec.conv_granule,
         )
         self._decode_state[table_idx] = [
             handle.cached_len, handle.cached_len, handle.cached_len,
@@ -239,7 +246,7 @@ class LogStateCacheManager(BaseCacheManager):
         pool = self.logstate_pool
         reserved = pool.reserve(works=1)
         while reserved is None:
-            ev = self._core["plan_and_apply_eviction"](0, 0, 1)
+            ev = self._core["plan_and_apply_eviction"](0, 0, 1, [], [], [])
             if not ev["ok"]:
                 raise LogStateCapacityError(f"Insufficient evictable LogState capacity for work slot: free={self._allocator.free_frames}.")
             self._execute_eviction_gpu_cmds(ev)
@@ -261,6 +268,17 @@ class LogStateCacheManager(BaseCacheManager):
                 int(m["owner_nid"]), int(m["dest"]), int(m["begin"]), int(m["end"]), int(m["owner_ts"]),
             )
             pool.release_slots(slots if absorb else slots[:-1])
+        if ev["has_active"]:
+            a = ev["active_cmd"]
+            sources = tuple(torch.from_dlpack(a["sources"]).tolist())
+            log_slots = torch.from_dlpack(a["log_slots"]).tolist()
+            if log_slots:
+                base = int(a["base"])
+                logs = [(s, 0, l) for s, l in zip(log_slots, torch.from_dlpack(a["log_lens"]).tolist(), strict=True)]
+                pool.construct_checkpoint(None if base < 0 else base, logs, self._pressure_work_slot, (*sources, int(a["last_slot"])))
+                assert self.state_table is not None
+                self.state_table[int(a["table_idx"]), int(a["first_begin"]):int(a["last_end"])].fill_(-1)
+            pool.release_slots(sources)
 
     def allocate(self, reqs: list[Request], *, phase: str | None = None) -> None:
         if not reqs:
@@ -288,8 +306,12 @@ class LogStateCacheManager(BaseCacheManager):
         needed = int(res["needed"])
         if needed == 0:
             return
+        dec_rows = rows if phase == "decode" else []
+        dec_conf = [r.confirmed_decode_prefix_len for r in reqs] if phase == "decode" else []
+        dec_can = [int(r.can_decode and r.extend_len == 1) for r in reqs] if phase == "decode" else []
+
         while not res["ok"]:
-            ev = self._core["plan_and_apply_eviction"](needed, needed, 0)
+            ev = self._core["plan_and_apply_eviction"](needed, needed, 0, dec_rows, dec_conf, dec_can)
             if not ev["ok"]:
                 raise LogStateCapacityError(
                     f"Insufficient evictable LogState capacity: need={needed}, free={self._allocator.free_frames}."
@@ -313,11 +335,8 @@ class LogStateCacheManager(BaseCacheManager):
         if not batch.is_prefill:
             if batch.is_decode:
                 rw, fast_ok, counts = LOG_STATE_REPLAY_WINDOW, True, []
-                boundaries = []
-                for i, req in enumerate(batch.reqs):
+                for req in batch.reqs:
                     st, cl = ds.get(req.table_idx), req.cached_len
-                    if (cl + 1) % self.granularity == 0:
-                        boundaries.append((i, cl + 1))
                     if st is None or not (st[0] <= cl < st[1]) or not (0 <= (cnt := cl - st[2]) < rw):
                         fast_ok = False
                         break
@@ -336,12 +355,8 @@ class LogStateCacheManager(BaseCacheManager):
                             [r.table_idx for r in batch.reqs], [r.cached_len for r in batch.reqs], batch.padded_size, rw,
                         )
                     ]
-                    boundaries = []
-                    for i, req in enumerate(batch.reqs):
-                        ds.pop(req.table_idx, None)
-                        if (req.cached_len + 1) % self.granularity == 0:
-                            boundaries.append((i, req.cached_len + 1))
-                batch.cache_metadata.decode_boundaries = boundaries
+                    for r in batch.reqs:
+                        ds.pop(r.table_idx, None)
             return
 
         self._sync_clock()
@@ -391,7 +406,7 @@ class LogStateCacheManager(BaseCacheManager):
         flat_pins = torch.from_dlpack(ti["pin_slots"])
         restores, row_to_pins = [], {}
         for i in range(len(ws)):
-            logs = tuple((fls[j], 0, fll[j]) for j in range(lo[i], lo[i + 1]))
+            logs = tuple(LogStateEntry(fls[j], LogStateKind.LOG, 0, fll[j]) for j in range(lo[i], lo[i + 1]))
             restores.append(RestoreTask(ws[i], None if bs[i] < 0 else bs[i], logs, cs[i], cgs[i], 0))
             if po[i + 1] > po[i]:
                 row_to_pins[trows[i]] = flat_pins[po[i]:po[i + 1]].contiguous()
@@ -400,50 +415,22 @@ class LogStateCacheManager(BaseCacheManager):
             if (pins := row_to_pins.get(req.table_idx)) is not None and isinstance(req.cache_handle, LogStateCacheHandle):
                 object.__setattr__(req.cache_handle, "recovery_slots_t", pins)
 
-    def publish_completed_decode(self, batch: Batch, ongoing_event=None) -> None:
-        decode = batch.mixed_parts[1] if batch.is_mixed else batch
-        metadata = decode.cache_metadata
-        if not isinstance(metadata, LogStateCacheMetadata) or not metadata.decode_boundaries:
-            return
-        rows, ends, inputs = [], [], []
-        for index, end in metadata.decode_boundaries:
-            req = decode.reqs[index]
-            if not req.aborted:
-                rows.append(req.table_idx)
-                ends.append(end)
-                inputs.append(req.input_ids)
-        if not rows:
-            return
-        self._sync_clock()
-        result = self._core["publish_decode"](rows, ends, inputs)
-        remap = torch.from_dlpack(result["rebind"]).reshape(-1, 4).tolist()
-        if remap:
-            # An overlapping forward may still attend to the old KV mapping.
-            if ongoing_event is not None and self.device.type == "cuda":
-                torch.cuda.current_stream(self.device).wait_event(ongoing_event)
-            for row, begin, start, count in remap:
-                self.page_table[row, begin:begin + count].copy_(
-                    torch.arange(start, start + count, device=self.device, dtype=torch.int32)
-                )
-        self._return_slots(torch.from_dlpack(result["released_kv"]).tolist(),
-                           torch.from_dlpack(result["released_slots"]).tolist())
-
     def cache_req(self, req: Request, *, finished: bool) -> None:
         self._sync_clock()
         old = req.cache_handle
         assert isinstance(old, LogStateCacheHandle) and self.state_table is not None
         res = self._core["cache_req"](
             req.table_idx, req.uid, req.input_ids[:req.cached_len].contiguous(), req.cached_len,
-            finished, old.recovery_slots_t,
+            finished, old.node_id, old.cached_len, old.recovery_slots_t, old.analysis_owner,
+            list(old.protected_endpoints), req.can_decode,
         )
         ins_len = int(res["inserted_len"])
-        if not finished:
-            if ins_len > 0:
-                self.state_table[req.table_idx, :ins_len].fill_(-1)
-                new_kv = torch.from_dlpack(res["new_kv_indices"])
-                self.page_table[req.table_idx, :ins_len].copy_(new_kv.to(self.device, non_blocking=True))
-            else:
-                new_kv = _prefix_cache_mod._EMPTY_I32
+        if ins_len > 0:
+            self.state_table[req.table_idx, :ins_len].fill_(-1)
+            new_kv = torch.from_dlpack(res["new_kv_indices"])
+            self.page_table[req.table_idx, :ins_len].copy_(new_kv.to(self.device, non_blocking=True))
+        else:
+            new_kv = _prefix_cache_mod._EMPTY_I32
         if (conv_src := int(res["conv_copy_src"])) >= 0:
             self.logstate_pool.copy_conv_snapshot(conv_src, int(res["conv_copy_gran"]), int(res["conv_copy_dst"]))
 
@@ -456,9 +443,19 @@ class LogStateCacheManager(BaseCacheManager):
             self.work_state_table[req.table_idx, 0] = -1
             self.record_cached_session(req, ins_len)
         else:
+            bckpt, cs, cg = int(res["new_base_ckpt"]), int(res["new_conv_slot"]), int(res["new_conv_granule"])
+            logs = tuple(
+                LogStateEntry(s, LogStateKind.LOG, b, e) for s, b, e in zip(
+                    torch.from_dlpack(res["new_log_slots"]).tolist(),
+                    torch.from_dlpack(res["new_log_begins"]).tolist(),
+                    torch.from_dlpack(res["new_log_ends"]).tolist(), strict=True,
+                )
+            )
             req.cache_handle = LogStateCacheHandle(
                 cached_len=ins_len, node_id=int(res["new_node_id"]),
+                recovery=LogStateRecovery(ins_len, None if bckpt < 0 else bckpt, logs, None if cs < 0 else cs, None if cg < 0 else cg),
                 kv_indices=new_kv, analysis_owner=int(res["new_owner"]),
+                protected_endpoints=tuple(torch.from_dlpack(res["new_prot_endpoints"]).tolist()),
             )
         if rel_kv or rel_slots:
             self._return_slots(rel_kv, rel_slots)

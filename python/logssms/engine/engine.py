@@ -196,7 +196,7 @@ class Engine:
             ),
             cuda_graph_bs=[] if speculative_skip_graphs else config.cuda_graph_bs,
             cuda_graph_max_bs=0 if speculative_skip_graphs else config.cuda_graph_max_bs,
-            free_memory=init_free_memory,
+            max_running_req=config.max_running_req,
             max_seq_len=self.cache_plan.aligned_max_seq_len,
             vocab_size=config.model_config.vocab_size,
             dummy_req=self.dummy_req,

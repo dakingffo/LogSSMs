@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from datasets import load_replay_history
 from datasets.parser import replay_history_prefix
+from logssms.cache.config import LogStateCacheConfig
 
 
 HERE = Path(__file__).resolve().parent
@@ -35,15 +36,16 @@ def run_variant(out, history, case, variant, heartbeat_seconds):
     cmd = [
         sys.executable, "-m", "experiment.utils.cpu_replay.replay", "--mode", variant,
         "--case", str(out / "case.json"), "--history", str(history), "--out", str(destination),
-        "--batch-size", str(case["arrival_batch_size"]), "--tree-concurrency", str(concurrency),
-        "--trace-mode", "virtual_clock", "--trace-sessions", str(case["tree_count"]),
-        "--trace-max-context", str(case["max_seq_len"]), "--clock-step-ms", str(case["clock_step_ms"]),
+        "--tree-concurrency", str(concurrency),
+        "--trace-mode", case.get("trace_mode", "dependencies"), "--trace-sessions", str(case["tree_count"]),
+        "--trace-max-context", str(case["max_seq_len"]),
         "--skip-layout-snapshots", "--record-state-usage", "--progress-every", "32",
         "--heartbeat-seconds", str(heartbeat_seconds),
         "--timings", str(out / f"{variant}-timings.jsonl"),
     ]
     if variant != "marconi":
         cmd.append("--hit-materialization")
+        cmd.extend(["--hit-half-life", str(case["hit_half_life"])])
     else:
         cmd.extend([
             "--block-size", str(case.get("marconi_block_size", 128)),
@@ -56,7 +58,7 @@ def run_variant(out, history, case, variant, heartbeat_seconds):
     print(f"Completed {variant}", flush=True)
 
 
-def analyze(data, records, case, digest, variant):
+def analyze(data, records, case, digest, variant, *, legacy_clock_step=None, expected_arrival_batch_size=None):
     rows = data["requests_detail"]
     concurrency = case["tree_concurrency"]
     expected_gran = case.get("marconi_block_size", 128) if variant == "marconi" else case["granularity"]
@@ -69,8 +71,10 @@ def analyze(data, records, case, digest, variant):
 
         *_, frame_bytes, num_frames = logstate_replay_layout(case, case["max_seq_len"])
     if (data["trace_sha256"] != digest or data["mode"] != variant
-            or data["trace_mode"] != "virtual_clock" or data["clock_step_ms"] != case["clock_step_ms"]
-            or data["arrival_batch_size"] != case["arrival_batch_size"]
+            or data["trace_mode"] != ("virtual_clock" if legacy_clock_step is not None
+                                       else case.get("trace_mode", "dependencies"))
+            or data.get("clock_step_ms") != legacy_clock_step
+            or data["arrival_batch_size"] != expected_arrival_batch_size
             or data["trace_max_context"] != case["max_seq_len"]
             or data["tree_count"] != case["tree_count"]
             or data["tree_concurrency"] != concurrency or data["peak_tree_concurrency"] != concurrency
@@ -78,6 +82,7 @@ def analyze(data, records, case, digest, variant):
             or {row["uid"] for row in rows} != records.keys() or len(rows) != len(records)
             or any((row["history_tokens"], row["output_cap"]) != records[row["uid"]][:2] for row in rows)
             or data["enable_hit_materialization"] != expected_hit_mat
+            or (variant == "online" and "hit_half_life" in data and data["hit_half_life"] != case["hit_half_life"])
             or data["granularity"] != expected_gran
             or data["frame_bytes"] != frame_bytes or data["num_frames"] != num_frames):
         raise RuntimeError(f"Workload or cache configuration mismatch for {variant}")
@@ -91,6 +96,10 @@ def analyze(data, records, case, digest, variant):
         raise RuntimeError(f"Incomplete State usage samples for {variant}")
 
     frame_gib = data["frame_bytes"] / 1024**3
+    evictions = data["evictions"]
+    evicted_kv_tokens = evictions.get("evicted_kv_tokens")
+    if evicted_kv_tokens is None:
+        evicted_kv_tokens = sum(event.get("kv_tokens", 0) for event in data["eviction_events"])
     summary = {
         "peak_state_gib": max(sample["log_frames"] + sample["checkpoint_frames"] for sample in usage) * frame_gib,
         "final_log_gib": usage[-1]["log_frames"] * frame_gib,
@@ -100,9 +109,11 @@ def analyze(data, records, case, digest, variant):
         "historical_recompute_tokens": sum(counts),
         "model_prefill_tokens": stats["prefill_tokens"],
         "exponent_fits": (data["analysis"] or {}).get("aggregate", {}).get("exponent_fits", 0),
-        "reclamation_rounds": data["evictions"].get("eviction_rounds", 0),
-        "evicted_kv_tokens": sum(event.get("kv_tokens", 0) for event in data["eviction_events"]),
+        "reclamation_rounds": evictions.get("eviction_rounds", 0),
+        "evicted_kv_tokens": evicted_kv_tokens,
         "min_free_frames": data["min_free_frames"],
+        "peak_session_inflight": data.get("peak_session_inflight"),
+        "marconi_alpha": data.get("marconi_alpha"),
     }
     for quantile in (95, 99):
         summary[f"historical_recompute_p{quantile}"] = counts[math.ceil(len(counts) * quantile / 100) - 1]
@@ -341,8 +352,19 @@ def main():
 
     out = (args.out or HERE / "results" / datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d-%H%M%S")).resolve()
     case = json.loads((out / "case.json" if args.plot_only or args.resume else args.case).read_text())
-    trace = load_replay_history(ROOT / case["history"], session_limit=case["tree_count"],
-                                max_context=case["max_seq_len"])
+    legacy_arrival_batch_size = case.pop("arrival_batch_size", None)
+    legacy_clock_step = case.pop("clock_step_ms", None)
+    source = ROOT / case["history"]
+    if (args.plot_only or args.resume) and "session_ids" not in case:
+        case.setdefault("hit_half_life", 1024)
+    case.setdefault("hit_half_life", LogStateCacheConfig.hit_half_life)
+    session_ids = case.get("session_ids")
+    trace = load_replay_history(
+        source,
+        session_limit=None if session_ids is not None else case["tree_count"],
+        max_context=case["max_seq_len"],
+        session_ids=session_ids,
+    )
     sessions = list(dict.fromkeys(record["tree_id"] for record in trace.requests))
     if len(sessions) != case["tree_count"]:
         raise RuntimeError(f"Expected {case['tree_count']} sessions, found {len(sessions)}")
@@ -361,8 +383,6 @@ def main():
           flush=True)
     if not args.plot_only:
         out.mkdir(parents=True, exist_ok=True)
-        if not args.resume:
-            (out / "case.json").write_text(json.dumps(case, indent=2) + "\n")
         variants = []
         for variant in VARIANTS:
             existing = out / f"{variant}.json"
@@ -371,13 +391,18 @@ def main():
                 print(f"Reusing {variant}", flush=True)
             else:
                 variants.append(variant)
+        (out / "case.json").write_text(json.dumps(case, indent=2) + "\n")
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             list(pool.map(lambda v: run_variant(out, history, case, v, args.heartbeat_seconds), variants))
 
     results = {variant: json.loads((out / f"{variant}.json").read_text()) for variant in VARIANTS}
     summary, recompute = {}, {}
     for variant, data in results.items():
-        summary[variant], recompute[variant] = analyze(data, records, case, digest, variant)
+        summary[variant], recompute[variant] = analyze(
+            data, records, case, digest, variant,
+            legacy_clock_step=legacy_clock_step if args.plot_only else None,
+            expected_arrival_batch_size=legacy_arrival_batch_size if args.plot_only else None,
+        )
     (out / "summary.json").write_text(json.dumps({
         "case": case, "history_sha256": digest, "session_ids": sessions, "policies": summary,
     }, indent=2) + "\n")

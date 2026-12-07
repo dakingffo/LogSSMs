@@ -13,6 +13,7 @@ from experiment.agentic_cctraces import client as cctraces_client
 from experiment.agentic_freeinference import client as freeinference_client
 from experiment.utils import agentic_client
 from experiment.utils.agentic_client import BlockTokenMapper, run_point
+from experiment.utils.agentic_sampler import sample_agentic_sessions
 from experiment.utils.serving_client import TokenStream
 
 
@@ -203,6 +204,31 @@ def test_freeinference_causal_fanout_and_live_generated_prefix(free_trace, monke
         assert entry["actual_parent_prefix_len"] >= reusable
         assert history[0]["tics"][-1] == entry["parent_completed_at"] <= entry["dispatched_at"]
     assert history[-1]["prompt_token_ids"][54:] != history[-2]["prompt_token_ids"][54:]
+
+
+def test_agentic_sampler_prefers_deep_revisits_with_concurrent_branches(tmp_path):
+    trace = _write_jsonl(tmp_path / "sampling.jsonl", [
+        _cc_session("append", [
+            _cc_request(0, [1, 2], 16),
+            _cc_request(1, [1, 2, 3], 16),
+        ]),
+        _cc_session("branch", [
+            _cc_request(0, [1, 2, 3, 4], 16),
+            _cc_request(1, [1, 5], 16),
+            _cc_request(1.25, [1, 6], 16),
+        ]),
+        _cc_session("too_long", [_cc_request(0, list(range(9)), 16)]),
+    ])
+    sample = sample_agentic_sessions(trace, count=1, max_context=512)
+    assert sample["eligible_sessions"] == 2
+    assert sample["session_ids"] == ["branch"]
+    session, = sample["sessions"]
+    assert session["deep_revisit_score"] == pytest.approx(2 * (1 - 64 / 272) / 3)
+    assert session["concurrent_branch_score"] == pytest.approx(2 / 3)
+    assert session["unique_prompt_tokens"] == 6 * 64
+    replay = load_replay_history(trace, max_context=512, session_ids=sample["session_ids"])
+    assert [row["uid"] for row in replay.requests] == ["branch:0", "branch:1", "branch:2"]
+    assert [row["dispatch_index"] for row in replay.requests] == [0, 1, 2]
 
 
 def test_sliding_session_window_replaces_finished_session_immediately(tmp_path, monkeypatch):

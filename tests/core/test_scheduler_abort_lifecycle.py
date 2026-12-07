@@ -31,7 +31,6 @@ def test_abort_waits_for_submitted_forward_before_reusing_resources(
         SimpleNamespace(copy_done_event=event),
     )
     scheduler = object.__new__(Scheduler)
-    scheduler.cache_manager = SimpleNamespace(publish_completed_decode=lambda *_: None)
     scheduler._deferred_req_frees = []
     scheduler.prefill_manager = SimpleNamespace(abort_req=lambda _uid: (None, False))
 
@@ -76,7 +75,6 @@ def test_abort_without_submitted_forward_releases_immediately(
     calls = []
     req = SimpleNamespace(uid=7, table_idx=3, aborted=False)
     scheduler = object.__new__(Scheduler)
-    scheduler.cache_manager = SimpleNamespace(publish_completed_decode=lambda *_: None)
     scheduler._deferred_req_frees = []
     scheduler.prefill_manager = SimpleNamespace(abort_req=lambda _uid: (req, False))
     scheduler.ar_manager = SimpleNamespace(abort_req=lambda _uid: (None, False))
@@ -99,7 +97,6 @@ def test_finished_request_waits_for_overlapping_forward() -> None:
         SimpleNamespace(copy_done_event=_Event(calls)),
     )
     scheduler = object.__new__(Scheduler)
-    scheduler.cache_manager = SimpleNamespace(publish_completed_decode=lambda *_: None)
     scheduler._deferred_req_frees = []
     scheduler.ar_manager = SimpleNamespace(process=lambda *_args: ([], [req]))
     scheduler.profiler = SimpleNamespace(
@@ -133,7 +130,6 @@ def test_finished_requests_release_in_uid_order() -> None:
         SimpleNamespace(copy_done_event=_Event(calls)),
     )
     scheduler = object.__new__(Scheduler)
-    scheduler.cache_manager = SimpleNamespace(publish_completed_decode=lambda *_: None)
     scheduler._debug_tp_schedule = False
     scheduler._deferred_req_frees = []
     scheduler.ar_manager = SimpleNamespace(
@@ -157,7 +153,6 @@ def test_finished_requests_release_in_uid_order() -> None:
 def test_scheduler_cache_profile_sampling_is_opt_in(enabled: bool) -> None:
     calls = []
     scheduler = object.__new__(Scheduler)
-    scheduler.cache_manager = SimpleNamespace(publish_completed_decode=lambda *_: None)
     scheduler.config = SimpleNamespace(scheduling_policy="prefill-first")
     scheduler.profiler = SimpleNamespace(
         enabled=enabled,

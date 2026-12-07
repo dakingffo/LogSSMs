@@ -154,11 +154,6 @@ class Scheduler(SchedulerIOMixin):
 
         phase = last_input.batch.phase
         with self.profiler.record_process(phase, last_input.batch):
-            if phase in ("decode", "mixed"):
-                with self.profiler.record_process_step(phase, "cache_publish"):
-                    self.cache_manager.publish_completed_decode(
-                        last_input.batch, ongoing_data[1].copy_done_event if ongoing_data else None,
-                    )
             with self.profiler.record_process_step(phase, "ar_process"):
                 reply, finished_reqs = self.ar_manager.process(
                     self.engine.ctx, last_input, last_output

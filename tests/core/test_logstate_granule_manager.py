@@ -67,38 +67,6 @@ def fill(manager, req):
     manager.cache_req(req, finished=True)
 
 
-def test_active_prefix_survives_split_and_suffix_id_reuse():
-    manager = make_manager(enable_merge_adjustment=True)
-    tokens = torch.arange(96, dtype=torch.int32)
-    active = new_req(manager, tokens[:64], uid=0, table_idx=0, max_tokens=32)
-    manager.allocate([active], phase="prefill")
-    manager.prepare_batch(Batch([active], "prefill"))
-    active.cached_len = active.device_len
-    manager.cache_req(active, finished=False)
-    original_node = active.cache_handle.node_id
-
-    fill(manager, new_req(manager, tokens, uid=1, table_idx=1))
-    assert manager.prefix_cache.match_prefix(tokens).cuda_handle.node_id == original_node
-    branch = torch.cat((tokens[:64], tokens[64:] + 100))
-    pending = new_req(manager, branch, uid=2, table_idx=2)
-    assert pending.cache_handle.cached_len == 64
-    assert pending.cache_handle.node_id != original_node
-
-    result = manager._core["plan_and_apply_eviction"](
-        manager._allocator.free_frames + 1, 0, 0,
-    )
-    assert result["ok"] and not result["has_materialization"]
-    manager._execute_eviction_gpu_cmds(result)
-    unrelated = torch.arange(200, 232, dtype=torch.int32)
-    fill(manager, new_req(manager, unrelated, uid=3, table_idx=3))
-    assert manager.prefix_cache.match_prefix(unrelated).cuda_handle.node_id == original_node
-
-    manager.begin_prefill_admission(((active, 0),), ())
-    manager.cache_req(active, finished=True)
-    fill(manager, pending)
-    manager.check_integrity()
-
-
 @pytest.mark.parametrize(
     "count,expected_ckpts,expected_logs",
     [
@@ -132,7 +100,7 @@ def test_prefill_materializes_complete_log_groups(count, expected_ckpts, expecte
     [task] = restore.call_args.args[0]
     assert task.output_slot == manager.work_state_table[second.table_idx, 0].item()
     if not enabled:
-        assert len(task.logs) == count and sum(length for _, _, length in task.logs) == len(tokens)
+        assert len(task.logs) == count and sum(e.end - e.begin for e in task.logs) == len(tokens)
     manager.cache_req(second, finished=True)
     manager.check_integrity()
 
@@ -150,48 +118,5 @@ def test_complete_base_groups_and_tail_are_model_sized(g):
     snap = manager.layout_snapshot()
     assert snap["checkpoint"] == 3
     assert snap["log"] == 1
-    manager.cache_req(req, finished=True)
-    manager.check_integrity()
-
-
-@pytest.mark.parametrize("g", [16, 32])
-def test_pressure_materializes_published_logs_on_an_active_kv_path(g):
-    manager = make_manager(g=g, frames=192, max_seq_len=1024)
-    prefill = manager._allocator.materialize_log_count * g
-    req = new_req(manager, torch.arange(prefill, dtype=torch.int32), max_tokens=4 * g)
-    manager.allocate([req], phase="prefill")
-    manager.prepare_batch(Batch([req], "prefill"))
-    req.cached_len = req.device_len
-    manager.cache_req(req, finished=False)
-    original_kv = manager.page_table[req.table_idx, :prefill].clone()
-
-    def reclaim_one_frame():
-        result = manager._core["plan_and_apply_eviction"](manager._allocator.free_frames + 1, 0, 0)
-        assert result["ok"] and result["has_materialization"]
-        manager._execute_eviction_gpu_cmds(result)
-        assert manager.eviction_stats()["evicted_kv_tokens"] == 0
-
-    reclaim_one_frame()
-    assert manager.layout_snapshot()["checkpoint"] == 1
-
-    for begin in range(prefill, prefill + 2 * g, g):
-        end = begin + g
-        req.input_ids = torch.arange(end, dtype=torch.int32)
-        req.cached_len, req.device_len = begin, end
-        manager.allocate([req], phase="decode")
-        req.cached_len = end - 1
-        if g == 32:
-            # The first 16-token chunk has already flushed into Work State.
-            manager._decode_state[req.table_idx][2] = begin + 16
-        batch = Batch([req], "decode")
-        batch.padded_reqs = batch.reqs
-        manager.prepare_batch(batch)
-        req.cached_len = end
-        manager.publish_completed_decode(batch)
-        assert manager.prefix_cache.match_prefix(req.input_ids).cuda_handle.cached_len == end
-        reclaim_one_frame()
-        assert torch.equal(manager.page_table[req.table_idx, :prefill], original_kv)
-        assert manager.prefix_cache.match_prefix(req.input_ids).cuda_handle.cached_len == end
-
     manager.cache_req(req, finished=True)
     manager.check_integrity()

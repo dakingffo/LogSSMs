@@ -2,12 +2,40 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import NamedTuple
 
 import torch
 from logssms.cache.prefix_cache import BaseCacheHandle, BasePrefixCache, MatchResult, SizeInfo
 
 _STDLIB_MONOTONIC_NS = time.monotonic_ns
+
+
+class LogStateKind(Enum):
+    LOG = "log"
+    CHECKPOINT = "checkpoint"
+
+
+@dataclass(frozen=True)
+class LogStateEntry:
+    slot         : int
+    kind         : LogStateKind
+    begin        : int
+    end          : int
+    span_granules: int | None = None
+
+
+@dataclass(frozen=True)
+class LogStateRecovery:
+    position            : int
+    base_checkpoint_slot: int | None
+    logs                : tuple[LogStateEntry, ...]
+    conv_slot           : int | None
+    conv_granule        : int | None
+
+    @property
+    def log_slots(self) -> tuple[int, ...]:
+        return tuple(entry.slot for entry in self.logs)
 
 
 class LogRadixTrace(NamedTuple):
@@ -23,7 +51,7 @@ _EMPTY_I32 = torch.empty(0, dtype=torch.int32)
 @dataclass(frozen=True)
 class LogStateCacheHandle(BaseCacheHandle):
     node_id            : int
-    base_checkpoint_slot: int | None = None
+    recovery           : LogStateRecovery
     recovery_slots_t   : torch.Tensor = field(default=_EMPTY_I32, repr=False, compare=False)
     kv_indices         : torch.Tensor = field(default=_EMPTY_I32, repr=False)
     analysis_owner     : int = -1
@@ -31,9 +59,14 @@ class LogStateCacheHandle(BaseCacheHandle):
     analysis_group     : int = -1
     query_uid          : int | None = None
     request_end        : int = 0
+    protected_endpoints: tuple[int, ...] = ()
     match_trace        : LogRadixTrace | None = field(default=None, compare=False)
     trace_revision     : int = field(default=-1, compare=False)
     trace_input_len    : int = field(default=0, compare=False)
+
+    @property
+    def recovery_slots(self) -> tuple[int, ...]:
+        return tuple(self.recovery_slots_t.tolist()) if self.recovery_slots_t.numel() else ()
 
     def get_matched_indices(self) -> torch.Tensor:
         return self.kv_indices
@@ -52,7 +85,23 @@ class LogRadixTree(BasePrefixCache):
         self._sync_clock()
         res = self._core["match_prefix"](input_ids.contiguous())
         base_ckpt = int(res["base_ckpt"])
+        log_slots = torch.from_dlpack(res["log_slots"]).tolist()
+        log_begins = torch.from_dlpack(res["log_begins"]).tolist()
+        log_ends = torch.from_dlpack(res["log_ends"]).tolist()
+        logs = tuple(
+            LogStateEntry(s, LogStateKind.LOG, b, e)
+            for s, b, e in zip(log_slots, log_begins, log_ends, strict=True)
+        )
+        conv_slot = int(res["conv_slot"])
+        conv_gran = int(res["conv_granule"])
         cached_len = int(res["cached_len"])
+        rec = LogStateRecovery(
+            position=cached_len,
+            base_checkpoint_slot=None if base_ckpt < 0 else base_ckpt,
+            logs=logs,
+            conv_slot=None if conv_slot < 0 else conv_slot,
+            conv_granule=None if conv_gran < 0 else conv_gran,
+        )
         kv_cpu = torch.from_dlpack(res["kv_indices"])
         rec_slots_t = torch.from_dlpack(res["recovery_slots"])
         matched_len = int(res["matched_len"])
@@ -65,7 +114,7 @@ class LogRadixTree(BasePrefixCache):
         handle = LogStateCacheHandle(
             cached_len=cached_len,
             node_id=int(res["node_id"]),
-            base_checkpoint_slot=None if base_ckpt < 0 else base_ckpt,
+            recovery=rec,
             recovery_slots_t=rec_slots_t,
             kv_indices=kv_cpu,
             source_owner=int(res["source_owner"]),
@@ -87,6 +136,14 @@ class LogRadixTree(BasePrefixCache):
             if handle.cached_len > 0:
                 self._core["lock_node"](handle.node_id, False, handle.cached_len)
 
+    def insert_prefix(self, input_ids: torch.Tensor, indices: torch.Tensor) -> int:
+        return int(self._core["tree_insert_raw"](
+            input_ids.contiguous(), indices.cpu().to(torch.int32).contiguous(), [], -1,
+        ))
+
+    def evict(self, size: int) -> torch.Tensor:
+        return self.empty_tensor
+
     def reset(self) -> None:
         self._core["tree_reset"]()
 
@@ -102,5 +159,8 @@ class LogRadixTree(BasePrefixCache):
 __all__ = [
     "LogRadixTrace",
     "LogStateCacheHandle",
+    "LogStateEntry",
+    "LogStateKind",
     "LogRadixTree",
+    "LogStateRecovery",
 ]

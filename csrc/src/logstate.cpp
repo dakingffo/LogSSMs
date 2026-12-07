@@ -161,24 +161,6 @@ std::vector<std::vector<int32_t>> compute_branch_protections(
   return out;
 }
 
-struct PendingGranule {
-  int32_t begin = 0, end = 0, kv_offset = 0;
-  int32_t state_slot = -1;
-};
-
-struct RequestCursor {
-  bool active = false;
-  int32_t table_idx = -1;
-  int32_t work_slot = -1;
-  int32_t work_committed_pos = 0;
-  int32_t request_end = 0;
-  int32_t published_len = 0;
-  int32_t prefix_node = 0;
-  int32_t analysis_owner = -1;
-  int32_t pending_granule_cursor = 0;
-  std::vector<PendingGranule> pending_granules;
-};
-
 struct PendingMatch {
   int32_t position = 0, match_node = 0, trace_node = 0, trace_len = 0, trace_input_len = 0;
   int64_t trace_rev = -1;
@@ -192,7 +174,7 @@ class OnlineAnalysisScheduler {
   EvictionPlannerCore planner;
   bool enable_hit_materialization = false;
 
-  std::vector<RequestCursor> req_states;
+  std::vector<ActiveRequestState> req_states;
   std::unordered_map<int32_t, PendingMatch> pending;
   std::unordered_map<int64_t, std::vector<int32_t>> protected_prefixes;
   std::unordered_set<int64_t> sampled_queries;
@@ -209,13 +191,6 @@ class OnlineAnalysisScheduler {
         reuse(g, min_sampling_len, half_life, max_exp, enable_merge_adj),
         planner(tree, *alloc, reuse),
         enable_hit_materialization(enable_hit_mat) {
-    tree.move_locked_endpoints = [this](int32_t suffix, int32_t prefix, int32_t depth) {
-      for (auto& st : req_states) {
-        if (!st.active || st.prefix_node != suffix || st.published_len > depth) continue;
-        st.prefix_node = prefix;
-        if (auto it = pending.find(st.table_idx); it != pending.end()) it->second.match_node = prefix;
-      }
-    };
     if (enable_merge_adj) {
       tree.analysis_factory = [this](int32_t o, int64_t gid) { return reuse.new_chain(o, gid); };
       tree.chain_group_fn = [this](int32_t cid) { return reuse.chain(cid).group_id; };
@@ -244,59 +219,17 @@ class OnlineAnalysisScheduler {
     return std::min(prompt_frames + alloc->required_frames(dp, dp, 0, 0), std::max(tr_peak, steady));
   }
 
-  int32_t reservation_size(int32_t token_len, int32_t published_len, int32_t row, int32_t end_at) const {
+  int32_t reservation_size(int32_t token_len, int32_t handle_cached_len, int32_t row, int32_t end_at) const {
     const bool is_new = (row < 0);
-    int32_t begin = is_new ? published_len
-                           : (req_states[row].pending_granules.empty()
+    int32_t begin = is_new ? handle_cached_len
+                           : (req_states[row].live_granules.empty()
                                   ? std::max<int32_t>(0, req_states[row].request_end - token_len)
-                                  : req_states[row].pending_granules.back().end);
+                                  : req_states[row].live_granules.back().end);
     int32_t end = is_new ? (begin + token_len) : req_states[row].request_end;
     if (end_at >= 0) end = std::min(end, end_at);
     if (begin >= end) return 0;
     int32_t kv = div_ceil(end, tree.page_size) - (begin / tree.page_size);
     return alloc->required_frames(kv, kv, is_new ? 1 : 0, 0);
-  }
-
-  // The allocator's prune credit excludes Logs on KV-locked paths. Add disjoint
-  // state-only conversions from those paths without counting shared decay tails.
-  int32_t locked_materialization_credit() const {
-    std::unordered_set<int32_t> visited;
-    int32_t credit = 0;
-    std::vector<std::vector<int32_t>> candidates;
-    for (const auto& st : req_states) {
-      if (!st.active) continue;
-      for (int32_t nid = st.prefix_node; nid > 0 && visited.insert(nid).second;
-           nid = tree.node(nid).parent) {
-        candidates.clear();
-        tree.pressure_materializations_for_node(nid, alloc->materialize_log_count, candidates);
-        for (const auto& row : candidates) {
-          const bool absorb = row[1] < 0;
-          const int32_t base = row[0];
-          if (absorb && (tree.recovery_slot_ref(base) > 0 ||
-                         tree.endpoint_is_locked(nid, tree.entry_for_slot(base).end))) continue;
-          size_t first = 2;
-          while (first < row.size() && row[first] < 0) ++first;
-          const auto& node = tree.node(nid);
-          auto it = std::lower_bound(node.entries.begin(), node.entries.end(), tree.entry_for_slot(row[first]).end,
-                                     [](const StateEntry& e, int32_t end) { return e.end < end; });
-          const int32_t limit = tree.entry_for_slot(absorb ? row.back() : row[1]).end;
-          const size_t width = row.size() - first;
-          size_t n = 0;
-          int32_t begin = it->begin, frames = 0;
-          for (; it != node.entries.end() && it->end <= limit; ++it) {
-            if (tree.recovery_slot_ref(it->slot) > 0 || tree.has_locked_endpoint_inside(nid, begin, it->end)) break;
-            frames += alloc->slot(it->slot).frame_count();
-            if (++n == width) {
-              const int32_t net = frames - (absorb ? 0 : alloc->payload_frames + alloc->conv_frames);
-              if (net <= 0) break;
-              credit += net;
-              n = 0; begin = it->end; frames = 0;
-            }
-          }
-        }
-      }
-    }
-    return credit;
   }
 
   int32_t admission_capacity() const { return alloc->projected_free_capacity().first + tree.evictable_kv_frames() * alloc->kv_frames_per_page; }
@@ -492,6 +425,11 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
     out.Set("cached_len", static_cast<Int>(rec.position));
     out.Set("node_id", static_cast<Int>(rec_node));
     out.Set("base_ckpt", static_cast<Int>(rec.base_checkpoint_slot));
+    out.Set("log_slots", to_i32_tensor(ls));
+    out.Set("log_begins", to_i32_tensor(lb));
+    out.Set("log_ends", to_i32_tensor(le));
+    out.Set("conv_slot", static_cast<Int>(rec.conv_slot));
+    out.Set("conv_granule", static_cast<Int>(rec.conv_granule));
     out.Set("recovery_slots", to_i32_tensor(rec_slots));
     out.Set("kv_indices", kv_t);
     out.Set("source_owner", static_cast<Int>(rec_node > 0 ? core->tree.node(rec_node).analysis_owner : -1));
@@ -501,10 +439,15 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
   reg(r, "acquire_prefill",
       [core](Int uid, Int tnode, Int mlen, bool texact, bool tchildren, Int rnode, Int clen, Int bckpt,
              tvm::ffi::TensorView rslots_t, Int total_len, bool has_adm,
-             Int gid, Int src_owner) -> Result {
+             const List& dec_rows_l, const List& dec_conf_l, Int gid, Int src_owner) -> Result {
         auto rslots = from_i32_tensor(rslots_t);
         Result out;
         for (int32_t s : rslots) if (!core->tree.has_slot(s)) { out.Set("admitted", false); return out; }
+        auto dec_rows = from_list(dec_rows_l), dec_conf = from_list(dec_conf_l);
+        for (size_t i = 0; i < dec_rows.size(); ++i) {
+          if (dec_rows[i] >= 0 && dec_rows[i] < static_cast<int32_t>(core->req_states.size()))
+            core->req_states[dec_rows[i]].confirmed_decode_prefix_len = dec_conf[i];
+        }
         if (!has_adm) {
           int32_t avail = core->admission_capacity();
           if (core->alloc->free_frames_count() < total_len && total_len <= avail) {
@@ -520,8 +463,9 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         core->tree.pin_recovery(rslots, false);
         if (clen > 0) core->tree.lock(fn, false, static_cast<int32_t>(clen));
         int32_t avail = core->admission_capacity();
-        bool ok = total_len <= avail ||
-                  (has_adm && total_len <= avail + core->locked_materialization_credit());
+        bool ok = (total_len <= avail) ||
+                  (has_adm && !dec_rows.empty() &&
+                   total_len <= avail + core->planner.active_reclaimable_frames(core->req_states, dec_rows, core->protected_prefixes));
         if (!ok) {
           if (clen > 0) core->tree.lock(fn, true, static_cast<int32_t>(clen));
           core->tree.pin_recovery(rslots, true);
@@ -555,16 +499,20 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         for (size_t i = 0; i < dr.size(); ++i) {
           if (!dcan[i]) continue;
           const auto& st = core->req_states[static_cast<int32_t>(dr[i])];
-          int32_t b = st.pending_granules.empty() ? st.published_len : st.pending_granules.back().end;
-          const auto& node = core->tree.node(st.prefix_node);
-          const bool has_checkpoint = !node.checkpoint_slots.empty() &&
-              core->tree.entry_for_slot(node.checkpoint_slots.front()).end <= st.published_len;
-          res += core->decode_reservation(b, st.request_end, has_checkpoint);
+          int32_t b = st.live_granules.empty() ? st.handle_cached_len : st.live_granules.back().end;
+          bool rec_ok = (st.compacted_end > 0 || st.handle_cached_len == 0) ||
+                        (core->tree.recovery_at(st.handle_node_id, st.handle_cached_len).position == st.handle_cached_len);
+          if (rec_ok) res += core->decode_reservation(b, st.request_end, st.compacted_end > 0);
+          else {
+            int32_t pages = std::max<int32_t>(0, OnlineAnalysisScheduler::div_ceil(st.request_end, core->tree.page_size) -
+                                                     OnlineAnalysisScheduler::div_ceil(b, core->tree.page_size));
+            res += core->alloc->required_frames(pages, pages, 0, 0);
+          }
         }
         for (size_t i = 0; i < ir.size(); ++i) {
           int32_t row = static_cast<int32_t>(ir[i]);
           const auto& st = core->req_states[row];
-          int32_t b = st.pending_granules.empty() ? st.published_len : st.pending_granules.back().end;
+          int32_t b = st.live_granules.empty() ? st.handle_cached_len : st.live_granules.back().end;
           int32_t pe = static_cast<int32_t>(ipe[i]);
           int32_t prompt = core->reservation_size(static_cast<int32_t>(irem[i]), 0, row, pe);
           res += core->prefill_peak(b, pe, static_cast<int32_t>(iml[i]), prompt, false);
@@ -575,9 +523,9 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
   reg(r, "request_prefill_peak", [core](Int prev_row, Int hclen, Int ilen, Int olen) -> Int {
     const bool is_new = (prev_row < 0);
     int32_t b = is_new ? static_cast<int32_t>(hclen)
-                       : (core->req_states[static_cast<int32_t>(prev_row)].pending_granules.empty()
-                              ? core->req_states[static_cast<int32_t>(prev_row)].published_len
-                              : core->req_states[static_cast<int32_t>(prev_row)].pending_granules.back().end);
+                       : (core->req_states[static_cast<int32_t>(prev_row)].live_granules.empty()
+                              ? core->req_states[static_cast<int32_t>(prev_row)].handle_cached_len
+                              : core->req_states[static_cast<int32_t>(prev_row)].live_granules.back().end);
     int32_t end = static_cast<int32_t>(ilen + olen);
     int32_t prompt = core->reservation_size(end - b, static_cast<int32_t>(hclen),
                                             static_cast<int32_t>(prev_row), static_cast<int32_t>(ilen));
@@ -585,19 +533,20 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
   });
 
   reg(r, "init_request",
-      [core](Int row_i, Int wslot, Int clen, Int req_end, Int hnid, Int owner,
-             Int tnode, Int tlen, Int tilen, Int trev) {
+      [core](Int row_i, Int uid, Int wslot, Int clen, Int req_end, Int hnid, Int owner,
+             const List& prots, Int tnode, Int tlen, Int tilen, Int trev, Int, Int, Int) {
         int32_t row = static_cast<int32_t>(row_i);
         core->ensure_req_slot(row);
         auto& st = core->req_states[row];
         check(!st.active, "table_idx already active");
-        st = RequestCursor{};
-        st.active = true; st.table_idx = row;
+        st = ActiveRequestState{};
+        st.active = true; st.table_idx = row; st.req_uid = uid;
         st.work_slot = static_cast<int32_t>(wslot);
-        st.work_committed_pos = st.published_len = static_cast<int32_t>(clen);
+        st.work_committed_pos = st.handle_cached_len = static_cast<int32_t>(clen);
         st.request_end = static_cast<int32_t>(req_end);
-        st.prefix_node = static_cast<int32_t>(hnid);
+        st.handle_node_id = static_cast<int32_t>(hnid);
         st.analysis_owner = static_cast<int32_t>(owner);
+        st.protected_endpoints = from_list(prots);
         core->pending[row] = {static_cast<int32_t>(clen), static_cast<int32_t>(hnid),
                               static_cast<int32_t>(tnode), static_cast<int32_t>(tlen),
                               static_cast<int32_t>(tilen), trev};
@@ -614,7 +563,7 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
           int32_t ml = static_cast<int32_t>(max_lens[i]), cl = static_cast<int32_t>(clens[i]);
           auto& st = core->req_states[row];
           st.request_end = ml;
-          int32_t b = st.pending_granules.empty() ? cl : st.pending_granules.back().end;
+          int32_t b = st.live_granules.empty() ? cl : st.live_granules.back().end;
           if (dl > b) {
             int32_t count = 1 + (std::max<int32_t>(0, dl - b - (ps - (b % ps))) + ps - 1) / ps;
             info.emplace_back(row, b, count, ml);
@@ -633,10 +582,10 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         auto* rptr = static_cast<int32_t*>(regions_t.data_ptr());
         int32_t off = 0;
         for (const auto& [row, begin, count, ml] : info) {
-          auto& lgs = core->req_states[row].pending_granules;
+          auto& lgs = core->req_states[row].live_granules;
           for (int32_t k = 0, lb = begin; k < count; ++k) {
             int32_t le = ((lb / ps) + 1) * ps, kvo = res.kv_frames[off] * ps, ss = res.log_slots[off];
-            lgs.push_back({lb, le, kvo, ss});
+            lgs.push_back({lb, le, kvo, ss, -1});
             int32_t* regp = rptr + off++ * 5;
             regp[0] = row; regp[1] = lb; regp[2] = std::min({le, ml, pt_w}); regp[3] = kvo; regp[4] = ss;
             lb = le;
@@ -662,8 +611,25 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
       });
 
   reg(r, "plan_and_apply_eviction",
-      [core](Int np, Int ns, Int nw) -> Result {
-        auto plan = core->planner.plan(static_cast<int32_t>(np), static_cast<int32_t>(ns), static_cast<int32_t>(nw));
+      [core](Int np, Int ns, Int nw, const List& dr_l, const List& dc_l, const List& dcan_l) -> Result {
+        auto dr = from_list(dr_l), dc = from_list(dc_l);
+        std::vector<int32_t> active_rows;
+        for (size_t i = 0; i < dr.size(); ++i) {
+          if (dr[i] >= 0 && dr[i] < static_cast<int32_t>(core->req_states.size()) && core->req_states[dr[i]].active) {
+            core->req_states[dr[i]].confirmed_decode_prefix_len = dc[i];
+            if (dcan_l[i]) { core->req_states[dr[i]].is_decode_active = true; active_rows.push_back(dr[i]); }
+          }
+        }
+        for (const auto& st : core->req_states) {
+          if (st.active && st.is_decode_active &&
+              std::find(active_rows.begin(), active_rows.end(), st.table_idx) == active_rows.end())
+            active_rows.push_back(st.table_idx);
+        }
+        std::sort(active_rows.begin(), active_rows.end());
+        std::vector<ActiveCompactionAction> active_cands;
+        if (!active_rows.empty())
+          active_cands = core->planner.compute_active_candidates(core->req_states, active_rows, core->protected_prefixes, true);
+        auto plan = core->planner.plan(static_cast<int32_t>(np), static_cast<int32_t>(ns), static_cast<int32_t>(nw), active_cands);
         Result out;
         out.Set("ok", plan.ok);
         if (!plan.ok) return out;
@@ -713,6 +679,27 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
           mcmd.Set("log_lens", to_i32_tensor(ll));
           out.Set("mat_cmd", mcmd);
         }
+        out.Set("has_active", plan.active_action.has_value());
+        if (plan.active_action.has_value()) {
+          const auto& act = *plan.active_action;
+          auto& st = core->req_states[act.table_idx]; auto& lgs = st.live_granules;
+          std::vector<int32_t> sources, ls, ll;
+          for (size_t i = 0; i + 1 < act.indices.size(); ++i) {
+            sources.push_back(lgs[act.indices[i]].state_slot);
+            lgs[act.indices[i]].state_slot = lgs[act.indices[i]].checkpoint_begin = -1;
+          }
+          int32_t last_s = lgs[act.indices.back()].state_slot;
+          int32_t fb = lgs[act.indices.front()].begin, le = lgs[act.indices.back()].end;
+          lgs[act.indices.back()].checkpoint_begin = act.begin;
+          st.compacted_end = std::max(st.compacted_end, le);
+          for (const auto& [s, b, e] : act.logs) { ls.push_back(s); ll.push_back(e - b); }
+          Result acmd;
+          acmd.Set("table_idx", static_cast<Int>(act.table_idx)); acmd.Set("base", static_cast<Int>(act.base_slot));
+          acmd.Set("first_begin", static_cast<Int>(fb)); acmd.Set("last_end", static_cast<Int>(le));
+          acmd.Set("sources", to_i32_tensor(sources)); acmd.Set("last_slot", static_cast<Int>(last_s));
+          acmd.Set("log_slots", to_i32_tensor(ls)); acmd.Set("log_lens", to_i32_tensor(ll));
+          out.Set("active_cmd", acmd);
+        }
         return out;
       });
 
@@ -728,9 +715,9 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
     for (size_t i = 0; i < rows.size(); ++i) {
       auto& st = core->req_states[static_cast<int32_t>(rows[i])];
       int32_t cl = static_cast<int32_t>(clens[i]);
-      const auto& lgs = st.pending_granules;
+      const auto& lgs = st.live_granules;
       check(!lgs.empty(), "Decode token has no LogState granule");
-      int32_t cur = std::min<int32_t>(st.pending_granule_cursor, static_cast<int32_t>(lgs.size()) - 1), idx = -1;
+      int32_t cur = std::min<int32_t>(st.live_granule_cursor, static_cast<int32_t>(lgs.size()) - 1), idx = -1;
       if (lgs[cur].begin <= cl && cl < lgs[cur].end) idx = cur;
       else if (lgs.back().begin <= cl && cl < lgs.back().end) idx = static_cast<int32_t>(lgs.size()) - 1;
       else {
@@ -739,7 +726,7 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         if (j < static_cast<int32_t>(lgs.size()) && lgs[j].begin <= cl) idx = j;
       }
       check(idx >= 0, "Decode token has no LogState granule");
-      st.pending_granule_cursor = idx;
+      st.live_granule_cursor = idx;
       int32_t cnt = cl - st.work_committed_pos;
       check(cnt >= 0 && cnt < rw, "Invalid replay count");
       counts.push_back(cnt);
@@ -797,7 +784,7 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
           auto& st = core->req_states[static_cast<int32_t>(rows[i])];
           int32_t cl = static_cast<int32_t>(clens[i]);
           bool found = false;
-          for (const auto& lg : st.pending_granules) {
+          for (const auto& lg : st.live_granules) {
             if (lg.begin <= cl && cl < lg.end) { first_offsets.push_back(cl - lg.begin); found = true; break; }
           }
           if (!found) { all_offsets = false; break; }
@@ -936,84 +923,16 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
     return out;
   });
 
-  reg(r, "publish_decode",
-      [core](const List& rows, const List& ends, const tvm::ffi::Array<tvm::ffi::Tensor>& inputs) -> Result {
-        const int32_t g = core->tree.granularity, ps = core->tree.page_size;
-        std::vector<int32_t> rel_kv, rel_slots, rebind;
-        for (size_t i = 0; i < rows.size(); ++i) {
-          const int32_t row = static_cast<int32_t>(rows[i]);
-          auto& st = core->req_states[row];
-          const int32_t begin = st.published_len;
-          const int32_t end = static_cast<int32_t>(ends[i]) / g * g;
-          if (!st.active || end <= begin) continue;
-          auto& pending = st.pending_granules;
-          size_t count = 0;
-          std::vector<KvFrameSpan> spans;
-          std::vector<int32_t> kv(end - begin);
-          int32_t next = begin;
-          while (count < pending.size() && pending[count].end <= end) {
-            const auto& slot = pending[count++];
-            check(slot.begin == next && slot.end - slot.begin == g, "Noncontiguous completed decode granule");
-            spans.push_back({slot.begin, slot.end, slot.kv_offset / ps});
-            std::iota(kv.begin() + (slot.begin - begin), kv.begin() + (slot.end - begin), slot.kv_offset);
-            next = slot.end;
-          }
-          check(next == end, "Completed decode cursor is missing a granule");
-          check(inputs[i].size(0) >= end, "Completed decode tokens have not reached the host");
-          std::vector<int32_t> scratch;
-          auto* tokens = cpu_i32(inputs[i], scratch);
-          auto ins = core->tree.insert(tokens, kv.data(), end, end, st.analysis_owner, spans,
-                                       st.prefix_node, begin, begin);
-          int32_t covered = ins.previous_len > begin
-              ? core->tree.recovery_at(ins.node_id, ins.previous_len).position : begin;
-          check(covered >= begin, "Lost recovery at active decode endpoint");
-          if (ins.previous_len > begin) {
-            std::vector<int32_t> canonical(ins.previous_len - begin);
-            core->tree.copy_matched_kv(ins.node_id, ins.previous_len, canonical.data(), begin);
-            for (int32_t p = begin; p < ins.previous_len; p += g) {
-              rebind.insert(rebind.end(), {row, p, canonical[p - begin], g});
-            }
-          }
-          for (size_t j = 0; j < count; ++j) {
-            const auto& slot = pending[j];
-            if (slot.end > covered) {
-              check(slot.begin == covered, "Decode publication would leave a recovery gap");
-              core->tree.attach_entry(ins.node_id, {slot.state_slot, EntryKind::kLog, slot.begin, slot.end}, -1, true);
-              covered = slot.end;
-            } else {
-              rel_slots.push_back(slot.state_slot);
-            }
-            if (slot.end > ins.previous_len) core->tree.add_cached_page_tokens(slot.kv_offset / ps, g);
-            else rel_kv.push_back(slot.kv_offset / ps);
-          }
-          check(covered == end, "Cannot recover new decode endpoint");
-          auto node = ins.node_id;
-          core->tree.advance_endpoint(st.prefix_node, begin, node, end);
-          st.prefix_node = node;
-          st.published_len = end;
-          st.work_committed_pos = std::max(st.work_committed_pos, end);
-          st.analysis_owner = core->tree.node(node).analysis_owner;
-          if (st.analysis_owner > 0) core->reuse.publish(st.analysis_owner, end, false);
-          pending.erase(pending.begin(), pending.begin() + count);
-          st.pending_granule_cursor = 0;
-        }
-        Result out;
-        out.Set("released_kv", to_i32_tensor(rel_kv));
-        out.Set("released_slots", to_i32_tensor(rel_slots));
-        out.Set("rebind", to_i32_tensor(rebind));
-        return out;
-      });
-
   reg(r, "cache_req",
       [core](Int row_i, Int uid, tvm::ffi::TensorView input_ids, Int clen_i, bool finished,
-             tvm::ffi::TensorView old_rslots_t) -> Result {
-        int32_t row = static_cast<int32_t>(row_i), cl = static_cast<int32_t>(clen_i);
+             Int old_nid, Int old_c_i, tvm::ffi::TensorView old_rslots_t, Int old_owner,
+             const List& old_prot, bool can_decode) -> Result {
+        int32_t row = static_cast<int32_t>(row_i), cl = static_cast<int32_t>(clen_i), old_c = static_cast<int32_t>(old_c_i);
         const int32_t gr = core->tree.granularity, pgs = core->tree.page_size;
-        auto& st = core->req_states[row]; auto& granules = st.pending_granules;
-        const int32_t old_c = st.published_len;
-        std::vector<int32_t> prot;
+        auto& st = core->req_states[row]; auto& granules = st.live_granules;
+        std::vector<int32_t> prot = from_list(old_prot);
         if (auto pit = core->protected_prefixes.find(uid); pit != core->protected_prefixes.end())
-          prot = pit->second;
+          prot.insert(prot.end(), pit->second.begin(), pit->second.end());
         std::sort(prot.begin(), prot.end()); prot.erase(std::unique(prot.begin(), prot.end()), prot.end());
 
         std::vector<int32_t> cidx, cend;
@@ -1022,7 +941,7 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         if (finished) {
           for (int32_t i = 0; i < static_cast<int32_t>(granules.size()); ++i) {
             const auto& lg = granules[i];
-            if (lg.end <= cl) continue;
+            if (lg.end <= cl || lg.checkpoint_begin >= 0) continue;
             int32_t bp = 0;
             for (int32_t p : prot) if (lg.begin < p && p <= cl && cl < lg.end) bp = std::max(bp, p);
             if (bp > 0) { cidx.push_back(i); cend.push_back(bp); }
@@ -1032,31 +951,10 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         for (size_t k = 0; k < cidx.size() && granules[cidx[k]].begin == ins_len; ++k) ins_len = cend[k];
         check(ins_len % gr == 0, "Unaligned insert_len");
 
-        if (finished && ins_len == old_c) {
-          std::vector<int32_t> pages, slots;
-          for (const auto& lg : granules) {
-            pages.push_back(lg.kv_offset / pgs);
-            slots.push_back(lg.state_slot);
-          }
-          slots.push_back(st.work_slot);
-          if (old_rslots_t.size(0) > 0) core->tree.pin_recovery(from_i32_tensor(old_rslots_t), true);
-          if (old_c > 0) core->tree.lock(st.prefix_node, true, old_c);
-          core->pending.erase(row);
-          core->protected_prefixes.erase(uid);
-          core->sampled_queries.erase(uid);
-          st.active = false;
-          granules.clear();
-          Result out;
-          out.Set("inserted_len", static_cast<Int>(old_c));
-          out.Set("conv_copy_src", static_cast<Int>(-1));
-          out.Set("released_kv_frames", to_i32_tensor(pages));
-          out.Set("released_slots", to_i32_tensor(slots));
-          return out;
-        }
-
         std::vector<KvFrameSpan> spans; spans.reserve(cidx.size());
         std::vector<int32_t> kv_synth(std::max<int32_t>(ins_len, 0), 0);
-        if (old_c > 0) core->tree.copy_matched_kv(st.prefix_node, old_c, kv_synth.data());
+        if (old_c > 0 && old_nid > 0 && old_nid < core->tree.num_nodes_capacity() && core->tree.node(static_cast<int32_t>(old_nid)).alive)
+          core->tree.copy_matched_kv(static_cast<int32_t>(old_nid), std::min(old_c, ins_len), kv_synth.data());
         for (size_t k = 0; k < cidx.size(); ++k) {
           const auto& lg = granules[cidx[k]]; int32_t ge = cend[k];
           spans.push_back({lg.begin, ge, lg.kv_offset / pgs});
@@ -1064,7 +962,7 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         }
         std::vector<int32_t> tok_scratch;
         const int32_t* toks = cpu_i32(input_ids, tok_scratch);
-        auto ins = core->tree.insert(toks, kv_synth.data(), ins_len, ins_len, st.analysis_owner, spans);
+        auto ins = core->tree.insert(toks, kv_synth.data(), ins_len, ins_len, static_cast<int32_t>(old_owner), &spans);
         int32_t covered = core->tree.recovery_at(ins.node_id, ins.inserted_len).position;
 
         std::vector<int32_t> rel_kv, rel_slots;
@@ -1075,12 +973,14 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
           if (old_c <= lg.begin && ge <= ins.inserted_len) {
             removed[gi] = 1; ++adopted; last_adopted_end = ge;
             int32_t lb = std::max(lg.begin, covered);
-            if (lb < ge) {
+            if (lg.checkpoint_begin >= 0 && lb < ge) {
+              int32_t cb = std::max(lg.checkpoint_begin, (covered / gr) * gr);
+              core->tree.attach_entry(ins.node_id, {lg.state_slot, EntryKind::kCheckpoint, cb, lg.end, (lg.end - cb) / gr, 0});
+              covered = lg.end;
+            } else if (lg.state_slot >= 0 && lb < ge) {
               core->tree.attach_entry(ins.node_id, {lg.state_slot, EntryKind::kLog, lb, ge, -1, 0});
               covered = ge;
-            } else {
-              rel_slots.push_back(lg.state_slot);
-            }
+            } else if (lg.state_slot >= 0) rel_slots.push_back(lg.state_slot);
             if (int32_t kb = std::max(lg.begin, ins.previous_len); kb < ge)
               core->tree.add_cached_page_tokens(lg.kv_offset / pgs, ge - kb);
             else rel_kv.push_back(lg.kv_offset / pgs);
@@ -1098,12 +998,15 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
                                   : ins.node_id);
         auto new_rec = core->tree.recovery_at(new_node, ins.inserted_len);
         check(new_rec.position == ins.inserted_len, "Cannot recover newly cached handle");
+        auto new_kv_t = make_i32_tensor(ins.inserted_len);
+        if (ins.inserted_len > 0) core->tree.copy_matched_kv(new_node, ins.inserted_len, static_cast<int32_t*>(new_kv_t.data_ptr()));
 
         if (old_rslots_t.size(0) > 0) core->tree.pin_recovery(from_i32_tensor(old_rslots_t), true);
-        if (old_c > 0) core->tree.lock(st.prefix_node, true, old_c);
+        if (old_c > 0 && old_nid > 0 && old_nid < core->tree.num_nodes_capacity() && core->tree.node(static_cast<int32_t>(old_nid)).alive)
+          core->tree.lock(static_cast<int32_t>(old_nid), true, old_c);
         core->pending.erase(row);
 
-        std::vector<PendingGranule> rem;
+        std::vector<LiveGranule> rem;
         for (size_t i = 0; i < granules.size(); ++i) if (!removed[i]) rem.push_back(granules[i]);
         int32_t cc_src = -1, cc_gran = -1, cc_dst = -1;
         if (!finished && adopted > 0 && cl == last_adopted_end) {
@@ -1113,23 +1016,25 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
           core->protected_prefixes.erase(uid); core->sampled_queries.erase(uid);
           for (const auto& lg : rem) { rel_kv.push_back(lg.kv_offset / pgs); if (lg.state_slot >= 0) rel_slots.push_back(lg.state_slot); }
           rel_slots.push_back(st.work_slot);
-          st.active = false; st.pending_granules.clear();
+          st.active = st.is_decode_active = false; st.live_granules.clear(); st.input_ids_prefix.clear();
         } else {
           if (ins.inserted_len > 0) core->tree.lock(new_node, false, ins.inserted_len);
-          st.prefix_node = new_node; st.published_len = ins.inserted_len;
-          st.analysis_owner = new_owner;
-          st.pending_granules = std::move(rem); st.pending_granule_cursor = 0;
+          st.handle_node_id = new_node; st.handle_cached_len = ins.inserted_len;
+          st.cached_recovery_rev = -1; st.analysis_owner = new_owner;
+          st.protected_endpoints = prot; st.is_decode_active = can_decode;
+          st.live_granules = std::move(rem); st.live_granule_cursor = 0; st.compacted_end = 0;
+          for (const auto& lg : st.live_granules) if (lg.checkpoint_begin >= 0) st.compacted_end = std::max(st.compacted_end, lg.end);
+          if (can_decode) st.input_ids_prefix.assign(toks, toks + cl);
         }
+        std::vector<int32_t> nls, nlb, nle;
+        for (const auto& le : new_rec.logs) { nls.push_back(le.slot); nlb.push_back(le.begin); nle.push_back(le.end); }
         Result out;
         out.Set("inserted_len", static_cast<Int>(ins.inserted_len));
-        if (!finished) {
-          auto kv = make_i32_tensor(ins.inserted_len);
-          if (ins.inserted_len > 0)
-            core->tree.copy_matched_kv(new_node, ins.inserted_len, static_cast<int32_t*>(kv.data_ptr()));
-          out.Set("new_kv_indices", kv);
-          out.Set("new_node_id", static_cast<Int>(new_node));
-          out.Set("new_owner", static_cast<Int>(new_owner));
-        }
+        out.Set("new_node_id", static_cast<Int>(new_node)); out.Set("new_owner", static_cast<Int>(new_owner));
+        out.Set("new_kv_indices", new_kv_t); out.Set("new_base_ckpt", static_cast<Int>(new_rec.base_checkpoint_slot));
+        out.Set("new_conv_slot", static_cast<Int>(new_rec.conv_slot)); out.Set("new_conv_granule", static_cast<Int>(new_rec.conv_granule));
+        out.Set("new_log_slots", to_i32_tensor(nls)); out.Set("new_log_begins", to_i32_tensor(nlb));
+        out.Set("new_log_ends", to_i32_tensor(nle)); out.Set("new_prot_endpoints", to_i32_tensor(prot));
         out.Set("released_kv_frames", to_i32_tensor(rel_kv)); out.Set("released_slots", to_i32_tensor(rel_slots));
         out.Set("conv_copy_src", static_cast<Int>(cc_src)); out.Set("conv_copy_gran", static_cast<Int>(cc_gran));
         out.Set("conv_copy_dst", static_cast<Int>(cc_dst));
@@ -1139,9 +1044,9 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
   reg(r, "free_to_cached", [core](Int row_i, Int cl_i) -> Result {
     auto& st = core->req_states[static_cast<int32_t>(row_i)];
     int32_t cl = static_cast<int32_t>(cl_i), pgs = core->tree.page_size;
-    std::vector<PendingGranule> keep;
+    std::vector<LiveGranule> keep;
     std::vector<int32_t> rel_kv, rel_slots, clear_ranges;
-    for (const auto& lg : st.pending_granules) {
+    for (const auto& lg : st.live_granules) {
       if (lg.begin < cl) keep.push_back(lg);
       else {
         rel_kv.push_back(lg.kv_offset / pgs);
@@ -1149,7 +1054,11 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         clear_ranges.push_back(lg.begin); clear_ranges.push_back(lg.end);
       }
     }
-    st.pending_granules = std::move(keep); st.pending_granule_cursor = 0;
+    st.live_granules = std::move(keep); st.live_granule_cursor = 0;
+    if (st.compacted_end > cl) {
+      st.compacted_end = 0;
+      for (const auto& lg : st.live_granules) if (lg.checkpoint_begin >= 0) st.compacted_end = std::max(st.compacted_end, lg.end);
+    }
     Result out;
     out.Set("released_kv_frames", to_i32_tensor(rel_kv));
     out.Set("released_slots", to_i32_tensor(rel_slots));
@@ -1161,8 +1070,8 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
     core->tree.check_integrity();
     core->alloc->check_integrity();
     int32_t live_cnt = 0;
-    for (const auto& st : core->req_states) if (st.active) live_cnt += static_cast<int32_t>(st.pending_granules.size());
-    check(live_cnt == 0, "LogState cache has unpublished pages while idle.");
+    for (const auto& st : core->req_states) if (st.active) live_cnt += static_cast<int32_t>(st.live_granules.size());
+    check(live_cnt == 0, "LogState cache has request-owned pages while idle.");
     int64_t total_kv = 0;
     std::unordered_set<int32_t> exp_kv, exp_slots;
     if (core->dummy_kv_frame >= 0) exp_kv.insert(core->dummy_kv_frame);
@@ -1251,6 +1160,17 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
     return out;
   });
 
+  reg(r, "tree_insert_raw", [core](tvm::ffi::TensorView tokens, tvm::ffi::TensorView kv, const List& ef, Int cl) -> Int {
+    std::vector<int32_t> ts, ks;
+    auto ins = core->tree.insert(cpu_i32(tokens, ts), cpu_i32(kv, ks), static_cast<int32_t>(tokens.size(0)),
+                                 static_cast<int32_t>(cl), -1, nullptr);
+    for (size_t i = 0; i < ef.size(); i += 5) {
+      core->tree.attach_entry(ins.node_id, {static_cast<int32_t>(ef[i]), static_cast<EntryKind>(ef[i + 1]),
+                                            static_cast<int32_t>(ef[i + 2]), static_cast<int32_t>(ef[i + 3]),
+                                            static_cast<int32_t>(ef[i + 4]), 0});
+    }
+    return ins.node_id;
+  });
   reg(r, "tree_reset", [core]() { core->tree.reset(); core->reuse.reset(); });
   return r;
 }

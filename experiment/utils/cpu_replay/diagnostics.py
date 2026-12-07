@@ -109,5 +109,4 @@ class ReplayDiagnostics:
                 iteration=self.iteration, completed=len(scheduler.finished), total=len(scheduler.records),
                 pending=len(pending), running=len(scheduler.ar_manager.running_reqs),
                 head=head, active_operation=active_details,
-                virtual_time_s=None if scheduler.clock is None else scheduler.clock.now / 1e9,
             )), file=sys.stderr, flush=True)

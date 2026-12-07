@@ -16,6 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from datasets.parser import BlockPrompt, load_replay_history, replay_history_prefix
+from experiment.utils.agentic_sampler import sample_agentic_sessions
 from experiment.utils.metrics import print_cache_stats, save_json, summarize_requests
 from experiment.utils.serving_client import API_CHOICES, stream_token_ids
 
@@ -349,7 +350,8 @@ def run_cli(args: argparse.Namespace) -> int:
     packaged_source = _ROOT / "datasets" / source
     if not Path(source).expanduser().exists() and packaged_source.is_dir():
         source = packaged_source
-    replay = load_replay_history(source, session_limit=args.num_sessions, max_context=args.max_seq_len)
+    sampling = sample_agentic_sessions(source, count=args.num_sessions, max_context=args.max_seq_len)
+    replay = load_replay_history(source, max_context=args.max_seq_len, session_ids=sampling["session_ids"])
     requests = replay.requests
     sessions = _group_sessions(requests)
     if len(sessions) != args.num_sessions:
@@ -361,6 +363,7 @@ def run_cli(args: argparse.Namespace) -> int:
     manifest = {
         "dataset": args.dataset, "trace_file": replay.path.name,
         "session_ids": list(sessions), "num_sessions": args.num_sessions,
+        "session_sampling": sampling,
         "concurrency": args.concurrency, "max_in_flight_per_session": args.max_in_flight_per_session,
         "dispatch_policy": _DISPATCH_POLICY,
         "trace_timing": "recorded_only",

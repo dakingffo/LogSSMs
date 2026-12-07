@@ -52,20 +52,17 @@ class DecodeGraphCaptureBuffer:
 def _determine_cuda_graph_bs(
     cuda_graph_bs    : list[int] | None,
     cuda_graph_max_bs: int | None,
-    free_memory      : int,
+    max_running_req  : int,
 ) -> list[int]:
     if cuda_graph_bs is not None:
         return cuda_graph_bs
 
-    if cuda_graph_max_bs is None:
-        free_memory_gb = free_memory / (1024**3)
-        if free_memory_gb > 80:
-            cuda_graph_max_bs = 256
-        else:
-            cuda_graph_max_bs = 160
-
-    bs = [1, 2, 4] + list(range(8, cuda_graph_max_bs + 1, 8))
-    return [b for b in bs if b <= cuda_graph_max_bs]
+    max_bs = max_running_req if cuda_graph_max_bs is None else cuda_graph_max_bs
+    sizes = [bs for bs in (1, 2, 4) if bs <= max_bs]
+    sizes.extend(range(8, max_bs + 1, 8))
+    if cuda_graph_max_bs is None and sizes and sizes[-1] < max_bs:
+        sizes.append(max_bs)
+    return sizes
 
 
 def mem_GB(size: int) -> str:
@@ -86,7 +83,7 @@ class DecodeGraphRunner:
         linear_attn_backend: BaseLinearAttnBackend | None,
         cuda_graph_bs      : list[int] | None,
         cuda_graph_max_bs  : int | None,
-        free_memory        : int,
+        max_running_req    : int,
         max_seq_len        : int,
         vocab_size         : int,
         dummy_req          : Request,
@@ -94,7 +91,7 @@ class DecodeGraphRunner:
         cuda_graph_bs = _determine_cuda_graph_bs(
             cuda_graph_bs=cuda_graph_bs,
             cuda_graph_max_bs=cuda_graph_max_bs,
-            free_memory=free_memory,
+            max_running_req=max_running_req,
         )
         self.attn_backend = attn_backend
         self.linear_attn_backend = linear_attn_backend

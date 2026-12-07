@@ -6,7 +6,7 @@ import json
 import random
 import subprocess
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from itertools import chain, count, islice
@@ -411,14 +411,10 @@ def replay_history_prefix(record: dict, parent: dict) -> int:
     return shared + _common_token_prefix(suffix, output)
 
 
-def _load_agent_replay_records(
-    path: Path, session_limit: int | None, max_context: int | None,
-) -> list[dict]:
+def _iter_cc_replay_sessions(sessions: Iterator[dict], max_context: int | None) -> Iterator[list[dict]]:
     """Build token identities from session-local hashes without expanding stored prompts."""
-    records = []
     token_ids = count()
-    selected = 0
-    for session in _iter_jsonl(path):
+    for session in sessions:
         width = session["block_size"]
         if width != 64 or session["hash_id_scope"] != "local":
             raise ValueError("Expected 64-token, session-local block hashes")
@@ -473,13 +469,7 @@ def _load_agent_replay_records(
                     continuation.extend(range(base, base + min(width, length - len(continuation))))
                 record["generated_token_ids"] = continuation
 
-        for record in sorted(session_records, key=lambda record: record["t"]):
-            record["dispatch_index"] = len(records)
-            records.append(record)
-        selected += 1
-        if selected == session_limit:
-            break
-    return records
+        yield sorted(session_records, key=lambda record: record["t"])
 
 
 def _freeinference_requests(session: dict, harness=None) -> Iterator[tuple[dict, str | None]]:
@@ -494,76 +484,70 @@ def _freeinference_requests(session: dict, harness=None) -> Iterator[tuple[dict,
                     yield from _freeinference_requests(subagent, harness)
 
 
-def _load_freeinference_replay_records(
-    path: Path, session_limit: int | None, max_context: int | None,
-) -> list[dict]:
+def _iter_freeinference_replay_sessions(sessions: Iterator[dict], max_context: int | None) -> Iterator[list[dict]]:
     block_size = 16
-    records = []
     bases: dict[int, int] = {}
     # Give each trace block and synthetic output a disjoint positive int32 range
     # above Qwen3.5's EOS token (248046).
     next_token = 248047
-    with closing(_iter_jsonl(path)) as sessions:
-        for session in sessions:
-            requests = sorted(_freeinference_requests(session),
-                              key=lambda item: (item[0]["start_ms"], item[0]["step"]))
-            lengths = [
-                max(1, min(int((request.get("provider_tokens") or {}).get("completion") or 1), 1024))
-                for request, _ in requests
-            ]
-            if len(requests) < 2 or (max_context is not None and any(
-                len(request["block_ids"]) * block_size + length > max_context
-                for (request, _), length in zip(requests, lengths)
-            )):
-                continue
+    for session in sessions:
+        records = []
+        requests = sorted(_freeinference_requests(session),
+                          key=lambda item: (item[0]["start_ms"], item[0]["step"]))
+        lengths = [
+            max(1, min(int((request.get("provider_tokens") or {}).get("completion") or 1), 1024))
+            for request, _ in requests
+        ]
+        if len(requests) < 2 or (max_context is not None and any(
+            len(request["block_ids"]) * block_size + length > max_context
+            for (request, _), length in zip(requests, lengths)
+        )):
+            continue
 
-            tree_id = session["session_id"]
-            seen_blocks: dict[int, str] = {}
-            by_uid: dict[str, dict] = {}
-            for index, ((request, harness), out_len) in enumerate(zip(requests, lengths)):
-                block_ids = tuple(map(int, request["block_ids"]))
-                # A chained hash identifies the entire prefix through this block.
-                # Previously seen blocks therefore occupy a contiguous prefix.
-                lo, hi = 0, len(block_ids)
-                while lo < hi:
-                    mid = (lo + hi) // 2
-                    if block_ids[mid] in seen_blocks:
-                        lo = mid + 1
-                    else:
-                        hi = mid
-                parent = by_uid[seen_blocks[block_ids[lo - 1]]] if lo else None
-                if parent is not None and parent["tree_id"] != tree_id:
-                    raise ValueError(f"Cross-tree FreeInference parent in {tree_id!r}")
+        tree_id = session["session_id"]
+        seen_blocks: dict[int, str] = {}
+        by_uid: dict[str, dict] = {}
+        for index, ((request, harness), out_len) in enumerate(zip(requests, lengths)):
+            block_ids = tuple(map(int, request["block_ids"]))
+            # A chained hash identifies the entire prefix through this block.
+            # Previously seen blocks therefore occupy a contiguous prefix.
+            lo, hi = 0, len(block_ids)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if block_ids[mid] in seen_blocks:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            parent = by_uid[seen_blocks[block_ids[lo - 1]]] if lo else None
+            if parent is not None and parent["tree_id"] != tree_id:
+                raise ValueError(f"Cross-tree FreeInference parent in {tree_id!r}")
 
-                blocks = []
-                for block_id in block_ids:
-                    if block_id not in bases:
-                        bases[block_id] = next_token
-                        next_token += block_size
-                    blocks.append(bases[block_id])
-                output_end = next_token + out_len
-                if output_end > 2**31:
-                    raise ValueError("FreeInference token IDs exceed the int32 range")
-                uid = f"{tree_id}:{index}"
-                record = dict(
-                    uid=uid, tree_id=tree_id, harness=harness,
-                    depth=parent["depth"] + 1 if parent is not None else 0,
-                    t=max(0.0, (request["start_ms"] - session["start_ms"]) / 1000.0),
-                    prompt_token_ids=BlockPrompt(tuple(blocks), block_size=block_size),
-                    generated_token_ids=list(range(next_token, output_end)),
-                    output_cap=out_len, ignore_eos=True,
-                    parent=parent["uid"] if parent is not None else None,
-                    dispatch_index=len(records),
-                )
-                next_token = output_end
-                by_uid[uid] = record
-                seen_blocks.update(dict.fromkeys(block_ids, uid))
-                records.append(record)
-            if session_limit is not None:
-                session_limit -= 1
-                if session_limit == 0:
-                    break
-    return records
+            blocks = []
+            for block_id in block_ids:
+                if block_id not in bases:
+                    bases[block_id] = next_token
+                    next_token += block_size
+                blocks.append(bases[block_id])
+            output_end = next_token + out_len
+            if output_end > 2**31:
+                raise ValueError("FreeInference token IDs exceed the int32 range")
+            uid = f"{tree_id}:{index}"
+            record = dict(
+                uid=uid, tree_id=tree_id, harness=harness,
+                depth=parent["depth"] + 1 if parent is not None else 0,
+                t=max(0.0, (request["start_ms"] - session["start_ms"]) / 1000.0),
+                prompt_token_ids=BlockPrompt(tuple(blocks), block_size=block_size),
+                generated_token_ids=list(range(next_token, output_end)),
+                output_cap=out_len, ignore_eos=True,
+                parent=parent["uid"] if parent is not None else None,
+            )
+            if request.get("end_ms") is not None:
+                record["api_time"] = (request["end_ms"] - request["start_ms"]) / 1000.0
+            next_token = output_end
+            by_uid[uid] = record
+            seen_blocks.update(dict.fromkeys(block_ids, uid))
+            records.append(record)
+        yield records
 
 
 @dataclass(frozen=True)
@@ -576,10 +560,7 @@ class ReplayHistory:
             return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def load_replay_history(
-    source: str | Path, *, session_limit: int | None = None, max_context: int | None = None,
-) -> ReplayHistory:
-    """Read a token history or an agent trace into scheduler replay records."""
+def resolve_replay_history_path(source: str | Path) -> Path:
     path = resolve_dataset_path(source)
     if path.is_dir():
         freeinference = path / "2026-09-01.jsonl.zst"
@@ -589,15 +570,53 @@ def load_replay_history(
             path = path / "traces.jsonl"
         else:
             path = next(iter(sorted(path.glob("*.jsonl.zst"))), path / "traces.jsonl")
-    if path.name.endswith((".jsonl", ".jsonl.gz", ".jsonl.zst")):
+    return path
+
+
+_AGENT_TRACE_SUFFIXES = (".jsonl", ".jsonl.gz", ".jsonl.zst")
+
+
+def iter_agent_replay_sessions(
+    path: Path, *, max_context: int | None, session_ids: set[str] | None = None,
+) -> Iterator[list[dict]]:
+    if not path.name.endswith(_AGENT_TRACE_SUFFIXES):
+        raise ValueError("Agent session sampling requires a trace JSONL")
+    if max_context is not None and max_context < 1:
+        raise ValueError("Trace context limit must be positive")
+    freeinference = path.suffix == ".zst"
+    session_key = "session_id" if freeinference else "id"
+    loader = _iter_freeinference_replay_sessions if freeinference else _iter_cc_replay_sessions
+    with closing(_iter_jsonl(path)) as source:
+        selected = (row for row in source if session_ids is None or row[session_key] in session_ids)
+        yield from loader(selected, max_context)
+
+
+def load_replay_history(
+    source: str | Path, *, session_limit: int | None = None, max_context: int | None = None,
+    session_ids: Sequence[str] | None = None,
+) -> ReplayHistory:
+    """Read a token history or an agent trace into scheduler replay records."""
+    path = resolve_replay_history_path(source)
+    if path.name.endswith(_AGENT_TRACE_SUFFIXES):
         if session_limit is not None and session_limit < 1:
             raise ValueError("Trace session limit must be positive")
-        if max_context is not None and max_context < 1:
-            raise ValueError("Trace context limit must be positive")
-        loader = (_load_freeinference_replay_records if path.suffix == ".zst"
-                  else _load_agent_replay_records)
-        return ReplayHistory(path, loader(path, session_limit, max_context))
-    if session_limit is not None or max_context is not None:
+        requested = None if session_ids is None else set(session_ids)
+        if requested is not None and (not requested or len(requested) != len(session_ids)
+                                      or session_limit not in (None, len(requested))):
+            raise ValueError("Trace session IDs must be unique and match the session limit")
+        limit = session_limit if requested is None else len(requested)
+        groups = {}
+        with closing(iter_agent_replay_sessions(path, max_context=max_context, session_ids=requested)) as source:
+            for session in islice(source, limit):
+                groups[session[0]["tree_id"]] = session
+        if requested is not None and groups.keys() != requested:
+            raise ValueError(f"Selected sessions are missing or exceed the context limit: {sorted(requested - groups.keys())}")
+        order = groups if session_ids is None else session_ids
+        records = [record for sid in order for record in groups[sid]]
+        for index, record in enumerate(records):
+            record["dispatch_index"] = index
+        return ReplayHistory(path, records)
+    if session_limit is not None or max_context is not None or session_ids is not None:
         raise ValueError("Session selection requires Agent trace JSONL")
     with path.open(encoding="utf-8") as file:
         requests = sorted(json.load(file)["requests"], key=lambda record: record["dispatch_index"])

@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from logssms.cache.logstate.manager import LogStateConstruction, RestoreTask
+from logssms.cache.logstate.prefix_cache import LogStateEntry, LogStateKind
 
 
 def make_pool():
@@ -21,8 +22,8 @@ def test_restore_submits_independent_tasks(mode):
     construction = LogStateConstruction(pool)
     direct = RestoreTask(20, 10, (), 10, 2, 0)
     logs = (
-        (1, 0, 32),
-        (2, 0, 32),
+        LogStateEntry(1, LogStateKind.LOG, 64, 96),
+        LogStateEntry(2, LogStateKind.LOG, 96, 128),
     )
     replay = [RestoreTask(21 + i, None if i == 0 else 10, logs, 2, 1, 0) for i in range(5)]
     tasks = {
@@ -32,7 +33,7 @@ def test_restore_submits_independent_tasks(mode):
         "mixed": [replay[0], direct, *replay[1:]],
     }[mode]
     expected = [
-        (task.base_slot, logs, task.output_slot)
+        (task.base_slot, [(1, 0, 32), (2, 0, 32)], task.output_slot)
         for task in tasks
         if task.logs
     ]

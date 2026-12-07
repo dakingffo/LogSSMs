@@ -148,8 +148,7 @@ def parse_args(args: list[str]) -> ServerArgs:
         default=ServerArgs.cuda_graph_max_bs,
         help=(
             "Maximum request bucket for decode and mixed CUDA graphs. Also enables "
-            "piecewise prefill graphs. 0 disables all graphs; None selects sizes "
-            "based on GPU memory."
+            "piecewise prefill graphs. Defaults to --max-running-requests. Use 0 to disable all graphs."
         ),
     )
 

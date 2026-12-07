@@ -278,48 +278,6 @@ def test_marconi_replay_runs_dependencies_and_pressure_eviction(tmp_path):
     assert len(result["final_layout"]) > 0
 
 
-@pytest.mark.parametrize("mode", ["default", "online"])
-def test_agent_fork_hits_a_published_decode_granule_before_parent_finishes(tmp_path, monkeypatch, mode):
-    from experiment.utils.cpu_replay.scheduler import ReplayScheduler
-
-    case = make_case()
-    case.update(granularity=16, max_running_requests=4, cache_bytes_per_rank=800 * 1024**2, output_cap=64)
-    eos = case["eos_token_id"]
-    prompt = list(range(64))
-    output = [*range(64, 127), eos]
-    fork_prompt = prompt + output[:17] + [1000, 1001, 1002]
-    history = tmp_path / "fork.json"
-    history.write_text(json.dumps({"requests": [
-        dict(uid="parent", parent=None, tree_id="agent", depth=1, dispatch_index=0,
-             prompt_token_ids=prompt, generated_token_ids=output),
-        dict(uid="child", parent="parent", tree_id="agent", depth=2, dispatch_index=1,
-             prompt_token_ids=fork_prompt, generated_token_ids=[2000, eos]),
-    ]}))
-
-    original = ReplayScheduler.send_result
-    parent_events = {}
-
-    def fork_on_stream(self, replies):
-        original(self, replies)
-        if len(self.returned_tokens.get(0, ())) == 17 and "fork" not in parent_events:
-            assert 0 not in self.finished
-            parent_events["fork"] = self.iteration
-            self.ready.extend(self.children[0])
-            self.children[0].clear()
-        if 0 in self.finished and "finish" not in parent_events:
-            parent_events["finish"] = self.iteration
-
-    monkeypatch.setattr(ReplayScheduler, "send_result", fork_on_stream)
-    result = replay(case, history, mode, trace_mode="dependencies", tree_concurrency=1)
-    parent, child = result["requests_detail"]
-    assert parent["recoverable"] == 0
-    assert child["arrival_iteration"] == parent_events["fork"] + 1
-    assert child["admitted_iteration"] < parent_events["finish"]
-    assert child["recoverable"] == child["tree_match"] == 80
-    assert child["prefill_tokens"] == len(fork_prompt) - 80
-    assert result["forward_batches"]["mixed"] > 0
-
-
 def test_identical_live_decodes_share_published_granules_then_diverge(tmp_path):
     case = make_case()
     case.update(granularity=16, max_running_requests=4, cache_bytes_per_rank=800 * 1024**2, output_cap=64)

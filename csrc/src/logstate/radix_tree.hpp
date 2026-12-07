@@ -38,10 +38,10 @@ struct RadixNode {
   int64_t uuid = 0, timestamp = 0;
   bool alive = false, is_protected = false;
   std::shared_ptr<TokenKvBuf> buf;
-  int32_t buf_offset = 0, analysis_owner = -1, leaf_pos = -1, appended_from = -1;
+  int32_t buf_offset = 0, analysis_owner = -1, leaf_pos = -1;
 
   std::vector<KvFrameSpan> kv_spans;
-  std::vector<std::pair<int32_t, int32_t>> kv_frame_counts;
+  std::vector<std::pair<int32_t, int32_t>> kv_frame_counts;  // sorted by frame
   std::vector<StateEntry> entries;                           // sorted by end
   std::vector<int32_t> checkpoint_slots;                     // sorted by end
   std::vector<int32_t> children;
@@ -72,7 +72,6 @@ class LogRadixTree {
   std::function<int32_t(int32_t, int64_t)> analysis_factory;
   std::function<int64_t(int32_t)> chain_group_fn;
   std::function<bool(int32_t)> chain_unused_fn;
-  std::function<void(int32_t, int32_t, int32_t)> move_locked_endpoints;
 
   LogRadixTree(int32_t g_, int32_t ps_, int32_t ckpt_cnt_, AllocatorCore* alloc_)
       : granularity(g_), page_size(ps_), checkpoint_log_count(ckpt_cnt_), allocator(alloc_) {
@@ -140,11 +139,7 @@ class LogRadixTree {
   const std::vector<int32_t>& removed_nodes() const { return removed_nodes_; }
   const std::vector<int32_t>& dirty_kv_frames() const { return dirty_kv_frames_; }
   void clear_dirty() {
-    for (int32_t id : dirty_nodes_) {
-      if (id >= static_cast<int32_t>(dirty_node_flag_.size())) continue;
-      dirty_node_flag_[id] = 0;
-      nodes_[id].appended_from = -1;
-    }
+    for (int32_t id : dirty_nodes_) if (id < static_cast<int32_t>(dirty_node_flag_.size())) dirty_node_flag_[id] = 0;
     dirty_nodes_.clear(); removed_nodes_.clear();
   }
   void clear_dirty_kv_frames() {
@@ -188,52 +183,18 @@ class LogRadixTree {
     std::reverse(out.begin(), out.end());
   }
 
-  void copy_matched_kv(int32_t node_id, int32_t end, int32_t* out_kv, int32_t begin = 0) const {
-    for (int32_t cur = node_id; cur > 0 && end > begin; cur = nodes_[cur].parent) {
-      const auto& n = nodes_[cur];
-      int32_t last = std::min(end, n.depth);
-      int32_t first = std::max(begin, n.begin());
-      if (first < last) {
-        std::memcpy(out_kv + first - begin, n.kv_data() + first - n.begin(),
-                    static_cast<size_t>(last - first) * sizeof(int32_t));
-      }
-      end = std::min(end, n.begin());
+  void copy_matched_kv(int32_t node_id, int32_t matched_len, int32_t* out_kv) const {
+    if (matched_len <= 0) return;
+    std::vector<int32_t> path;
+    path_nodes(node_id, path);
+    int32_t written = 0;
+    for (int32_t nid : path) {
+      const auto& n = nodes_[nid];
+      int32_t take = std::min(n.length, matched_len - written);
+      if (take <= 0) break;
+      std::memcpy(out_kv + written, n.kv_data(), static_cast<size_t>(take) * sizeof(int32_t));
+      written += take;
     }
-  }
-
-  bool endpoint_is_locked(int32_t nid, int32_t pos) const {
-    const auto& refs = nodes_[nid].endpoint_refs;
-    auto it = std::lower_bound(refs.begin(), refs.end(), pos,
-                               [](const auto& item, int32_t p) { return item.first < p; });
-    return it != refs.end() && it->first == pos;
-  }
-
-  bool has_locked_endpoint_inside(int32_t nid, int32_t begin, int32_t end) const {
-    const auto& refs = nodes_[nid].endpoint_refs;
-    auto it = std::upper_bound(refs.begin(), refs.end(), begin,
-                               [](int32_t p, const auto& item) { return p < item.first; });
-    return it != refs.end() && it->first < end;
-  }
-
-  void advance_endpoint(int32_t old_node, int32_t begin, int32_t new_node, int32_t end) {
-    if (old_node != new_node) {
-      lock(new_node, false, end);
-      if (begin > 0) lock(old_node, true, begin);
-      return;
-    }
-    auto& refs = nodes_[new_node].endpoint_refs;
-    auto old = std::lower_bound(refs.begin(), refs.end(), begin,
-                                [](const auto& item, int32_t pos) { return item.first < pos; });
-    check(old != refs.end() && old->first == begin && old->second > 0, "Missing previous decode endpoint");
-    if (--old->second == 0) refs.erase(old);
-    auto next = std::lower_bound(refs.begin(), refs.end(), end,
-                                 [](const auto& item, int32_t pos) { return item.first < pos; });
-    if (next != refs.end() && next->first == end) ++next->second;
-    else refs.insert(next, {end, 1});
-    ++lock_revision;
-    mark_append_(new_node, begin);
-    refresh_entry_neighbors_(new_node, begin);
-    refresh_entry_neighbors_(new_node, end);
   }
 
   void touch_path(int32_t node_id, int32_t base_ckpt) {
@@ -323,7 +284,6 @@ class LogRadixTree {
     const bool was_locked = orig.is_locked();
     orig.ref_count = suffix_refs;
     update_size_class_(node_id, was_locked);
-    if (pref_ep_sum > 0 && move_locked_endpoints) move_locked_endpoints(node_id, prefix_id, split_depth);
 
     refresh_checkpoint_neighbors_(parent_id);
     refresh_checkpoint_neighbors_(prefix_id);
@@ -344,22 +304,12 @@ class LogRadixTree {
 
   InsertResult insert(const int32_t* tokens, const int32_t* kv_indices, int32_t total_len,
                       int32_t cache_len, int32_t analysis_owner,
-                      const std::vector<KvFrameSpan>& published_spans,
-                      int32_t start_node = 0, int32_t start = 0, int32_t kv_begin = 0) {
+                      const std::vector<KvFrameSpan>* explicit_spans = nullptr) {
     const int32_t usable = total_len / granularity * granularity;
     const int32_t inserted = (cache_len < 0) ? usable : cache_len;
     check(inserted >= 0 && inserted <= usable && inserted % granularity == 0, "Invalid insert length");
-    int32_t cur = start_node, matched = start;
+    int32_t cur = 0, matched = 0;
     const int64_t tic = now_ns();
-    if (cur > 0 && matched < nodes_[cur].depth) {
-      const auto& n = nodes_[cur];
-      const int32_t offset = matched - n.begin();
-      check(offset > 0 && matched <= inserted, "Invalid decode cursor");
-      const int32_t remaining = n.length - offset;
-      const int32_t equal = compare_tokens_(n.token_data() + offset, remaining, tokens + matched, usable - matched);
-      matched += equal / granularity * granularity;
-      if (equal < remaining) cur = split_at(cur, matched - n.begin());
-    }
     while (matched < usable) {
       int32_t child = find_child_(cur, tokens + matched);
       if (child < 0) break;
@@ -378,17 +328,25 @@ class LogRadixTree {
     else if (prev_len < inserted) {
       const int32_t delta = inserted - prev_len;
       std::vector<KvFrameSpan> suffix_spans;
-      int32_t covered = prev_len;
-      for (const auto& sp : published_spans) {
-        int32_t b = std::max(sp.begin, prev_len), e = std::min(sp.end, inserted);
-        if (b >= e) continue;
-        check(b == covered, "Noncontiguous published KV spans");
-        if (!suffix_spans.empty() && suffix_spans.back().frame == sp.frame && suffix_spans.back().end == b - prev_len)
-          suffix_spans.back().end = e - prev_len;
-        else suffix_spans.push_back({b - prev_len, e - prev_len, sp.frame});
-        covered = e;
+      if (explicit_spans && !explicit_spans->empty()) {
+        int32_t covered = prev_len;
+        for (const auto& sp : *explicit_spans) {
+          int32_t b = std::max(sp.begin, prev_len), e = std::min(sp.end, inserted);
+          if (b >= e) continue;
+          check(b == covered, "Noncontiguous explicit kv_frame_spans");
+          if (!suffix_spans.empty() && suffix_spans.back().frame == sp.frame && suffix_spans.back().end == b - prev_len)
+            suffix_spans.back().end = e - prev_len;
+          else suffix_spans.push_back({b - prev_len, e - prev_len, sp.frame});
+          covered = e;
+        }
+        check(covered == inserted, "Incomplete explicit kv_frame_spans");
+      } else {
+        for (int32_t i = prev_len; i < inserted; ++i) {
+          int32_t f = kv_indices[i] / page_size, rel = i - prev_len;
+          if (!suffix_spans.empty() && suffix_spans.back().frame == f) suffix_spans.back().end = rel + 1;
+          else suffix_spans.push_back({rel, rel + 1, f});
+        }
       }
-      check(covered == inserted, "Incomplete published KV spans");
 
       if (cur > 0 && nodes_[cur].is_leaf() && !nodes_[cur].is_protected) {
         auto& n = nodes_[cur];
@@ -408,30 +366,25 @@ class LogRadixTree {
           n.buf->kv.resize(old_len);
         }
         n.buf->tokens.insert(n.buf->tokens.end(), tokens + prev_len, tokens + inserted);
-        n.buf->kv.insert(n.buf->kv.end(), kv_indices + (prev_len - kv_begin), kv_indices + (inserted - kv_begin));
+        n.buf->kv.insert(n.buf->kv.end(), kv_indices + prev_len, kv_indices + inserted);
         n.length += delta; n.depth += delta;
         for (const auto& sp : suffix_spans) {
           if (!n.kv_spans.empty() && n.kv_spans.back().frame == sp.frame && n.kv_spans.back().end == old_len + sp.begin)
             n.kv_spans.back().end = old_len + sp.end;
           else n.kv_spans.push_back({old_len + sp.begin, old_len + sp.end, sp.frame});
-          if (granularity == page_size) {
-            n.kv_frame_counts.emplace_back(sp.frame, sp.end - sp.begin);
-            update_kv_frame_(sp.frame, 1, n.is_locked() ? 1 : 0);
-          } else if (add_kv_count_(n.kv_frame_counts, sp.frame, sp.end - sp.begin)) {
+          if (add_kv_count_(n.kv_frame_counts, sp.frame, sp.end - sp.begin)) {
             update_kv_frame_(sp.frame, 1, n.is_locked() ? 1 : 0);
           }
         }
         if (n.is_locked()) locked_size += delta; else evictable_size += delta;
-        refresh_entry_neighbors_(cur, prev_len);
-        n.timestamp = tic;
-        if (cur == start_node && prev_len == start) mark_append_(cur, start);
-        else mark_dirty_(cur);
+        refresh_checkpoint_neighbors_(cur);
+        mark_dirty_(cur);
       } else {
         const int32_t parent_id = cur, new_id = alloc_node_(now_ns());
         auto& nn = nodes_[new_id];
         nn.buf = std::make_shared<TokenKvBuf>();
         nn.buf->tokens.assign(tokens + prev_len, tokens + inserted);
-        nn.buf->kv.assign(kv_indices + (prev_len - kv_begin), kv_indices + (inserted - kv_begin));
+        nn.buf->kv.assign(kv_indices + prev_len, kv_indices + inserted);
         nn.length = delta; nn.parent = parent_id; nn.depth = nodes_[parent_id].depth + delta;
         nn.kv_spans = std::move(suffix_spans);
         for (const auto& sp : nn.kv_spans) add_kv_count_(nn.kv_frame_counts, sp.frame, sp.end - sp.begin);
@@ -466,7 +419,7 @@ class LogRadixTree {
     return {cur, prev_len, inserted};
   }
 
-  void attach_entry(int32_t leaf_id, StateEntry entry, int64_t checkpoint_ts = -1, bool suffix = false) {
+  void attach_entry(int32_t leaf_id, StateEntry entry, int64_t checkpoint_ts = -1) {
     check(entry.end <= nodes_[leaf_id].depth && entry.begin % granularity == 0 && entry.end % granularity == 0 && !has_slot(entry.slot),
           "Invalid attach_entry");
     if (entry.kind == EntryKind::kLog) check(entry.end - entry.begin == granularity, "Invalid Log entry length");
@@ -479,10 +432,7 @@ class LogRadixTree {
     check(entry.begin >= nodes_[owner].begin(), "Entry begin precedes owner");
     if (entry.kind == EntryKind::kCheckpoint) entry.checkpoint_ts = (checkpoint_ts < 0) ? now_ns() : checkpoint_ts;
     register_entry_(owner, entry);
-    if (suffix && owner == leaf_id && nodes_[owner].appended_from >= 0)
-      mark_append_(owner, entry.begin);
-    else
-      mark_dirty_(owner);
+    mark_dirty_(owner);
     ++revision;
   }
 
@@ -507,6 +457,13 @@ class LogRadixTree {
     throw std::runtime_error("Slot not found in owner entries");
   }
 
+  bool has_locked_endpoint_inside(int32_t nid, int32_t begin, int32_t end) const {
+    const auto& refs = nodes_[nid].endpoint_refs;
+    auto it = std::upper_bound(refs.begin(), refs.end(), begin,
+                               [](int32_t p, const auto& item) { return p < item.first; });
+    return it != refs.end() && it->first < end;
+  }
+
   void lock(int32_t node_id, bool unlock, int32_t position = -1) {
     ++lock_revision;
     int32_t cur = node_id;
@@ -522,10 +479,9 @@ class LogRadixTree {
       } else {
         if (had_endpoint) ++it->second; else eps.insert(it, {position, 1});
       }
-      if (had_endpoint != endpoint_is_locked(cur, position)) {
-        mark_dirty_(cur);
-        refresh_entry_neighbors_(cur, position);
-      }
+      auto chk = std::lower_bound(eps.begin(), eps.end(), position, [](const auto& a, int32_t p) { return a.first < p; });
+      const bool has_endpoint = chk != eps.end() && chk->first == position;
+      if (had_endpoint != has_endpoint) mark_dirty_(cur);
     }
     for (; cur > 0; cur = nodes_[cur].parent) {
       auto& n = nodes_[cur];
@@ -588,7 +544,7 @@ class LogRadixTree {
     const auto& se = slot_entry_[slot];
     if (se.kind != EntryKind::kCheckpoint) return -1;
     const auto& n = nodes_[slot_owner_[slot]];
-    if ((n.is_protected && se.end == n.depth) || endpoint_is_locked(slot_owner_[slot], se.end)) return -1;
+    if (n.is_protected && se.end == n.depth) return -1;
     auto it = std::lower_bound(n.entries.begin(), n.entries.end(), se.end, [](const StateEntry& e, int32_t v) { return e.end < v; });
     for (; it != n.entries.end() && it->end == se.end; ++it) {
       if (it->slot == slot) {
@@ -607,7 +563,6 @@ class LogRadixTree {
     check(left.kind == EntryKind::kCheckpoint && right.kind == EntryKind::kCheckpoint &&
               left.end == right.begin && owner == slot_owner(left_slot) &&
               !(nodes_[owner].is_protected && left.end == nodes_[owner].depth) &&
-              !endpoint_is_locked(owner, left.end) &&
               recovery_slot_ref(left_slot) == 0 && recovery_slot_ref(right_slot) == 0,
           "Invalid drop_checkpoint");
     const int64_t rts = right.checkpoint_ts;
@@ -779,14 +734,7 @@ class LogRadixTree {
   }
   void mark_dirty_(int32_t nid) {
     if (nid < 0) return;
-    nodes_[nid].appended_from = -1;
-    mark_node_(nid);
-  }
-  void mark_append_(int32_t nid, int32_t begin) {
-    if (!dirty_node_flag_[nid]) nodes_[nid].appended_from = begin;
-    mark_node_(nid);
-  }
-  void mark_node_(int32_t nid) {
+    if (nid >= static_cast<int32_t>(dirty_node_flag_.size())) dirty_node_flag_.resize(nid + 1, 0);
     if (!dirty_node_flag_[nid]) { dirty_node_flag_[nid] = 1; dirty_nodes_.push_back(nid); }
   }
   void ensure_slot_(int32_t s) {

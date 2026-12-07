@@ -1,13 +1,11 @@
 {
   "history": "datasets/cc-traces-weka-062126/traces.jsonl",
-  "tree_count": 16,
-  "tree_concurrency": 8,
+  "tree_count": 32,
+  "tree_concurrency": 16,
   "granularity": 16,
   "output_cap": 1024,
   "eos_token_id": 11,
-  "max_seq_len": 262144,
-  "clock_step_ms": 1.0,
-  "arrival_batch_size": 8,
+  "max_seq_len": 163840,
   "gpu_count": 2,
   "tp_size": 2,
   "state_cache_dtype": "auto",
@@ -29,5 +27,7 @@
     "linear_key_dim": 256,
     "linear_value_dim": 128,
     "conv_width": 4
-  }
+  },
+  "trace_mode": "trace_overlap",
+  "hit_half_life": 1024
 }

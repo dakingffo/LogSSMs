@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+from itertools import count
+from types import SimpleNamespace
 from collections import Counter
 import hashlib
 import json
@@ -12,13 +14,15 @@ from unittest.mock import patch
 
 import torch
 
+from logssms.cache.config import LogStateCacheConfig
 from logssms.distributed.info import DistributedInfo, tp_override
 from experiment.utils.cpu_replay.diagnostics import ReplayDiagnostics
-from experiment.utils.cpu_replay.scheduler import ReplayScheduler, VirtualClock, make_manager, numerical_boundaries
+from experiment.utils.cpu_replay.scheduler import ReplayScheduler, make_manager, numerical_boundaries
 from datasets.parser import load_replay_history, replay_history_prefix
 
 
-EXECUTION = "production-scheduler-v1"
+EXECUTION = "production-scheduler-v2"
+TRACE_MODES = ("eager", "dependencies", "trace_overlap")
 
 
 def frame_usage(manager):
@@ -116,21 +120,22 @@ def layout_snapshot(tree):
                 checkpoint_spans=dict(spans), log_run_spans=dict(runs))
 
 
-def replay(case, history, mode, batch_size=8, window=8192, half_life=1024, *, enable_hit_materialization=False,
+def replay(case, history, mode, batch_size=8, window=8192, half_life=LogStateCacheConfig.hit_half_life, *, enable_hit_materialization=False,
            block_size=128, bootstrap_multiplier=5,
            tree_concurrency=None, record_layout=True, record_state_usage=False,
-           trace_mode="eager", clock_step_ms=1., trace_sessions=None, trace_max_context=None,
+           trace_mode="eager", trace_sessions=None, trace_max_context=None,
            progress_every=0, heartbeat_seconds=0., timing_path=None):
     torch.set_num_threads(1)
-    if trace_mode not in ("eager", "virtual_clock"):
+    if trace_mode not in TRACE_MODES:
         raise ValueError(f"Unknown trace mode: {trace_mode}")
-    clock = VirtualClock(clock_step_ms) if trace_mode == "virtual_clock" else None
-    trace = load_replay_history(history, session_limit=trace_sessions, max_context=trace_max_context)
+    dependencies = trace_mode != "eager"
+    trace = load_replay_history(history, session_limit=trace_sessions, max_context=trace_max_context,
+                                session_ids=case.get("session_ids"))
     requests = trace.requests
     if not requests or mode not in ("default", "online", "marconi") or batch_size < 1:
         raise ValueError("Replay requires requests, a valid policy and positive arrival batch size")
     tree_count = len({record["tree_id"] for record in requests})
-    max_tree_concurrency = tree_count if clock else min(tree_count, case["max_running_requests"])
+    max_tree_concurrency = tree_count if dependencies else min(tree_count, case["max_running_requests"])
     if tree_concurrency is not None and not 1 <= tree_concurrency <= max_tree_concurrency:
         raise ValueError("Tree concurrency must fit the history and the server request limit")
     by_id = {r["uid"]: r for r in requests}
@@ -140,16 +145,17 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=1024, *, en
     eos_token_id = case["eos_token_id"]
     if output_cap < 1:
         raise ValueError("Replay requires a positive output cap")
+    positions = {r["uid"]: i for i, r in enumerate(requests)}
     totals = Counter()
     history_lengths = {}
     required_seq_len = 0
     for record in requests:
         if not record["prompt_token_ids"] or not record["generated_token_ids"]:
             raise ValueError(f"Empty recorded prompt or output: {record['uid']}")
-        if clock and ("t" not in record or not math.isfinite(record["t"]) or record["t"] < 0):
-            raise ValueError(f"Expected a non-negative arrival time in seconds: {record['uid']}")
         history_len = 0
         if record["parent"] is not None:
+            if positions.get(record["parent"], len(requests)) >= positions[record["uid"]]:
+                raise ValueError(f"Parent must precede child in the trace: {record['uid']}")
             parent = by_id[record["parent"]]
             if parent["tree_id"] != record["tree_id"]:
                 raise ValueError(f"Cross-tree parent: {record['uid']}")
@@ -157,7 +163,7 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=1024, *, en
             history_len = replay_history_prefix(record, parent)
             if history_len == parent_end:
                 totals["verified_parent_prefixes"] += 1
-            elif clock is None:
+            elif not dependencies:
                 raise ValueError(f"Broken parent token prefix: {record['uid']}")
         history_lengths[record["uid"]] = history_len
         output = record["generated_token_ids"]
@@ -173,8 +179,8 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=1024, *, en
         raise ValueError("The context limit must fit all prompts at their requested output cap")
     samples, batches = {}, []
     cycle = 0
-    time_override = (patch("logssms.cache.logstate.prefix_cache.time", clock)
-                     if clock is not None and mode != "marconi" else nullcontext())
+    logical_time = SimpleNamespace(monotonic_ns=count().__next__)
+    time_override = patch("logssms.cache.logstate.prefix_cache.time", logical_time)
     diagnostics = ReplayDiagnostics(heartbeat_seconds, timing_path) if heartbeat_seconds or timing_path else None
     with (time_override, numerical_boundaries(mode), tp_override(DistributedInfo(0, case["tp_size"])),
           diagnostics if diagnostics is not None else nullcontext()):
@@ -210,9 +216,9 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=1024, *, en
                     historical_cacheable_kv_gap=max(0, max(0, (parent_end - 1) // granularity * granularity) - matched),
                     prefill_tokens=len(record["prompt_token_ids"]) - hit,
                 )
-                if clock is not None:
-                    sample.update(trace_time_s=record["t"], arrival_time_s=scheduler.arrival_times[req.uid],
-                                  admission_time_s=clock.now / 1_000_000_000)
+                sample["arrival_iteration"] = scheduler.arrival_iterations[req.uid]
+                if "t" in record:
+                    sample["trace_time_s"] = record["t"]
                 assert sample["historical_kv_gap"] + sample["historical_state_gap"] == sample["historical_recompute"]
                 for key in ("historical_kv_gap", "historical_state_gap", "historical_cacheable_kv_gap"):
                     totals[key] += sample[key]
@@ -228,7 +234,8 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=1024, *, en
 
         scheduler = ReplayScheduler(
             manager, requests, case, batch_size, max_seq_len, observe_admissions,
-            tree_concurrency=tree_concurrency, clock=clock,
+            tree_concurrency=tree_concurrency, dependencies=dependencies,
+            trace_overlap=trace_mode == "trace_overlap",
         )
         if diagnostics is not None:
             diagnostics.attach(scheduler, manager)
@@ -238,8 +245,6 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=1024, *, en
 
             def record_event(event):
                 event.update(iteration=cycle, completed=len(scheduler.finished))
-                if clock is not None:
-                    event["time_s"] = clock.now / 1_000_000_000
                 original_event(event)
 
             evictor._record_lifecycle_event = record_event
@@ -265,7 +270,7 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=1024, *, en
         num_frames = _pool_num_frames(manager)
         next_progress = progress_every
         while (len(scheduler.finished) < len(requests) or data is not None
-               or scheduler._deferred_req_frees):
+               or scheduler._deferred_req_frees or scheduler.client_has_pending_completions):
             cycle += 1
             if diagnostics is not None:
                 diagnostics.iteration = cycle
@@ -277,6 +282,7 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=1024, *, en
                 admitted_before, completed_before = len(samples), len(scheduler.finished)
                 evictions_before = len(manager._profile_lifecycle_events)
             had_inflight = data is not None
+            scheduler.iteration = cycle
             data = scheduler.overlap_loop(data)
             min_free_frames = min(min_free_frames, _free_frames(manager))
             completed = len(scheduler.finished)
@@ -324,18 +330,12 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=1024, *, en
                     used_bytes_per_rank=(num_frames - free_now) * frame_bytes,
                     **snap,
                 ))
-                if clock is not None:
-                    batches[-1]["time_s"] = clock.now / 1_000_000_000
             if (data is None and not had_inflight and len(scheduler.finished) < len(requests)
                     and not scheduler.client_has_pending_completions):
-                if scheduler.advance_to_next_arrival():
-                    continue
                 raise RuntimeError(f"Production scheduler stalled at iteration {cycle}; "
                                    f"pending={len(scheduler.prefill_manager.pending_list)}, "
                                    f"running={len(scheduler.ar_manager.running_reqs)}, "
                                    f"free_frames={_free_frames(manager)}")
-            if clock is not None:
-                clock.now += clock.step
         if record_state_usage:
             sample_state_usage()
         manager.check_integrity()
@@ -370,15 +370,16 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=1024, *, en
             )
         return dict(
             execution=EXECUTION, trace_mode=trace_mode,
-            clock_step_ms=clock_step_ms if clock else None, trace_sessions=trace_sessions,
+            trace_sessions=trace_sessions, hit_half_life=half_life,
             trace_max_context=trace_max_context,
             scheduling_policy=scheduler.config.scheduling_policy,
             prefill_budget=scheduler.prefill_budget, mixed_prefill_tokens=scheduler.config.mixed_prefill_tokens,
-            arrival_batch_size=batch_size, overlap=True, numerical_values=False,
+            arrival_batch_size=None if dependencies else batch_size, overlap=True, numerical_values=False,
             mode=mode, hardware=case, trace_sha256=trace.sha256(),
             requests=len(requests), totals=dict(totals),
             tree_count=tree_count, tree_concurrency=tree_concurrency,
             peak_tree_concurrency=scheduler.peak_tree_concurrency,
+            peak_session_inflight=scheduler.peak_session_inflight if trace_mode == "trace_overlap" else None,
             granularity=granularity,
             request_hit_rate=mean(
                 sample["history_hit_tokens"] / sample["history_tokens"]
@@ -411,14 +412,13 @@ def main(*, extra_report=None):
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--mode", choices=("default", "online", "marconi"), required=True)
     parser.add_argument("--batch-size", type=int, default=8,
-                        help="Maximum new arrivals per production scheduler iteration")
+                        help="Maximum new arrivals per poll in eager mode")
     parser.add_argument("--min-sampling-len", type=int, default=8192)
-    parser.add_argument("--hit-half-life", type=int, default=1024)
+    parser.add_argument("--hit-half-life", type=int, default=LogStateCacheConfig.hit_half_life)
     parser.add_argument("--block-size", type=int, default=128)
     parser.add_argument("--bootstrap-multiplier", type=int, default=5)
     parser.add_argument("--tree-concurrency", type=int)
-    parser.add_argument("--trace-mode", choices=("eager", "virtual_clock"), default="eager")
-    parser.add_argument("--clock-step-ms", type=float, default=1.)
+    parser.add_argument("--trace-mode", choices=TRACE_MODES, default="eager")
     parser.add_argument("--trace-sessions", type=int, help="Read the first N eligible Agent trace sessions")
     parser.add_argument("--trace-max-context", type=int, help="Filter whole Agent sessions by peak input + output")
     parser.add_argument("--progress-every", type=int, default=0, help="Report progress every N completions")
@@ -442,7 +442,6 @@ def main(*, extra_report=None):
         args.hit_half_life,
         tree_concurrency=args.tree_concurrency,
         trace_mode=args.trace_mode,
-        clock_step_ms=args.clock_step_ms,
         trace_sessions=args.trace_sessions,
         trace_max_context=args.trace_max_context,
         progress_every=args.progress_every,

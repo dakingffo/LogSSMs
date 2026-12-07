@@ -14,7 +14,6 @@ from experiment.utils.cpu_replay.scheduler import make_manager
 
 ROOT = Path(__file__).resolve().parents[2]
 TRACE = ROOT / "datasets/freeinference/2026-09-01.jsonl.zst"
-CASE = ROOT / "experiment/ablation_online_analysis/case_freeinference.json"
 
 
 def test_freeinference_real_trace():
@@ -128,8 +127,14 @@ def test_block_prompt_width_compatibility():
 
 
 @pytest.mark.parametrize("mode", ["marconi", "default", "online"])
-def test_freeinference_manager_uses_fp32_state(mode):
-    case = json.loads(CASE.read_text())
-    manager = make_manager(case, mode, case["max_seq_len"], window=8192, half_life=1024)
+def test_replay_manager_uses_configured_fp32_state(mode):
+    case = dict(
+        gpu_count=2, tp_size=2, state_cache_dtype="float32",
+        cache_bytes_per_rank=512 * 1024**2, max_running_requests=2, granularity=16,
+        model=dict(name="Qwen3.5-4B", attention_layers=2, linear_layers=6,
+                   kv_heads=2, head_dim=128, linear_key_heads=2, linear_value_heads=4,
+                   linear_key_dim=128, linear_value_dim=128, conv_width=4),
+    )
+    manager = make_manager(case, mode, 512, window=8192, half_life=128)
     pool = manager.pool if mode == "marconi" else manager.logstate_pool
     assert pool.state_dtype == torch.float32
