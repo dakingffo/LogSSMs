@@ -6,6 +6,9 @@ import numpy as np
 import torch
 
 
+_DETOKENIZE_FIELDS = frozenset(("uid", "next_token", "finished", "return_token_ids", "cached_tokens"))
+
+
 def _serialize_any(value: Any) -> Any:
     if isinstance(value, dict):
         return {k: _serialize_any(v) for k, v in value.items()}
@@ -17,22 +20,59 @@ def _serialize_any(value: Any) -> Any:
         return serialize_type(value)
 
 
+def _serialize_object(obj: Any) -> dict:
+    serialized = {"__type__": obj.__class__.__name__}
+    for key, value in vars(obj).items():
+        serialized[key] = _serialize_any(value)
+    return serialized
+
+
+def _serialize_detokenize(msg: Any) -> dict:
+    attrs = vars(msg)
+    if (
+        attrs.keys() != _DETOKENIZE_FIELDS
+        or type(attrs["uid"]) is not int
+        or type(attrs["finished"]) is not bool
+        or type(attrs["return_token_ids"]) is not bool
+        or (attrs["cached_tokens"] is not None and type(attrs["cached_tokens"]) is not int)
+    ):
+        return _serialize_object(msg)
+
+    token = attrs["next_token"]
+    if type(token) is int:
+        return {"__type__": "DetokenizeMsg", **attrs}
+    return {"__type__": "DetokenizeMsg", **attrs, "next_token": _serialize_any(token)}
+
+
 def serialize_type(self) -> dict:
+    cls = type(self)
+    name = cls.__name__
+    if name == "DetokenizeMsg":
+        from .tokenizer import DetokenizeMsg
 
-    serialized = {}
+        if cls is DetokenizeMsg:
+            return _serialize_detokenize(self)
+    elif name in ("BatchBackendMsg", "BatchTokenizerMsg"):
+        from .backend import BatchBackendMsg
+        from .tokenizer import BatchTokenizerMsg, DetokenizeMsg
 
+        attrs = vars(self)
+        if (
+            (cls is BatchBackendMsg or cls is BatchTokenizerMsg)
+            and len(attrs) == 1
+            and type(data := attrs.get("data")) is list
+        ):
+            return {
+                "__type__": name,
+                "data": [
+                    _serialize_detokenize(msg) if type(msg) is DetokenizeMsg else _serialize_any(msg)
+                    for msg in data
+                ],
+            }
     if isinstance(self, torch.Tensor):
         assert self.dim() == 1, "we can only serialize 1D tensor for now"
-        serialized["__type__"] = "Tensor"
-        serialized["buffer"] = self.numpy().tobytes()
-        serialized["dtype"] = str(self.dtype)
-        return serialized
-
-
-    serialized["__type__"] = self.__class__.__name__
-    for k, v in self.__dict__.items():
-        serialized[k] = _serialize_any(v)
-    return serialized
+        return {"__type__": "Tensor", "buffer": self.numpy().tobytes(), "dtype": str(self.dtype)}
+    return _serialize_object(self)
 
 
 def _deserialize_any(cls_map: dict[str, Type], data: Any) -> Any:

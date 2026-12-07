@@ -306,27 +306,28 @@ class LogStateCacheManager(BaseCacheManager):
         needed = int(res["needed"])
         if needed == 0:
             return
-        dec_rows = rows if phase == "decode" else []
-        dec_conf = [r.confirmed_decode_prefix_len for r in reqs] if phase == "decode" else []
-        dec_can = [int(r.can_decode and r.extend_len == 1) for r in reqs] if phase == "decode" else []
-
-        while not res["ok"]:
-            ev = self._core["plan_and_apply_eviction"](needed, needed, 0, dec_rows, dec_conf, dec_can)
-            if not ev["ok"]:
-                raise LogStateCapacityError(
-                    f"Insufficient evictable LogState capacity: need={needed}, free={self._allocator.free_frames}."
-                )
-            self._execute_eviction_gpu_cmds(ev)
-            res = self._core["try_allocate_batch"](rows, dev_lens, max_lens, cached_lens, pt_width)
+        if not res["ok"]:
+            dec_rows = rows if phase == "decode" else []
+            dec_conf = [r.confirmed_decode_prefix_len for r in reqs] if phase == "decode" else []
+            dec_can = [int(r.can_decode and r.extend_len == 1) for r in reqs] if phase == "decode" else []
+            while not res["ok"]:
+                ev = self._core["plan_and_apply_eviction"](needed, needed, 0, dec_rows, dec_conf, dec_can)
+                if not ev["ok"]:
+                    raise LogStateCapacityError(
+                        f"Insufficient evictable LogState capacity: need={needed}, free={self._allocator.free_frames}."
+                    )
+                self._execute_eviction_gpu_cmds(ev)
+                res = self._core["try_allocate_batch"](rows, dev_lens, max_lens, cached_lens, pt_width)
 
         if pool.segmented_kv:
             pool.write_kv_descriptors(torch.from_dlpack(res["kv_pages"]), torch.from_dlpack(res["kv_payload"]))
         pool.write_descriptors_packed(*(torch.from_dlpack(res[k]) for k in ("slot_indices", "payload", "conv", "decay")))
         from logssms.kernel.metadata import write_cache_mapping
-        regions, ps = torch.from_dlpack(res["regions"]).tolist(), self.page_size
-        for reg in regions:
-            if (st := ds.get(reg[0])) is not None:
-                st[0], st[1] = reg[1], ((reg[1] // ps) + 1) * ps
+        regions, ps = torch.from_dlpack(res["regions"]), self.page_size
+        if ds:
+            for row, begin in regions[:, :2].tolist():
+                if (st := ds.get(row)) is not None:
+                    st[0], st[1] = begin, ((begin // ps) + 1) * ps
         write_cache_mapping(regions, self.page_table, self.state_table, ps)
 
     def prepare_batch(self, batch: Batch) -> None:

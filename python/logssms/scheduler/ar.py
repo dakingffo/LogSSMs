@@ -88,7 +88,7 @@ class ARManagerBase:
         output       : ForwardOutput
     ) -> tuple[list[DetokenizeMsg], list[Request]]:
         batch = forward_input.batch
-        next_tokens_cpu = output.next_tokens_cpu
+        next_tokens_list = output.next_tokens_cpu.tolist()
         reply: list[DetokenizeMsg] = []
         new_finished: set[Request] = set()
 
@@ -99,9 +99,8 @@ class ARManagerBase:
                     continue
                 if not is_prefill and req.uid not in self.running_reqs:
                     continue
-                next_token = next_tokens_cpu[i]
-                req.append_host(next_token.unsqueeze(0))
-                next_token = int(next_token.item())
+                next_token = next_tokens_list[i]
+                req.append_host_token(next_token)
                 if is_prefill:
                     req.complete_n(1)
 

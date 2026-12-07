@@ -1,11 +1,46 @@
 from __future__ import annotations
 
 import linecache
+from collections import deque
 from functools import cache
+from threading import local
 
 import torch
 import triton
 import triton.language as tl
+
+
+_cache_mapping_staging = local()
+_CACHE_MAPPING_STAGING_CAPACITY = 256
+
+
+def _stage_cache_mapping(regions: torch.Tensor, device: torch.device) -> torch.Tensor:
+    # Each host thread owns its buffers. Events protect reuse across CUDA streams.
+    if not hasattr(_cache_mapping_staging, "devices"):
+        _cache_mapping_staging.devices = {}
+    pending = _cache_mapping_staging.devices.get(device)
+    if pending is None:
+        pending = _cache_mapping_staging.devices[device] = deque()
+
+    host = None
+    if pending and pending[0][1].query():
+        host, event = pending.popleft()
+    elif len(pending) == _CACHE_MAPPING_STAGING_CAPACITY:
+        host, event = pending.popleft()
+        event.synchronize()
+    else:
+        event = torch.cuda.Event()
+    if host is None or len(host) < len(regions):
+        capacity = max(len(regions), 2 * len(host) if host is not None else 1)
+        with torch.inference_mode(False):
+            host = torch.empty((capacity, 5), dtype=torch.int32, device="cpu", pin_memory=True)
+
+    staging = host[:len(regions)]
+    staging.copy_(regions)
+    packet = staging.to(device, non_blocking=True)
+    event.record(torch.cuda.current_stream(device))
+    pending.append((host, event))
+    return packet
 
 
 @triton.jit
@@ -25,18 +60,26 @@ def _cache_mapping_kernel(
     tl.store(state_table + row * state_stride + begin + offset, state, mask=mask)
 
 
-def write_cache_mapping(regions, page_table, state_table, page_size):
-    if not regions:
+def write_cache_mapping(
+    regions: torch.Tensor | list[tuple[int, int, int, int, int]],
+    page_table: torch.Tensor,
+    state_table: torch.Tensor,
+    page_size: int,
+) -> None:
+    if len(regions) == 0:
         return
     if page_table.is_cuda:
-        host = torch.tensor(regions, dtype=torch.int32, pin_memory=True)
-        packet = host.to(page_table.device, non_blocking=True)
+        if not isinstance(regions, torch.Tensor):
+            regions = torch.tensor(regions, dtype=torch.int32, device="cpu")
+        packet = _stage_cache_mapping(regions, page_table.device)
         _cache_mapping_kernel[(len(regions),)](
             packet, page_table, state_table,
             page_stride=page_table.stride(0), state_stride=state_table.stride(0),
             BLOCK=triton.next_power_of_2(page_size),
         )
     else:
+        if isinstance(regions, torch.Tensor):
+            regions = regions.tolist()
         for row, begin, end, page, state in regions:
             page_table[row, begin:end] = torch.arange(page, page + end - begin, dtype=page_table.dtype)
             state_table[row, begin:end] = state

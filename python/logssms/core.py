@@ -58,11 +58,24 @@ class Request:
     aborted        : bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
-        assert self.input_ids.is_cpu
-        self.device_len = len(self.input_ids)
+        self.device_len = self._input_len
         if self.prefix_cached_len is None:
             self.prefix_cached_len = self.cached_len
         assert 0 <= self.cached_len < self.device_len <= self.max_device_len
+
+    def _get_input_ids(self) -> torch.Tensor:
+        view = self._input_ids_view
+        if view is None:
+            view = self._input_buf[:self._input_len]
+            self._input_ids_view = view
+        return view
+
+    def _set_input_ids(self, value: torch.Tensor) -> None:
+        assert value.is_cpu and value.ndim == 1
+        self._input_buf = value.contiguous()
+        self._input_np = self._input_buf.numpy()
+        self._input_len = len(value)
+        self._input_ids_view: torch.Tensor | None = self._input_buf
 
     def __lt__(self, other: Request) -> bool:
         return self.uid < other.uid
@@ -78,7 +91,7 @@ class Request:
     @property
     def confirmed_decode_prefix_len(self) -> int:
         """Prefix processed before the last host-visible sampled token."""
-        return min(self.cached_len, len(self.input_ids) - 1)
+        return min(self.cached_len, self._input_len - 1)
 
     def extend_device_n(self, n: int) -> None:
         self.device_len += min(n, self.max_device_len - self.device_len)
@@ -94,7 +107,32 @@ class Request:
         self.cached_len = self.device_len - 1
 
     def append_host(self, next_token: torch.Tensor) -> None:
-        self.input_ids = torch.cat([self.input_ids, next_token])
+        assert next_token.is_cpu and next_token.ndim == 1
+        end = self._input_len + len(next_token)
+        dtype = torch.promote_types(self._input_buf.dtype, next_token.dtype)
+        self._reserve_host(end, dtype)
+        self._input_buf[self._input_len:end].copy_(next_token)
+        self._input_len = end
+        self._input_ids_view = None
+
+    def append_host_token(self, token: int) -> None:
+        idx = self._input_len
+        end = idx + 1
+        if end > len(self._input_np):
+            self._reserve_host(end, self._input_buf.dtype)
+        self._input_np[idx] = token
+        self._input_len = end
+        self._input_ids_view = None
+
+    def _reserve_host(self, length: int, dtype: torch.dtype) -> None:
+        buf = self._input_buf
+        if length > len(buf) or dtype != buf.dtype:
+            capacity = max(length, 2 * len(buf), 64)
+            new_buf = torch.empty(capacity, dtype=dtype, device="cpu")
+            if self._input_len:
+                new_buf[:self._input_len].copy_(buf[:self._input_len])
+            self._input_buf = new_buf
+            self._input_np = new_buf.numpy()
 
     @property
     def can_decode(self) -> bool:
@@ -112,9 +150,16 @@ class ChunkedRequest(Request):
     def append_host(self, next_token: torch.Tensor) -> None:
         raise NotImplementedError("ChunkedRequest should not be sampled")
 
+    def append_host_token(self, token: int) -> None:
+        raise NotImplementedError("ChunkedRequest should not be sampled")
+
+
     @property
     def can_decode(self) -> bool:
         return False
+
+
+Request.input_ids = property(Request._get_input_ids, Request._set_input_ids)  # type: ignore[assignment]
 
 
 @dataclass

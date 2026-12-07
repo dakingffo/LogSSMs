@@ -10,6 +10,10 @@ import zmq.asyncio
 T = TypeVar("T")
 
 
+def _encode_message(obj: T, encoder: Callable[[T], dict]) -> bytes:
+    return msgpack.packb(encoder(obj), use_bin_type=True)
+
+
 class ZmqPushQueue(Generic[T]):
     def __init__(
         self,
@@ -26,7 +30,7 @@ class ZmqPushQueue(Generic[T]):
         self.socket.send(raw, copy=False)
 
     def put(self, obj: T):
-        event = msgpack.packb(self.encoder(obj), use_bin_type=True)
+        event = _encode_message(obj, self.encoder)
         self.socket.send(event, copy=False)
 
     def stop(self):
@@ -50,7 +54,7 @@ class ZmqAsyncPushQueue(ZmqPushQueue[T]):
         await self.socket.send(raw, copy=False)
 
     async def put(self, obj: T):
-        event = msgpack.packb(self.encoder(obj), use_bin_type=True)
+        event = _encode_message(obj, self.encoder)
         await self.socket.send(event, copy=False)
 
 
@@ -125,7 +129,7 @@ class ZmqPubQueue(Generic[T]):
         self.socket.send(raw, copy=False)
 
     def put(self, obj: T):
-        event = msgpack.packb(self.encoder(obj), use_bin_type=True)
+        event = _encode_message(obj, self.encoder)
         self.socket.send(event, copy=False)
 
     def stop(self):
