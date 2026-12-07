@@ -125,7 +125,7 @@ def test_pressure_checkpoint_batch_matches_single_work_slot(monkeypatch):
     assert parallel.allocator.release_retirement.call_args_list == serial.allocator.release_retirement.call_args_list
 
 
-@pytest.mark.parametrize(("frames", "expected"), [(96, 1), (512, 8)])
+@pytest.mark.parametrize(("frames", "expected"), [(96, 1), (512, 4)])
 def test_reserved_pressure_slots_integrity(frames, expected):
     manager = make_manager(frames=frames)
     assert len(manager._pressure_work_slots) == expected

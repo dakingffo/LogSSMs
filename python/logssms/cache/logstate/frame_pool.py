@@ -13,7 +13,7 @@ from logssms.utils.torch_utils import make_device_vectors, stage_cpu_to_device
 
 
 _DESCRIPTOR_RING_CAPACITY = 256
-_PRESSURE_WORK_SLOTS = 8
+_PRESSURE_WORK_SLOTS = 4
 
 
 def extra_pressure_work_slots(num_frames: int, dummy_frames: int, work_frames: int) -> int:
