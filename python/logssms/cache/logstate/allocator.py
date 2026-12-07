@@ -58,6 +58,9 @@ class LogStateAllocator:
     def free_frames(self) -> int:
         return int(self._core["free_frames"]())
 
+    def reserve_pressure_works(self, count: int) -> list[int]:
+        return torch.from_dlpack(self._core["reserve_pressure_works"](count)).tolist()
+
     @property
     def _free_decay_records(self) -> int:
         return int(self._core["free_decay_records"]())

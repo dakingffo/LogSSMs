@@ -179,7 +179,8 @@ class OnlineAnalysisScheduler {
   std::unordered_map<int64_t, std::vector<int32_t>> protected_prefixes;
   std::unordered_set<int64_t> sampled_queries;
 
-  int32_t dummy_kv_frame = -1, dummy_log_slot = -1, dummy_work_slot = -1, pressure_work_slot = -1;
+  int32_t dummy_kv_frame = -1, dummy_log_slot = -1, dummy_work_slot = -1;
+  std::vector<int32_t> pressure_work_slots;
   int64_t stat_eviction_rounds = 0, stat_pressure_dropped_checkpoints = 0;
   int64_t stat_pressure_pruned_checkpoints = 0, stat_evicted_kv_tokens = 0, stat_released_slots_eviction = 0;
 
@@ -279,6 +280,9 @@ Result make_allocator_ffi(Int num_frames, Int frame_bytes, Int payload_bytes,
   });
 
   reg(r, "free_frames", [alloc]() -> Int { return alloc->free_frames_count(); });
+  reg(r, "reserve_pressure_works", [alloc](Int count) {
+    return to_i32_tensor(alloc->reserve_pressure_works(static_cast<int32_t>(count)));
+  });
   reg(r, "free_decay_records", [alloc]() -> Int { return alloc->free_decay_records(); });
   reg(r, "set_reclaimable", [alloc](Int s, bool v) { alloc->set_reclaimable(static_cast<int32_t>(s), v); });
   reg(r, "required_frames", [alloc](Int kv, Int l, Int st, Int fd) -> Int {
@@ -376,8 +380,11 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
   reg(r, "clear_fixed_clock", [core]() { core->tree.clear_fixed_clock(); });
   reg(r, "set_reserved_dummies", [core](Int kv, Int ls, Int ws, Int pw) {
     core->dummy_kv_frame = static_cast<int32_t>(kv); core->dummy_log_slot = static_cast<int32_t>(ls);
-    core->dummy_work_slot = static_cast<int32_t>(ws); core->pressure_work_slot = static_cast<int32_t>(pw);
+    core->dummy_work_slot = static_cast<int32_t>(ws);
+    core->pressure_work_slots.clear();
+    if (pw >= 0) core->pressure_work_slots.push_back(static_cast<int32_t>(pw));
   });
+  reg(r, "set_reserved_pressure_works", [core](const List& slots) { core->pressure_work_slots = from_list(slots); });
   reg(r, "admission_capacity", [core]() -> Int { return core->admission_capacity(); });
   reg(r, "available_size", [core]() -> Int { return core->available_size(); });
   reg(r, "size_info", [core]() -> List { return List({core->tree.evictable_size, core->tree.locked_size}); });
@@ -1087,8 +1094,12 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
       if (c > 0) exp_kv.insert(f);
     }
     check(total_kv == core->tree.evictable_size + core->tree.locked_size, "Cached KV token accounting mismatch.");
-    for (int32_t s : {core->dummy_log_slot, core->dummy_work_slot, core->pressure_work_slot})
+    for (int32_t s : {core->dummy_log_slot, core->dummy_work_slot})
       if (s >= 0) exp_slots.insert(s);
+    for (int32_t s : core->pressure_work_slots) {
+      check(exp_slots.insert(s).second, "Duplicate reserved LogState slot");
+      check(core->alloc->slot(s).kind == SlotKind::kWork, "Reserved pressure slot must be a work slot");
+    }
     for (int32_t s : from_list(retiring_list)) exp_slots.insert(s);
     for (const auto& st : core->req_states) if (st.active && st.work_slot >= 0) exp_slots.insert(st.work_slot);
     for (int32_t nid = 1; nid < core->tree.num_nodes_capacity(); ++nid) {

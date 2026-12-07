@@ -9,10 +9,11 @@ import torch
 from logssms.cache.logstate.allocator import LogStateAllocator, RetiredResources
 from logssms.cache.logstate.layout import LogStateSlotLayout
 from logssms.kernel.linear_attention import SUPPORTED_LOG_STATE_KERNELS
-from logssms.utils.torch_utils import make_device_vectors
+from logssms.utils.torch_utils import make_device_vectors, stage_cpu_to_device
 
 
 _DESCRIPTOR_RING_CAPACITY = 256
+_PRESSURE_WORK_SLOTS = 8
 
 
 class MHALogStatePool:
@@ -52,9 +53,15 @@ class MHALogStatePool:
         self.frame_bytes, self.head_payload_bytes = frame_bytes, head_payload_bytes
         self._k_heads, self._head_dim, self._num_value_heads = num_kv_heads, head_dim, num_value_heads
 
-        self.storage = torch.empty((num_frames, frame_bytes), dtype=torch.uint8, device=device)
+        work_frames = allocator.payload_frames + allocator.conv_frames
+        free_after_dummies = num_frames - allocator.required_frames(1, 1, 2)
+        self._extra_pressure_slots = (_PRESSURE_WORK_SLOTS - 1
+                                      if free_after_dummies >= max(128, 32 * work_frames) else 0)
+        # Keep temporary construction outputs outside the cache's frame and descriptor budgets.
+        scratch_frames = self._extra_pressure_slots * work_frames
+        self.storage = torch.empty((num_frames + scratch_frames, frame_bytes), dtype=torch.uint8, device=device)
         self._device = self.storage.device
-        slots = allocator.descriptor_slots
+        slots = allocator.descriptor_slots + self._extra_pressure_slots
         self.payload_frame_table = torch.full((slots, allocator.descriptor_frames), -1, dtype=torch.int32, device=device)
         self.conv_frame_table = torch.full((slots, layout.num_granules, allocator.conv_frames), -1, dtype=torch.int32, device=device)
         self.decay_frame_table = torch.full((slots, 2 + allocator.decay_full_frames), -1, dtype=torch.int32, device=device)
@@ -136,8 +143,9 @@ class MHALogStatePool:
         self.kv_index_rows = (self.num_layers + self.kv_layers_per_index_row - 1) // self.kv_layers_per_index_row
 
     def write_kv_descriptors(self, pages: torch.Tensor, frames: torch.Tensor) -> None:
-        self.kv_frame_table.index_copy_(0, pages.to(device=self.device, dtype=torch.int64, non_blocking=True),
-                                        frames.to(self.device, non_blocking=True))
+        if pages.numel():
+            self.kv_frame_table.index_copy_(0, stage_cpu_to_device(pages, self.device, dtype=torch.int64),
+                                            stage_cpu_to_device(frames, self.device))
 
     def project_kv_indices(self, indices: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
         from logssms.kernel.metadata import project_kv_indices
@@ -273,11 +281,19 @@ class MHALogStatePool:
             for c in rec.conv:
                 frames.extend(c)
         if frames:
-            self.storage.index_fill_(0, torch.tensor(frames, dtype=torch.int64, device=self.device), 0)
+            indices, = make_device_vectors([frames], self.device, dtype=torch.int64)
+            self.storage.index_fill_(0, indices, 0)
 
     def _write_descriptors(self, slots: Sequence[int]) -> None:
         if slots:
             self.write_descriptors_packed(*self.allocator.pack_descriptors(list(slots)))
+
+    def reserve_pressure_works(self) -> list[int]:
+        if not self._extra_pressure_slots:
+            return []
+        slots = self.allocator.reserve_pressure_works(self._extra_pressure_slots)
+        self._write_descriptors(slots)
+        return slots
 
     def write_descriptors_packed(
         self, indices: torch.Tensor, payload: torch.Tensor, conv: torch.Tensor, decay: torch.Tensor,
@@ -353,21 +369,43 @@ class MHALogStatePool:
 
     def construct_checkpoints_batch(
         self, tasks: Sequence[tuple[int | None, Sequence[tuple[int, int, int]], tuple[int, ...], bool]],
-        work: int,
+        works: int | Sequence[int],
     ) -> None:
         if not tasks:
             return
+        if isinstance(works, int):
+            works = (works,)
+        assert works and len(works) == len(set(works))
 
         def construct() -> list[RetiredResources]:
             retired = []
-            for base, logs, slots, absorb in tasks:
-                self.kernels.restore(self, [(base, logs, work)])
-                if absorb:
-                    assert base is not None
-                    self.copy_states([work], [base])
-                    self.copy_conv_snapshot(slots[-1], 0, base)
-                else:
-                    retired.extend(self._write_materialized_groups([slots], [work]))
+            for start in range(0, len(tasks), len(works)):
+                chunk = tasks[start:start + len(works)]
+                chains, groups, materialized_works = [], [], []
+                absorb_works, absorb_bases, absorb_sources = [], [], []
+                for (base, logs, slots, absorb), work in zip(chunk, works):
+                    chains.append((base, logs, work))
+                    if absorb:
+                        assert base is not None
+                        absorb_works.append(work)
+                        absorb_bases.append(base)
+                        absorb_sources.append(slots[-1])
+                    else:
+                        groups.append(slots)
+                        materialized_works.append(work)
+                self.kernels.restore(self, chains)
+                if groups:
+                    retired.extend(self._write_materialized_groups(groups, materialized_works))
+                if absorb_works:
+                    self.copy_states(absorb_works, absorb_bases)
+                    if self.device.type == "cuda":
+                        zeros = [0] * len(absorb_works)
+                        self.kernels.copy_conv(self, *make_device_vectors(
+                            [absorb_sources, zeros, absorb_bases, zeros], self.device,
+                        ))
+                    else:
+                        for src, base in zip(absorb_sources, absorb_bases, strict=True):
+                            self.copy_conv_snapshot(src, 0, base)
             return retired
 
         if self._maint_stream is None:

@@ -112,9 +112,37 @@ class AllocatorCore {
   int32_t free_frames_count() const { return static_cast<int32_t>(free_frames_.size()); }
   int32_t free_decay_records() const { return free_decay_records_; }
   int32_t decay_count(int32_t f) const { return (f >= 0 && f < num_frames) ? decay_counts_[f] : 0; }
-  bool has_slot(int32_t s) const { return s >= 0 && s < static_cast<int32_t>(slots_.size()) && slots_[s].kind != SlotKind::kFree; }
-  const SlotRecord& slot(int32_t s) const { check(has_slot(s), "Unknown LogState slot"); return slots_[s]; }
-  SlotRecord& slot_mut(int32_t s) { check(has_slot(s), "Unknown LogState slot"); return slots_[s]; }
+  bool has_slot(int32_t s) const {
+    if (s >= descriptor_slots) return s - descriptor_slots < static_cast<int32_t>(pressure_works_.size());
+    return s >= 0 && s < static_cast<int32_t>(slots_.size()) && slots_[s].kind != SlotKind::kFree;
+  }
+  const SlotRecord& slot(int32_t s) const {
+    check(has_slot(s), "Unknown LogState slot");
+    return s >= descriptor_slots ? pressure_works_[s - descriptor_slots] : slots_[s];
+  }
+  SlotRecord& slot_mut(int32_t s) {
+    check(s < descriptor_slots && has_slot(s), "Unknown or reserved LogState slot");
+    return slots_[s];
+  }
+
+  std::vector<int32_t> reserve_pressure_works(int32_t count) {
+    check(count >= 0 && pressure_works_.empty(), "Invalid pressure work reservation");
+    std::vector<int32_t> ids;
+    ids.reserve(count);
+    pressure_works_.reserve(count);
+    int32_t frame = num_frames;
+    for (int32_t i = 0; i < count; ++i) {
+      ids.push_back(descriptor_slots + i);
+      auto& rec = pressure_works_.emplace_back();
+      rec.kind = SlotKind::kWork;
+      rec.conv_granules = 1;
+      rec.payload.resize(payload_frames);
+      rec.conv.resize(conv_frames);
+      for (auto& f : rec.payload) f = frame++;
+      for (auto& f : rec.conv) f = frame++;
+    }
+    return ids;
+  }
   int32_t num_slot_capacity() const { return static_cast<int32_t>(slots_.size()); }
   const std::vector<int32_t>& dirty_decay_frames() const { return dirty_decay_frames_; }
   void clear_dirty_decay_frames() {
@@ -450,6 +478,15 @@ class AllocatorCore {
     check(act_df == active_decay_frames_ && d_bits == d_rec && fd_chk == free_decay_records_,
           "Decay accounting mismatch");
     check(owned == num_frames, "Frame conservation violated");
+    int32_t work_frame = num_frames;
+    for (const auto& rec : pressure_works_) {
+      check(rec.kind == SlotKind::kWork && !rec.reclaimable && !rec.decay.valid() &&
+            rec.payload.size() == static_cast<size_t>(payload_frames) &&
+            rec.conv.size() == static_cast<size_t>(conv_frames) && rec.conv_granules == 1,
+            "Invalid pressure work slot");
+      for (int32_t f : rec.payload) check(f == work_frame++, "Invalid pressure work payload frame");
+      for (int32_t f : rec.conv) check(f == work_frame++, "Invalid pressure work conv frame");
+    }
   }
 
   std::vector<int32_t> allocated_kv_list() const {
@@ -466,9 +503,11 @@ class AllocatorCore {
   }
   std::vector<int32_t> allocated_slot_list() const {
     std::vector<int32_t> out;
-    out.reserve(allocated_slots_count_);
+    out.reserve(allocated_slots_count_ + pressure_works_.size());
     for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i)
       if (slots_[i].kind != SlotKind::kFree) out.push_back(i);
+    for (int32_t i = 0; i < static_cast<int32_t>(pressure_works_.size()); ++i)
+      out.push_back(descriptor_slots + i);
     return out;
   }
   std::vector<int32_t> reclaimable_slot_list() const {
@@ -491,7 +530,7 @@ class AllocatorCore {
   std::vector<int32_t> free_frames_, free_slot_ids_, decay_counts_, reclaimable_decay_counts_;
   std::vector<int32_t> open_decay_frames_, open_decay_pos_, dirty_decay_frames_;
   std::vector<uint8_t> is_kv_, dirty_decay_flag_;
-  std::vector<SlotRecord> slots_;
+  std::vector<SlotRecord> slots_, pressure_works_;
   std::vector<uint64_t> decay_masks_, reclaimable_decay_masks_;
   std::unordered_map<int64_t, RetiredResources> retired_;
 

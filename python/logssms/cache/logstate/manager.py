@@ -116,6 +116,7 @@ class LogStateCacheManager(BaseCacheManager):
         assert reserved is not None, "Not enough frames to reserve LogState dummy slots."
         self._dummy_kv_frame, self._dummy_log_slot = reserved[0][0], reserved[1][0]
         self._dummy_work_slot, self._pressure_work_slot = reserved[2]
+        self._pressure_work_slots = [self._pressure_work_slot, *pool.reserve_pressure_works()]
         self.page_table[-1].fill_(self._dummy_kv_frame * page_size)
         state_table[-1].fill_(self._dummy_log_slot)
         work_state_table[-1, 0] = self._dummy_work_slot
@@ -124,6 +125,8 @@ class LogStateCacheManager(BaseCacheManager):
         self._core["set_reserved_dummies"](
             self._dummy_kv_frame, self._dummy_log_slot, self._dummy_work_slot, self._pressure_work_slot,
         )
+        if len(self._pressure_work_slots) > 1:
+            self._core["set_reserved_pressure_works"](self._pressure_work_slots)
 
     def _sync_clock(self) -> None:
         t = _prefix_cache_mod.time
@@ -284,7 +287,7 @@ class LogStateCacheManager(BaseCacheManager):
             releases.extend(sources)
 
         if tasks:
-            pool.construct_checkpoints_batch(tasks, self._pressure_work_slot)
+            pool.construct_checkpoints_batch(tasks, self._pressure_work_slots)
         for row, begin, end in active_ranges:
             self.state_table[row, begin:end].fill_(-1)
         if attachments:
@@ -296,22 +299,28 @@ class LogStateCacheManager(BaseCacheManager):
         if not reqs:
             return
         ds = self._decode_state
-        if phase == "decode" and all(
-            (st := ds.get(r.table_idx)) is not None and r.device_len <= st[1] and r.max_device_len == st[4] and st[3] == 0
-            for r in reqs
-        ):
-            return
+        alloc_reqs = reqs
+        is_decode = phase == "decode"
+        if is_decode:
+            alloc_reqs = [
+                r for r in reqs
+                if (st := ds.get(r.table_idx)) is None or r.device_len > st[1] or r.max_device_len != st[4] or st[3] != 0
+            ]
+            if not alloc_reqs:
+                return
         self._sync_clock()
-        pool, rows = self.logstate_pool, [r.table_idx for r in reqs]
+        pool, rows = self.logstate_pool, [r.table_idx for r in alloc_reqs]
         if phase == "prefill":
             self._core["prepare_prefill_protections"](rows, [r.uid for r in reqs], [r.input_ids.contiguous() for r in reqs])
 
-        dev_lens, max_lens, cached_lens = [r.device_len for r in reqs], [r.max_device_len for r in reqs], [r.cached_len for r in reqs]
+        dev_lens = [r.device_len for r in alloc_reqs]
+        max_lens = [r.max_device_len for r in alloc_reqs]
+        cached_lens = [r.cached_len for r in alloc_reqs]
         pt_width = self.page_table.shape[1]
         res = self._core["try_allocate_batch"](rows, dev_lens, max_lens, cached_lens, pt_width)
         if fresh_works := torch.from_dlpack(res["fresh_work_slots"]).tolist():
             pool.zero_work_slots(fresh_works)
-        for r in reqs:
+        for r in alloc_reqs:
             if (st := ds.get(r.table_idx)) is not None:
                 st[3], st[4] = 0, r.max_device_len
 
@@ -319,9 +328,9 @@ class LogStateCacheManager(BaseCacheManager):
         if needed == 0:
             return
         if not res["ok"]:
-            dec_rows = rows if phase == "decode" else []
-            dec_conf = [r.confirmed_decode_prefix_len for r in reqs] if phase == "decode" else []
-            dec_can = [int(r.can_decode and r.extend_len == 1) for r in reqs] if phase == "decode" else []
+            dec_rows = [r.table_idx for r in reqs] if is_decode else []
+            dec_conf = [r.confirmed_decode_prefix_len for r in reqs] if is_decode else []
+            dec_can = [int(r.can_decode and r.extend_len == 1) for r in reqs] if is_decode else []
             while not res["ok"]:
                 ev = self._core["plan_and_apply_eviction"](needed, needed, 0, dec_rows, dec_conf, dec_can)
                 if not ev["ok"]:
