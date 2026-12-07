@@ -13,7 +13,6 @@ from experiment.agentic_cctraces import client as cctraces_client
 from experiment.agentic_freeinference import client as freeinference_client
 from experiment.utils import agentic_client
 from experiment.utils.agentic_client import BlockTokenMapper, run_point
-from experiment.utils.agentic_sampler import sample_agentic_sessions
 from experiment.utils.serving_client import TokenStream
 
 
@@ -28,9 +27,10 @@ def _cc_session(session_id, requests):
     return {"id": session_id, "block_size": 64, "hash_id_scope": "local", "requests": requests}
 
 
-def _free_request(step, blocks, out):
+def _free_request(step, blocks, out, *, start_ms=None, duration_ms=400):
+    start = 1000 + step * 500 if start_ms is None else start_ms
     return {
-        "step": step, "start_ms": 1000 + step * 500, "block_ids": blocks,
+        "step": step, "start_ms": start, "end_ms": start + duration_ms, "block_ids": blocks,
         "provider_tokens": {"completion": out},
     }
 
@@ -160,14 +160,18 @@ def test_cc_continuation_uses_actual_output_and_interior_branch(api, cc_trace, m
     assert stats["cache"]["admitted_hit_fraction"] == 1
 
 
-@pytest.mark.parametrize("limit", [None, 1, 2])
-def test_freeinference_causal_fanout_and_live_generated_prefix(free_trace, monkeypatch, limit):
+def test_freeinference_trace_overlap_fanout_and_live_generated_prefix(free_trace, monkeypatch):
     requests = load_replay_history(free_trace, session_limit=1, max_context=512).requests
     root, first, second, linear = requests
     assert all(record["parent"] == root["uid"] for record in (first, second, linear))
+    # Make all four children overlap in trace time (after root finishes at t=0.4s)
+    # so trace_overlap allows concurrent fanout while enforcing parent completion.
+    for idx, rec in enumerate((first, second, linear)):
+        rec["t"] = 0.5 + idx * 0.1
+        rec["api_time"] = 1.0
     # The parser assigns a block to its latest request. Add a true second
     # full-prefix sibling to exercise shared generated IDs on both branches.
-    extra = dict(linear, uid="free:4", dispatch_index=4)
+    extra = dict(linear, uid="free:4", dispatch_index=4, t=0.8, api_time=1.0)
     extra["prompt_token_ids"] = BlockPrompt(
         [*root["prompt_token_ids"].blocks, 1234567, 1234568], 16,
     )
@@ -186,14 +190,15 @@ def test_freeinference_causal_fanout_and_live_generated_prefix(free_trace, monke
         calls = _recording_stream(monkeypatch, delay=delay)
         stats, history = await run_point(
             "mock", "mock", [*requests, extra], api="logssms", mapper=BlockTokenMapper(1000),
-            concurrency=1, max_in_flight_per_session=limit, freeinference=True, save_token_ids=True,
+            concurrency=1, freeinference=True, save_token_ids=True,
         )
         return calls, stats, history
 
     calls, stats, history = asyncio.run(replay())
     assert [entry["expected_reusable_len"] for entry in history] == [0, 16, 32, 54, 54]
     assert [entry["trace_shared_len"] for entry in history] == [0, 16, 32, 48, 48]
-    assert stats["peak_inflight_per_session"] == (limit or 4)
+    assert stats["peak_inflight_per_session"] == 4
+    assert stats["dispatch_policy"] == "sliding_sessions_trace_overlap"
     assert stats["exact_continuations"] == 4
     assert stats["cache"]["cached_generated_prefix_tokens"] == 12
     for entry in history[1:]:
@@ -206,29 +211,56 @@ def test_freeinference_causal_fanout_and_live_generated_prefix(free_trace, monke
     assert history[-1]["prompt_token_ids"][54:] != history[-2]["prompt_token_ids"][54:]
 
 
-def test_agentic_sampler_prefers_deep_revisits_with_concurrent_branches(tmp_path):
-    trace = _write_jsonl(tmp_path / "sampling.jsonl", [
-        _cc_session("append", [
-            _cc_request(0, [1, 2], 16),
-            _cc_request(1, [1, 2, 3], 16),
+def test_trace_overlap_enforces_non_overlapping_barrier_and_allows_overlap(tmp_path, monkeypatch):
+    # req0: [0.0, 1.0), req1: [0.5, 1.5) (overlaps req0, independent parent=None),
+    # req2: [1.0, 2.0) (starts when req0 ends -> waits for req0, overlaps req1),
+    # req3: [2.0, 2.5) (starts after req0, req1, req2 end -> waits for all three).
+    trace = _write_jsonl(tmp_path / "overlap.jsonl", [
+        _cc_session("s", [
+            {"type": "request", "t": 0.0, "api_time": 1.0, "in": 64, "out": 2, "hash_ids": [1]},
+            {"type": "request", "t": 0.5, "api_time": 1.0, "in": 64, "out": 2, "hash_ids": [2]},
+            {"type": "request", "t": 1.0, "api_time": 1.0, "in": 64, "out": 2, "hash_ids": [3]},
+            {"type": "request", "t": 2.0, "api_time": 0.5, "in": 64, "out": 2, "hash_ids": [4]},
         ]),
-        _cc_session("branch", [
-            _cc_request(0, [1, 2, 3, 4], 16),
-            _cc_request(1, [1, 5], 16),
-            _cc_request(1.25, [1, 6], 16),
-        ]),
-        _cc_session("too_long", [_cc_request(0, list(range(9)), 16)]),
     ])
-    sample = sample_agentic_sessions(trace, count=1, max_context=512)
-    assert sample["eligible_sessions"] == 2
-    assert sample["session_ids"] == ["branch"]
-    session, = sample["sessions"]
-    assert session["deep_revisit_score"] == pytest.approx(2 * (1 - 64 / 272) / 3)
-    assert session["concurrent_branch_score"] == pytest.approx(2 / 3)
-    assert session["unique_prompt_tokens"] == 6 * 64
-    replay = load_replay_history(trace, max_context=512, session_ids=sample["session_ids"])
-    assert [row["uid"] for row in replay.requests] == ["branch:0", "branch:1", "branch:2"]
-    assert [row["dispatch_index"] for row in replay.requests] == [0, 1, 2]
+    requests = load_replay_history(trace, session_limit=1, max_context=512).requests
+
+    async def replay():
+        done = set()
+        started = set()
+        both_01 = asyncio.Event()
+        both_12 = asyncio.Event()
+
+        async def delay(uid):
+            started.add(uid)
+            if uid == "s:0":
+                await both_01.wait()
+            elif uid == "s:1":
+                both_01.set()
+                await both_12.wait()
+            elif uid == "s:2":
+                assert "s:0" in done
+                assert "s:1" not in done
+                both_12.set()
+            elif uid == "s:3":
+                assert done == {"s:0", "s:1", "s:2"}
+            done.add(uid)
+
+        _recording_stream(monkeypatch, delay=delay)
+        stats, history = await run_point(
+            "mock", "mock", requests, api="logssms", mapper=BlockTokenMapper(1000),
+            concurrency=1, request_timeout=2,
+        )
+        assert stats["peak_inflight_per_session"] == 2
+        assert len(history) == 4
+
+    asyncio.run(replay())
+
+    bad = [dict(requests[0], api_time=0.0)]
+    with pytest.raises(ValueError, match="positive api_time"):
+        asyncio.run(run_point(
+            "mock", "mock", bad, api="logssms", mapper=BlockTokenMapper(1000), concurrency=1,
+        ))
 
 
 def test_sliding_session_window_replaces_finished_session_immediately(tmp_path, monkeypatch):
@@ -285,11 +317,8 @@ def test_cli_defaults_and_output_schema(client, dataset, trace_fixture, save_ids
     assert defaults.dataset == dataset
     assert (defaults.concurrency, defaults.num_sessions, defaults.max_seq_len, defaults.output_cap) == (8, 16, 262144, 1024)
     assert client.parse_args([
-        "--prepare-only", "--vocab-size", "1000", "--concurrency", "16", "--serial-per-session",
+        "--prepare-only", "--vocab-size", "1000", "--concurrency", "16",
     ]).num_sessions == 32
-    assert client.parse_args([
-        "--prepare-only", "--vocab-size", "1000", "--serial-per-session",
-    ]).max_in_flight_per_session == 1
     trace = request.getfixturevalue(trace_fixture)
     _recording_stream(monkeypatch)
     args = [

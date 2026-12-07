@@ -457,6 +457,13 @@ class LogRadixTree {
     throw std::runtime_error("Slot not found in owner entries");
   }
 
+  bool has_locked_endpoint_at(int32_t nid, int32_t pos) const {
+    const auto& refs = nodes_[nid].endpoint_refs;
+    auto it = std::lower_bound(refs.begin(), refs.end(), pos,
+                               [](const auto& item, int32_t p) { return item.first < p; });
+    return it != refs.end() && it->first == pos;
+  }
+
   bool has_locked_endpoint_inside(int32_t nid, int32_t begin, int32_t end) const {
     const auto& refs = nodes_[nid].endpoint_refs;
     auto it = std::upper_bound(refs.begin(), refs.end(), begin,
@@ -481,7 +488,10 @@ class LogRadixTree {
       }
       auto chk = std::lower_bound(eps.begin(), eps.end(), position, [](const auto& a, int32_t p) { return a.first < p; });
       const bool has_endpoint = chk != eps.end() && chk->first == position;
-      if (had_endpoint != has_endpoint) mark_dirty_(cur);
+      if (had_endpoint != has_endpoint) {
+        refresh_checkpoint_neighbors_(cur);
+        mark_dirty_(cur);
+      }
     }
     for (; cur > 0; cur = nodes_[cur].parent) {
       auto& n = nodes_[cur];
@@ -496,13 +506,25 @@ class LogRadixTree {
     std::vector<int32_t> frames, slots;
     int32_t cur = node_id;
     if (position >= 0) while (cur > 0 && position <= nodes_[cur].begin()) cur = nodes_[cur].parent;
+    const int32_t ep_node = cur;
+    const int32_t ep_pos = (ep_node > 0 && position < 0) ? nodes_[ep_node].depth : position;
     for (; cur > 0; cur = nodes_[cur].parent) {
       const auto& n = nodes_[cur];
-      if (n.is_locked()) continue;
+      if (n.is_locked()) {
+        if (cur == ep_node && ep_pos > 0 && !has_locked_endpoint_at(cur, ep_pos)) {
+          for (const auto& e : n.entries) {
+            if (e.kind == EntryKind::kCheckpoint && e.end == ep_pos && is_evictable_slot(e.slot)) {
+              slots.push_back(e.slot);
+            }
+          }
+        }
+        continue;
+      }
       for (const auto& [f, _] : n.kv_frame_counts) if (locked_kv_refs_[f] == 0) frames.push_back(f);
       for (const auto& e : n.entries) {
         if (e.end <= (position < 0 ? n.depth : position) && is_evictable_slot(e.slot) &&
-            (e.kind == EntryKind::kLog || checkpoint_successor(e.slot) < 0)) slots.push_back(e.slot);
+            (e.kind == EntryKind::kLog || checkpoint_successor(e.slot) < 0 ||
+             (cur == ep_node && e.end == ep_pos))) slots.push_back(e.slot);
       }
     }
     std::sort(frames.begin(), frames.end()); frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
@@ -543,8 +565,9 @@ class LogRadixTree {
     if (!has_slot(slot)) return -1;
     const auto& se = slot_entry_[slot];
     if (se.kind != EntryKind::kCheckpoint) return -1;
-    const auto& n = nodes_[slot_owner_[slot]];
-    if (n.is_protected && se.end == n.depth) return -1;
+    const int32_t owner = slot_owner_[slot];
+    const auto& n = nodes_[owner];
+    if ((n.is_protected && se.end == n.depth) || has_locked_endpoint_at(owner, se.end)) return -1;
     auto it = std::lower_bound(n.entries.begin(), n.entries.end(), se.end, [](const StateEntry& e, int32_t v) { return e.end < v; });
     for (; it != n.entries.end() && it->end == se.end; ++it) {
       if (it->slot == slot) {

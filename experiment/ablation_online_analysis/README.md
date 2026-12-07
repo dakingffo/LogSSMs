@@ -10,10 +10,10 @@ bash scripts/ablation_online_analysis.sh
 The default Claude Code case uses Falcon-H1-3B's BF16 cache layout (`--state-cache-dtype auto`) at
 TP=2 on 2 × NVIDIA A800-SXM4-80GB (`memory_ratio=0.9`, 62.00 GiB of cache budget
 per rank), with 16-token LogState granularity and a hit half-life of 1024 admissions.
-MARCONI uses `block_size=128` and `bootstrap_multiplier=5`. It selects the first 32
-complete sessions in trace order whose requests all fit within 163,840 tokens including
-output, and replays them with up to 16 concurrent open sessions (`tree_count=32`,
-`tree_concurrency=16`, opening the next session as soon as an active session completes,
+MARCONI uses `block_size=128` and `bootstrap_multiplier=5`. It selects the first 16
+complete sessions in trace order whose requests all fit within 262,144 tokens including
+output, and replays them with up to 8 concurrent open sessions (`tree_count=16`,
+`tree_concurrency=8`, opening the next session as soon as an active session completes,
 including subagent requests, with an independent server limit of 64 running requests).
 
 The client replays the trace's within-session overlap. Each request waits for its
