@@ -257,28 +257,40 @@ class LogStateCacheManager(BaseCacheManager):
         pool = self.logstate_pool
         if retired := torch.from_dlpack(ev["retired_slots"]).tolist():
             pool.release_slots(retired)
-        if ev["has_materialization"]:
-            m = ev["mat_cmd"]
-            base, absorb = int(m["base"]), bool(m["absorb"])
+        if not ev["has_materialization"] and not ev["has_active"]:
+            return
+
+        tasks, attachments, active_ranges, releases = [], [], [], []
+
+        def add_task(cmd, slots, absorb):
+            base = int(cmd["base"])
+            logs = [(s, 0, length) for s, length in zip(
+                torch.from_dlpack(cmd["log_slots"]).tolist(),
+                torch.from_dlpack(cmd["log_lens"]).tolist(), strict=True,
+            )]
+            tasks.append((None if base < 0 else base, logs, slots, absorb))
+
+        for m in ev["mat_cmds"]:
             slots = tuple(torch.from_dlpack(m["slots"]).tolist())
-            logs = [(s, 0, l) for s, l in zip(torch.from_dlpack(m["log_slots"]).tolist(),
-                                              torch.from_dlpack(m["log_lens"]).tolist(), strict=True)]
-            pool.construct_checkpoint(None if base < 0 else base, logs, self._pressure_work_slot, slots, absorb=absorb)
-            self._core["finish_pressure_materialization"](
-                int(m["owner_nid"]), int(m["dest"]), int(m["begin"]), int(m["end"]), int(m["owner_ts"]),
-            )
-            pool.release_slots(slots if absorb else slots[:-1])
-        if ev["has_active"]:
-            a = ev["active_cmd"]
-            sources = tuple(torch.from_dlpack(a["sources"]).tolist())
-            log_slots = torch.from_dlpack(a["log_slots"]).tolist()
-            if log_slots:
-                base = int(a["base"])
-                logs = [(s, 0, l) for s, l in zip(log_slots, torch.from_dlpack(a["log_lens"]).tolist(), strict=True)]
-                pool.construct_checkpoint(None if base < 0 else base, logs, self._pressure_work_slot, (*sources, int(a["last_slot"])))
-                assert self.state_table is not None
-                self.state_table[int(a["table_idx"]), int(a["first_begin"]):int(a["last_end"])].fill_(-1)
-            pool.release_slots(sources)
+            absorb = bool(m["absorb"])
+            add_task(m, slots, absorb)
+            attachments.append((m["owner_nid"], m["dest"], m["begin"], m["end"], m["owner_ts"]))
+            releases.extend(slots if absorb else slots[:-1])
+        for a in ev["active_cmds"]:
+            sources = torch.from_dlpack(a["sources"]).tolist()
+            if a["log_slots"].shape[0]:
+                add_task(a, (*sources, int(a["last_slot"])), False)
+                active_ranges.append((a["table_idx"], a["first_begin"], a["last_end"]))
+            releases.extend(sources)
+
+        if tasks:
+            pool.construct_checkpoints_batch(tasks, self._pressure_work_slot)
+        for row, begin, end in active_ranges:
+            self.state_table[row, begin:end].fill_(-1)
+        if attachments:
+            self._core["finish_pressure_materializations"](attachments)
+        if releases:
+            pool.release_slots(releases)
 
     def allocate(self, reqs: list[Request], *, phase: str | None = None) -> None:
         if not reqs:

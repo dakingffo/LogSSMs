@@ -349,14 +349,26 @@ class MHALogStatePool:
         self, base: int | None, logs: Sequence[tuple[int, int, int]], work: int,
         slots: tuple[int, ...], *, absorb: bool = False,
     ) -> None:
+        self.construct_checkpoints_batch([(base, logs, slots, absorb)], work)
+
+    def construct_checkpoints_batch(
+        self, tasks: Sequence[tuple[int | None, Sequence[tuple[int, int, int]], tuple[int, ...], bool]],
+        work: int,
+    ) -> None:
+        if not tasks:
+            return
+
         def construct() -> list[RetiredResources]:
-            self.kernels.restore(self, [(base, logs, work)])
-            if absorb:
-                assert base is not None
-                self.copy_states([work], [base])
-                self.copy_conv_snapshot(slots[-1], 0, base)
-                return []
-            return self._write_materialized_groups([slots], [work])
+            retired = []
+            for base, logs, slots, absorb in tasks:
+                self.kernels.restore(self, [(base, logs, work)])
+                if absorb:
+                    assert base is not None
+                    self.copy_states([work], [base])
+                    self.copy_conv_snapshot(slots[-1], 0, base)
+                else:
+                    retired.extend(self._write_materialized_groups([slots], [work]))
+            return retired
 
         if self._maint_stream is None:
             retired = construct()

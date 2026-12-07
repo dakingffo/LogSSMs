@@ -73,8 +73,8 @@ struct EvictionPlanResult {
   std::vector<std::pair<int32_t, int32_t>> kv_releases;
   std::vector<int32_t> retired_slots;
   std::vector<std::pair<int32_t, int32_t>> checkpoint_drops;
-  std::vector<int32_t> materialization;
-  std::optional<ActiveCompactionAction> active_action;
+  std::vector<std::vector<int32_t>> materializations;
+  std::vector<ActiveCompactionAction> active_actions;
 };
 
 class EvictionPlannerCore {
@@ -296,27 +296,30 @@ class EvictionPlannerCore {
     auto mark_sim_ckpt = [&](int32_t s) { sim_dirty_ckpts_.push_back(s); push_ckpt_(s); };
     auto mark_sim_mat = [&](int32_t mid) { sim_dirty_mats_.push_back(mid); push_mat_(mid); };
 
-    auto release_sim_slot = [&](int32_t s) {
-      sim_slot_released_gen_[s] = sim_gen_;
-      res.retired_slots.push_back(s);
-      const auto& sr = alloc.slot(s);
-      free_f += sr.frame_count();
-      if (sr.decay.valid()) {
-        int32_t df = sr.decay.frame;
-        if (inc_decay_released_(df) == alloc.decay_count(df)) {
-          ++free_f;
-          free_d -= alloc.decay_records_per_frame - 1;
-        } else {
-          ++free_d;
-        }
-        for (int32_t u : decay_users_[df]) {
-          for (int32_t mid : node_mat_ids_[u]) mark_sim_mat(mid);
-          mark_sim_leaf(u);
-        }
+    auto release_sim_decay = [&](int32_t df) {
+      if (inc_decay_released_(df) == alloc.decay_count(df)) {
+        ++free_f;
+        free_d -= alloc.decay_records_per_frame - 1;
+      } else {
+        ++free_d;
+      }
+      for (int32_t u : decay_users_[df]) {
+        for (int32_t mid : node_mat_ids_[u]) mark_sim_mat(mid);
+        mark_sim_leaf(u);
       }
     };
+    auto release_sim_slot = [&](int32_t s) {
+      sim_slot_released_gen_[s] = sim_gen_;
+      const auto& sr = alloc.slot(s);
+      free_f += sr.frame_count();
+      if (sr.decay.valid()) release_sim_decay(sr.decay.frame);
+    };
+
+    std::unordered_set<int32_t> sim_used_active_rows;
 
     auto valid_active = [&](const ActiveCompactionAction& a) {
+      if (sim_used_active_rows.contains(a.table_idx) ||
+          (a.base_slot >= 0 && is_slot_released_(a.base_slot))) return false;
       for (int32_t ts : a.tree_sources) {
         if (is_slot_released_(ts)) return false;
       }
@@ -328,7 +331,16 @@ class EvictionPlannerCore {
       best_active.reset();
       for (int32_t i = 0; i < static_cast<int32_t>(active_cands.size()); ++i) {
         if (!valid_active(active_cands[i])) continue;
-        double sc = active_cands[i].score();
+        const auto& act = active_cands[i];
+        double sc = act.score();
+        if (!res.materializations.empty() || !res.active_actions.empty()) {
+          // Another conversion can make this row the last user of a decay frame.
+          int32_t credit = act.base_frames;
+          for (const auto& [df, count] : act.decay_counts) {
+            if (get_decay_released_(df) + count == alloc.decay_count(df)) ++credit;
+          }
+          sc = act.cost / static_cast<double>(credit);
+        }
         Cand c{0.0, sc, std::numeric_limits<int64_t>::max(), 3, 0, 0, 0, i, 0, sc};
         if (!best_active || *best_active > c) best_active = c;
       }
@@ -375,11 +387,42 @@ class EvictionPlannerCore {
       }
 
       if (conversion && (!merge || !(*conversion > *merge))) {
-        if (conversion->kind == 3) res.active_action = active_cands[conversion->id];
-        else res.materialization = pressure_mats_[conversion->id].row;
+        if (conversion->kind == 3) {
+          const auto& act = active_cands[conversion->id];
+          res.active_actions.push_back(act);
+          sim_used_active_rows.insert(act.table_idx);
+          if (act.base_slot >= 0) sim_slot_protected_gen_[act.base_slot] = sim_gen_;
+          for (int32_t s : act.tree_sources) sim_slot_protected_gen_[s] = sim_gen_;
+          free_f += act.base_frames;
+          for (const auto& [df, count] : act.decay_counts) {
+            for (int32_t i = 0; i < count; ++i) release_sim_decay(df);
+          }
+        } else {
+          int32_t mid = conversion->id;
+          const auto& pm = pressure_mats_[mid];
+          mat_heap_.pop();
+          sim_dirty_mats_.push_back(mid);
+          res.materializations.push_back(pm.row);
+          sim_node_converted_gen_[pm.owner_node] = sim_gen_;
+          if (pm.base_slot >= 0) sim_slot_protected_gen_[pm.base_slot] = sim_gen_;
+          for (size_t j = 2; j < pm.log_start; ++j) {
+            sim_slot_protected_gen_[-pm.row[j] - 2] = sim_gen_;
+          }
+          if (pm.absorb) {
+            // The slot survives, but its old checkpoint is no longer readable.
+            sim_slot_released_gen_[pm.base_slot] = sim_gen_;
+          } else {
+            free_f -= alloc.payload_frames + alloc.conv_frames;
+          }
+          for (size_t j = pm.log_start; j < pm.row.size(); ++j) release_sim_slot(pm.row[j]);
+        }
         res.ok = true;
-        break;
+        if (fits()) break;
+        best_active.reset();
+        continue;
       }
+      // Attach conversions and reconsider the new checkpoints before dropping state.
+      if (!res.materializations.empty() || !res.active_actions.empty()) break;
       if (selected_kind < 0) break;
 
       if (selected_kind == 0) {
@@ -417,6 +460,7 @@ class EvictionPlannerCore {
               if (r >= 0) set_ckpt_prev_(r, -1);
               sim_dirty_ckpts_.push_back(e.slot);
             }
+            res.retired_slots.push_back(e.slot);
             release_sim_slot(e.slot);
           }
         }
@@ -431,6 +475,7 @@ class EvictionPlannerCore {
         res.checkpoint_drops.emplace_back(left, right);
         set_slot_begin_(right, get_slot_begin_(left));
         set_ckpt_succ_(left, right);
+        res.retired_slots.push_back(left);
         release_sim_slot(left);
         int32_t prev = get_ckpt_prev_(left);
         if (prev >= 0) {
@@ -517,6 +562,7 @@ class EvictionPlannerCore {
   // Generation-stamped simulation overlay
   int64_t sim_gen_ = 0;
   std::vector<int64_t> sim_slot_released_gen_, sim_decay_gen_, sim_kv_gen_, sim_node_gen_;
+  std::vector<int64_t> sim_slot_protected_gen_, sim_node_converted_gen_;
   std::vector<int64_t> sim_succ_gen_, sim_prev_gen_, sim_begin_gen_;
   std::vector<int32_t> sim_decay_released_, sim_kv_released_, sim_children_left_;
   std::vector<int32_t> sim_ckpt_succ_, sim_ckpt_prev_, sim_slot_begin_;
@@ -639,12 +685,13 @@ class EvictionPlannerCore {
   EvalMat eval_pressure_mat_(int32_t mid) {
     if (mid < 0 || mid >= static_cast<int32_t>(mat_alive_.size()) || !mat_alive_[mid]) return {};
     const auto& pm = pressure_mats_[mid];
-    if (pm.row.empty()) return {};
+    if (pm.row.empty() || sim_node_converted_gen_[pm.owner_node] == sim_gen_) return {};
     if ((pm.base_slot >= 0 && is_slot_released_(pm.base_slot)) || is_slot_released_(pm.row.back())) return {};
     for (size_t j = 2; j < pm.log_start; ++j) {
       if (is_slot_released_(-pm.row[j] - 2)) return {};
     }
-    if (pm.absorb && node_blocked_[tree.slot_owner(pm.base_slot)]) return {};
+    if (pm.absorb && (sim_slot_protected_gen_[pm.base_slot] == sim_gen_ ||
+                      node_blocked_[tree.slot_owner(pm.base_slot)])) return {};
     const int32_t nid = pm.owner_node;
     const auto& density = reuse.density_for_node(tree, nid);
     const int32_t begin = slot_begin_[pm.row[pm.log_start]];
@@ -661,7 +708,7 @@ class EvictionPlannerCore {
     tmp_records_.clear();
     for (size_t j = pm.log_start; j < pm.row.size(); ++j) {
       int32_t s = pm.row[j];
-      if (is_slot_released_(s) || tree.recovery_slot_ref(s) > 0) return {};
+      if (is_slot_released_(s) || sim_slot_protected_gen_[s] == sim_gen_ || tree.recovery_slot_ref(s) > 0) return {};
       const auto& sr = alloc.slot(s);
       credit += sr.frame_count();
       if (sr.decay.valid()) add_pair_count_(tmp_records_, sr.decay.frame);
@@ -762,6 +809,7 @@ class EvictionPlannerCore {
       node_ckpt_slots_.resize(cap_nodes);
       node_mat_ids_.resize(cap_nodes);
       leaf_ver_.resize(cap_nodes, 0);
+      sim_node_converted_gen_.resize(cap_nodes, 0);
       sim_node_gen_.resize(cap_nodes, 0);
       sim_node_alive_.resize(cap_nodes, 0);
       sim_children_left_.resize(cap_nodes, 0);
@@ -774,6 +822,7 @@ class EvictionPlannerCore {
       slot_begin_.resize(cap_slots, 0);
       slot_end_.resize(cap_slots, 0);
       ckpt_ver_.resize(cap_slots, 0);
+      sim_slot_protected_gen_.resize(cap_slots, 0);
       sim_slot_released_gen_.resize(cap_slots, 0);
       sim_succ_gen_.resize(cap_slots, 0);
       sim_ckpt_succ_.resize(cap_slots, -1);

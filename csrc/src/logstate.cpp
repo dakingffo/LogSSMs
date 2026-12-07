@@ -650,9 +650,9 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         core->stat_released_slots_eviction += static_cast<int64_t>(plan.retired_slots.size());
 
         out.Set("retired_slots", to_i32_tensor(plan.retired_slots));
-        out.Set("has_materialization", !plan.materialization.empty());
-        if (!plan.materialization.empty()) {
-          const auto& row = plan.materialization;
+        out.Set("has_materialization", !plan.materializations.empty());
+        tvm::ffi::Array<Result> mat_cmds, active_cmds;
+        for (const auto& row : plan.materializations) {
           int32_t base = row[0]; bool absorb = (row[1] < 0);
           size_t fs = 2; while (fs < row.size() && row[fs] < 0) ++fs;
           std::vector<int32_t> ls, ll, slots;
@@ -677,11 +677,10 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
           mcmd.Set("end", static_cast<Int>(le));
           mcmd.Set("slots", to_i32_tensor(slots)); mcmd.Set("log_slots", to_i32_tensor(ls));
           mcmd.Set("log_lens", to_i32_tensor(ll));
-          out.Set("mat_cmd", mcmd);
+          mat_cmds.push_back(mcmd);
         }
-        out.Set("has_active", plan.active_action.has_value());
-        if (plan.active_action.has_value()) {
-          const auto& act = *plan.active_action;
+        out.Set("has_active", !plan.active_actions.empty());
+        for (const auto& act : plan.active_actions) {
           auto& st = core->req_states[act.table_idx]; auto& lgs = st.live_granules;
           std::vector<int32_t> sources, ls, ll;
           for (size_t i = 0; i + 1 < act.indices.size(); ++i) {
@@ -698,15 +697,22 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
           acmd.Set("first_begin", static_cast<Int>(fb)); acmd.Set("last_end", static_cast<Int>(le));
           acmd.Set("sources", to_i32_tensor(sources)); acmd.Set("last_slot", static_cast<Int>(last_s));
           acmd.Set("log_slots", to_i32_tensor(ls)); acmd.Set("log_lens", to_i32_tensor(ll));
-          out.Set("active_cmd", acmd);
+          active_cmds.push_back(acmd);
         }
+        out.Set("mat_cmds", mat_cmds);
+        out.Set("active_cmds", active_cmds);
         return out;
       });
 
-  reg(r, "finish_pressure_materialization", [core](Int onid, Int dest, Int b, Int e, Int ots) {
+  auto finish_pressure_materialization = [core](Int onid, Int dest, Int b, Int e, Int ots) {
     StateEntry cp{static_cast<int32_t>(dest), EntryKind::kCheckpoint, static_cast<int32_t>(b),
                   static_cast<int32_t>(e), static_cast<int32_t>((e - b) / core->tree.granularity), 0};
     core->tree.attach_entry(static_cast<int32_t>(onid), cp, ots);
+  };
+  reg(r, "finish_pressure_materialization", finish_pressure_materialization);
+  reg(r, "finish_pressure_materializations", [finish_pressure_materialization](const Rows& items) {
+    for (const auto& item : items)
+      finish_pressure_materialization(item[0], item[1], item[2], item[3], item[4]);
   });
 
   reg(r, "prepare_decode_replay_counts", [core](const List& rows, const List& clens, Int pad_sz, Int rw) -> List {
