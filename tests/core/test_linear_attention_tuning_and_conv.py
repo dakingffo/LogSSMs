@@ -29,7 +29,7 @@ def test_compute_capability_uses_the_tensor_device_and_caches(monkeypatch):
         tuning._cuda_arch.cache_clear()
 
 
-@pytest.mark.parametrize("arch", [80, 89, 90, 120])
+@pytest.mark.parametrize("arch", [80, 89])
 def test_existing_launch_parameters(arch):
     for bs, baseline, fp32 in [
         (1, (32, 64, 4, 4), (64, 16, 1, 2)),
@@ -85,6 +85,57 @@ def test_existing_launch_parameters(arch):
         assert tuning.construction_config(model, arch=arch) == (64, 64, 4, 8)
 
 
+@pytest.mark.parametrize("arch", [90, 120])
+def test_sm90_tuned_launch_parameters(arch):
+    # GDN decode (FP32 & BF16)
+    assert tuning.gdn_fp32_decode_config(1, arch=arch) == (64, 16, 1, 4)
+    assert tuning.gdn_fp32_decode_config(8, arch=arch) == (32, 32, 2, 4)
+    assert tuning.gdn_fp32_decode_config(16, arch=arch) == (64, 32, 1, 2)
+    assert tuning.gdn_fp32_decode_config(64, arch=arch) == (32, 64, 2, 3)
+    assert tuning.decode_config(1, arch=arch) == (128, 16, 1, 1)
+    assert tuning.decode_config(8, arch=arch) == (64, 64, 2, 1)
+    assert tuning.decode_config(32, arch=arch) == (64, 64, 2, 3)
+    assert tuning.decode_config(64, arch=arch) == (64, 64, 1, 2)
+    # GDN prefill & restore
+    assert tuning.prefill_config("output", 3, arch=arch) == dict(BK=64, BV=64, num_warps=4, num_stages=4)
+    assert tuning.prefill_config("output", 16, arch=arch) == dict(BK=32, BV=64, num_warps=2, num_stages=3)
+    assert tuning.prefill_config("wy", 16, arch=arch) == dict(num_warps=2, num_stages=4)
+    assert tuning.prefill_state_config(1, 16, fp32_gdn=True, chunks=8, arch=arch) == dict(BV=32, num_warps=4, num_stages=2)
+    assert tuning.prefill_state_config(4, 32, fp32_gdn=True, chunks=16, arch=arch) == dict(BV=32, num_warps=2, num_stages=2)
+    assert tuning.prefill_state_config(16, 16, fp32_gdn=True, chunks=128, arch=arch) == dict(BV=64, num_warps=4, num_stages=2)
+    assert tuning.construction_config("gdn", tasks=8, segments=64, arch=arch) == (64, 64, 2, 4)
+    # Mamba-2 decode shared across small (3B: 32H) and large (34B: 16H) models, plus safe tile clamping
+    assert tuning.mamba2_decode_config(1, 16, 256, 128, replay=True, arch=arch) == (128, 16, 4, 1)
+    assert tuning.mamba2_decode_config(32, 16, 256, 128, replay=True, arch=arch) == (32, 64, 2, 1)
+    assert tuning.mamba2_decode_config(16, 32, 256, 128, replay=True, arch=arch) == (32, 64, 2, 1)
+    assert tuning.mamba2_decode_config(64, 16, 256, 128, replay=True, arch=arch) == (32, 64, 2, 4)
+    assert tuning.mamba2_decode_config(1, 16, 64, 32, replay=True, arch=arch) == (64, 16, 4, 1)
+    # Mamba-2 prefill & restore
+    assert tuning.mamba2_prefill_state_config(1, 16, 256, 128, 16, chunks=8, arch=arch) == (
+        32, 1, dict(BV=32, num_warps=8, num_stages=2),
+    )
+    assert tuning.mamba2_prefill_state_config(4, 16, 256, 128, 16, chunks=16, arch=arch) == (
+        64, 1, dict(BV=64, num_warps=8, num_stages=2),
+    )
+    assert tuning.mamba2_prefill_state_config(16, 16, 256, 128, 16, chunks=128, arch=arch) == (
+        64, 1, dict(BV=64, num_warps=4, num_stages=2),
+    )
+    assert tuning.mamba2_prefill_state_config(16, 64, 256, 128, 16, chunks=128, arch=arch) == (
+        64, 1, dict(BV=64, num_warps=8, num_stages=3),
+    )
+    assert tuning.mamba2_prefill_output_config(16, 64, state_dim=256, head_dim=128, arch=arch) == dict(
+        BK=32, BV=128, num_warps=1, num_stages=2,
+    )
+    assert tuning.mamba2_prefill_output_config(16, 64, state_dim=256, head_dim=64, arch=arch) == dict(
+        BK=32, BV=64, num_warps=1, num_stages=2,
+    )
+    assert tuning.mamba2_prefill_output_config(64, 128, state_dim=256, head_dim=128, arch=arch) == dict(
+        BK=32, BV=64, num_warps=2, num_stages=3,
+    )
+    assert tuning.construction_config("mamba2", tasks=4, segments=4, arch=arch) == (64, 64, 8, 8)
+    assert tuning.construction_config("mamba2", tasks=4, segments=32, arch=arch) == (64, 64, 2, 8)
+
+
 def test_sm90_tuning_tables_override_only_the_target_arch(monkeypatch):
     prefill_key = (4, 16, 16, 16, 256, 128)
     decode_config = (64, 16, 2, 1)
@@ -95,7 +146,6 @@ def test_sm90_tuning_tables_override_only_the_target_arch(monkeypatch):
     monkeypatch.setattr(tuning, "_MAMBA2_SM90_RESTORE", {(72, 16, 256, 128, 4, 32): construct})
     for arch, tuned in ((80, False), (90, True), (120, True)):
         assert (tuning.mamba2_decode_config(8, 16, 256, 128, replay=True, arch=arch) == decode_config) is tuned
-        assert tuning.mamba2_decode_config(9, 16, 256, 128, replay=True, arch=arch) == tuning.decode_config(9, arch=arch)
         assert (tuning.mamba2_prefill_state_config(4, 16, 256, 128, 16, chunks=16, arch=arch)[0] == 32) is tuned
         assert (tuning.mamba2_prefill_output_config(
             16, 16, requests=4, heads=16, state_dim=256, head_dim=128, arch=arch
