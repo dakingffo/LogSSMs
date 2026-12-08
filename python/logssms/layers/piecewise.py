@@ -6,8 +6,9 @@ from logssms.core import get_global_ctx
 
 
 def attention_output_buffer(example, shape, name="attention_output"):
-    runner = get_global_ctx().piecewise_graph_runner
-    if runner is not None and runner.can_use_cuda_graph(get_global_ctx().batch):
+    ctx = get_global_ctx()
+    runner = ctx.piecewise_graph_runner
+    if runner is not None and ctx._batch is not None and runner.can_use_cuda_graph(ctx.batch):
         key = (name, tuple(shape[1:]), example.dtype, example.device)
         if key in runner.buffers:
             return runner.buffers[key][:shape[0]]
@@ -19,7 +20,7 @@ def graph_piece(func):
     def wrapper(self, *args):
         ctx = get_global_ctx()
         runner = ctx.piecewise_graph_runner
-        if runner is not None and runner.can_use_cuda_graph(ctx.batch):
+        if runner is not None and ctx._batch is not None and runner.can_use_cuda_graph(ctx.batch):
             return runner.run(self, func, args)
         return func(self, *args)
 
