@@ -148,6 +148,12 @@ _MAMBA2_DECODE_SM80 = {
     False: ((192, (128, 16, 1, 1)), (385, (64, 32, 1, 1)), (1153, (64, 64, 1, 1)),
             (float("inf"), (256, 32, 2, 1))),
 }
+# Swept on A800-SXM4-80GB (sm_80) with Falcon-H1-34B (state_dim=256, head_dim=128); shared by 3B & 34B.
+_MAMBA2_DECODE_SM80_D128 = (
+    (33, (128, 16, 4, 1)), (65, (64, 16, 1, 4)), (129, (128, 32, 1, 1)),
+    (257, (64, 64, 1, 1)), (513, (128, 32, 1, 2)), (769, (64, 64, 1, 4)),
+    (float("inf"), (128, 32, 1, 3)),
+)
 # Swept on RTX PRO 6000 Blackwell (sm_120) with Falcon-H1-34B; shared across small/large models.
 _MAMBA2_DECODE_SM90 = {
     True: (
@@ -180,6 +186,8 @@ def mamba2_decode_config(batch_size, heads, state_dim, head_dim, *, replay, devi
         return _clamp_tile(bk, state_dim), _clamp_tile(bv, head_dim), warps, stages
     if (state_dim, head_dim) == (256, 64):
         return _bucket(_MAMBA2_DECODE_SM80[replay], grid_heads)
+    if replay and (state_dim, head_dim) == (256, 128):
+        return _bucket(_MAMBA2_DECODE_SM80_D128, grid_heads)
     return _bucket(_GDN_DECODE_SM80, batch_size)
 
 
@@ -212,6 +220,14 @@ def mamba2_prefill_state_config(
         if requests == 1 and (heads == 0 or requests * heads < 48):
             return 32, 1, dict(BV=32, num_warps=8, num_stages=2)
         return 64, 1, dict(BV=32, num_warps=4, num_stages=3)
+    if (state_dim, head_dim) == (256, 128):
+        if requests == 1:
+            return 32, 1, dict(BV=32, num_warps=4, num_stages=2)
+        if chunk_size >= 64:
+            return 64, 2, dict(BV=32, num_warps=2, num_stages=2)
+        if chunk_size >= 32:
+            return 64, 1, dict(BV=64, num_warps=8, num_stages=3)
+        return 64, 1, dict(BV=64, num_warps=4, num_stages=3)
     return 64, (state_dim + 63) // 64, _prefill_state_sm80(requests, chunk_size, False, 0)
 
 
@@ -230,6 +246,16 @@ def mamba2_prefill_output_config(chunk_size: int, chunks: int, *, requests=0, he
             bk, bv, warps, stages = 32, 64, 2, 3
         return dict(BK=_clamp_tile(bk, state_dim), BV=_clamp_tile(bv, head_dim),
                     num_warps=warps, num_stages=stages)
+    if head_dim >= 128:
+        if chunks < 4:
+            return dict(BK=32, BV=32, num_warps=1, num_stages=3)
+        if chunk_size >= 64:
+            return dict(BK=64, BV=128, num_warps=4, num_stages=3)
+        if chunk_size <= 16 and chunks >= 16:
+            return dict(BK=32, BV=128, num_warps=1, num_stages=3)
+        if chunk_size >= 32 and chunks >= 128:
+            return dict(BK=32, BV=128, num_warps=2, num_stages=4)
+        return dict(BK=32, BV=64, num_warps=1, num_stages=3)
     if chunk_size >= 32 and chunks >= 128:
         return dict(BK=32, BV=64, num_warps=2, num_stages=4)
     return dict(BK=32, BV=64, num_warps=1, num_stages=3)
@@ -238,7 +264,7 @@ def mamba2_prefill_output_config(chunk_size: int, chunks: int, *, requests=0, he
 # (K tile, V tile, warps, minimum mean segments for the BF16-to-FP32 prefetch path)
 _CONSTRUCTION = {
     "gdn": ((64, 64, 4, 8), (64, 64, 2, 4)),
-    "mamba2": ((64, 64, 4, 8), (64, 64, 2, 8)),
+    "mamba2": ((64, 32, 2, 8), (64, 64, 2, 8)),
 }
 
 
@@ -246,10 +272,13 @@ def construction_config(recurrent_type, *, layers=0, heads=0, state_dim=0, head_
                         device=None, arch=None):
     sm90 = is_sm90_or_newer(device, arch=arch)
     baseline = _CONSTRUCTION[recurrent_type][sm90]
-    if sm90 and recurrent_type == "mamba2":
-        override = _MAMBA2_SM90_RESTORE.get((layers, heads, state_dim, head_dim, tasks, segments))
-        if override is not None:
-            return override
-        if tasks > 0 and segments <= tasks:
-            return (64, 64, 8, 8)
+    if recurrent_type == "mamba2":
+        if sm90:
+            override = _MAMBA2_SM90_RESTORE.get((layers, heads, state_dim, head_dim, tasks, segments))
+            if override is not None:
+                return override
+            if tasks > 0 and segments <= tasks:
+                return (64, 64, 8, 8)
+        elif tasks > 0 and segments <= tasks:
+            return (32, 64, 2, 8)
     return baseline

@@ -42,7 +42,14 @@ def test_existing_launch_parameters(arch):
     ]:
         assert tuning.decode_config(bs, arch=arch) == baseline
         assert tuning.gdn_fp32_decode_config(bs, arch=arch) == fp32
-        assert tuning.mamba2_decode_config(bs, 16, 256, 128, replay=True, arch=arch) == baseline
+    for bs, mamba_d128 in [
+        (1, (128, 16, 4, 1)), (4, (64, 16, 1, 4)), (8, (128, 32, 1, 1)),
+        (16, (64, 64, 1, 1)), (32, (128, 32, 1, 2)), (48, (64, 64, 1, 4)),
+        (64, (128, 32, 1, 3)),
+    ]:
+        assert tuning.mamba2_decode_config(bs, 16, 256, 128, replay=True, arch=arch) == mamba_d128
+    # Shared by Falcon-H1-3B (TP=1: 32 heads) via grid_heads
+    assert tuning.mamba2_decode_config(16, 32, 256, 128, replay=True, arch=arch) == (128, 32, 1, 2)
     for chunks in (3, 4, 11, 12, 15, 16):
         assert tuning.prefill_config("output", chunks, arch=arch) == dict(
             BK=32, BV=32 if chunks < 4 else 64, num_warps=2 if chunks < 4 else 1, num_stages=3,
@@ -76,13 +83,32 @@ def test_existing_launch_parameters(arch):
     assert tuning.mamba2_prefill_state_config(1, 16, 256, 64, 48, arch=arch) == (
         64, 1, dict(BV=32, num_warps=4, num_stages=3),
     )
+    assert tuning.mamba2_prefill_state_config(1, 16, 256, 128, 16, arch=arch) == (
+        32, 1, dict(BV=32, num_warps=4, num_stages=2),
+    )
+    assert tuning.mamba2_prefill_state_config(4, 16, 256, 128, 16, arch=arch) == (
+        64, 1, dict(BV=64, num_warps=4, num_stages=3),
+    )
     assert tuning.mamba2_prefill_state_config(4, 32, 256, 128, 16, arch=arch) == (
-        64, 4, dict(BV=64, num_warps=4, num_stages=2),
+        64, 1, dict(BV=64, num_warps=8, num_stages=3),
+    )
+    assert tuning.mamba2_prefill_state_config(16, 64, 256, 128, 16, arch=arch) == (
+        64, 2, dict(BV=32, num_warps=2, num_stages=2),
     )
     assert tuning.mamba2_prefill_output_config(32, 127, arch=arch) == dict(BK=32, BV=64, num_warps=1, num_stages=3)
     assert tuning.mamba2_prefill_output_config(32, 128, arch=arch) == dict(BK=32, BV=64, num_warps=2, num_stages=4)
-    for model in ("gdn", "mamba2"):
-        assert tuning.construction_config(model, arch=arch) == (64, 64, 4, 8)
+    assert tuning.mamba2_prefill_output_config(16, 1, head_dim=128, arch=arch) == dict(
+        BK=32, BV=32, num_warps=1, num_stages=3,
+    )
+    assert tuning.mamba2_prefill_output_config(16, 64, head_dim=128, arch=arch) == dict(
+        BK=32, BV=128, num_warps=1, num_stages=3,
+    )
+    assert tuning.mamba2_prefill_output_config(64, 128, head_dim=128, arch=arch) == dict(
+        BK=64, BV=128, num_warps=4, num_stages=3,
+    )
+    assert tuning.construction_config("gdn", arch=arch) == (64, 64, 4, 8)
+    assert tuning.construction_config("mamba2", tasks=4, segments=4, arch=arch) == (32, 64, 2, 8)
+    assert tuning.construction_config("mamba2", tasks=4, segments=32, arch=arch) == (64, 32, 2, 8)
 
 
 @pytest.mark.parametrize("arch", [90, 120])
