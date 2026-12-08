@@ -157,15 +157,22 @@ def test_logstate_decode_conv_writes_log_and_work_and_replays_graph(
     replay_granules = granules
     if use_token_offsets:
         replay_granules = granules.flip(0)
-        write_positions["write_token_offsets"].copy_(replay_granules * granularity)
+        offsets = replay_granules * granularity + torch.tensor([0, granularity - 1], device="cuda")
+        write_positions["write_token_offsets"].copy_(offsets)
     expected_replay = _reference(x, weight, history)
     shifted = torch.cat([history[:, :, 1:], x[:, :, None]], -1)
+    pool.write_conv(logs, replay_granules, 1, torch.full_like(history, 7))
     pool.write_conv(read_slots, read_granules, 1, history)
+    expected_log = pool.read_conv(logs, replay_granules, 1)
+    if use_token_offsets:
+        expected_log[1:] = shifted[1:]
+    else:
+        expected_log = shifted
     graph.replay()
     torch.cuda.synchronize()
     assert graph_output is x
     torch.testing.assert_close(graph_output, expected_replay, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(pool.read_conv(logs, replay_granules, 1), shifted, rtol=0, atol=0)
+    torch.testing.assert_close(pool.read_conv(logs, replay_granules, 1), expected_log, rtol=0, atol=0)
     torch.testing.assert_close(pool.read_conv(slots, zeros, 1), shifted, rtol=0, atol=0)
     if fused_input:
         torch.testing.assert_close(projected[:, 192:], output_gate, rtol=0, atol=0)

@@ -6,13 +6,13 @@ import triton
 import triton.language as tl
 
 from logssms.cache.logstate.frame_pool import MHALogStatePool
+from logssms.kernel.linear_attention.layout import state_pointer
 from tests.logstate_helpers import head_view, write_head
 from logssms.kernel.linear_attention.logstate import (
     restore_log_state_chains,
     store_log_states,
 )
 from logssms.kernel.linear_attention.vendor.fla.fused_recurrent import (
-    _frame_byte_offset,
     fused_recurrent_gated_delta_rule_to_logstate,
 )
 from tests.logstate_helpers import decay_view
@@ -81,8 +81,9 @@ def test_logstate_decode_selects_launch_config(monkeypatch, batch_size, eager, d
 @triton.jit
 def _frame_byte_offset_test_kernel(frames, offsets, FRAME_BYTES: tl.constexpr):
     row = tl.program_id(0)
-    frame = tl.load(frames + row)
-    tl.store(offsets + row, _frame_byte_offset(frame, FRAME_BYTES))
+    storage = offsets.to(tl.pointer_type(tl.uint8))
+    state = state_pointer(storage, frames, row, 0, 0, 0, 1, FRAME_BYTES, FRAME_BYTES, 1)
+    tl.store(offsets + row, state.to(tl.int64) - storage.to(tl.int64))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

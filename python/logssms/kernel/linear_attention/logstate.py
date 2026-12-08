@@ -8,6 +8,7 @@ import torch
 
 from logssms.tvm import call_cuda_ffi, load_jit, make_cpp_args
 from logssms.utils.torch_utils import make_device_vectors
+from .tuning import construction_config
 
 if TYPE_CHECKING:
     from logssms.cache.logstate.frame_pool import MHALogStatePool
@@ -26,8 +27,8 @@ def _load_logstate_module(page_size: int, head_k_dim: int, head_v_dim: int, gran
 
 @functools.cache
 def _load_construction_module(page_size: int, head_k_dim: int, head_v_dim: int, granularity: int,
-                          segmented_decay: bool = False):
-    args = make_cpp_args(page_size, head_k_dim, head_v_dim, granularity, *((True,) if segmented_decay else ()))
+                              segmented_decay: bool, tile_k: int = 64, tile_v: int = 64, warps: int = 4):
+    args = make_cpp_args(page_size, head_k_dim, head_v_dim, granularity, segmented_decay, tile_k, tile_v, warps)
     return load_jit(
         "logstate_construction", *args,
         cuda_files=["logstate_construction.cu"],
@@ -74,11 +75,16 @@ def restore_log_state_chains(
     assert all(pool.allocator.slot(output).kind != "log" for _base, _logs, output in chains), (
         "State output required"
     )
+    segments = [entry for _base, logs, _out in chains for entry in logs]
+    tile_k, tile_v, warps, prefetch = construction_config(
+        pool.recurrent_type, layers=pool.layout.num_linear_layers, heads=pool.layout.num_value_heads,
+        state_dim=pool.layout.head_k_dim, head_dim=pool.layout.head_v_dim,
+        tasks=len(chains), segments=len(segments), device=pool.device,
+    )
     module = _load_construction_module(
         pool.page_size, pool.layout.head_k_dim, pool.layout.head_v_dim, pool.layout.granularity,
-        pool.allocator.decay_full_frames > 0,
+        pool.allocator.decay_full_frames > 0, tile_k, tile_v, warps,
     )
-    segments = [entry for _base, logs, _out in chains for entry in logs]
     offsets = [0]
     for _base, logs, _out in chains:
         offsets.append(offsets[-1] + len(logs))
@@ -94,6 +100,7 @@ def restore_log_state_chains(
         *_construction_args(pool),
         *vectors,
         *_construction_dims(pool),
+        prefetch,
     )
 
 

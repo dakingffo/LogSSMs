@@ -128,7 +128,7 @@ def recompute_w_u_fwd(
     config = {}
     if BT == 32 and K == V == 128:
         kernel = recompute_w_u_fwd_kernel_configured
-        config = prefill_config("wy", B * NT)
+        config = prefill_config("wy", B * NT, device=k.device)
     kernel[(NT, B*HV)](
         k=k,
         v=v,

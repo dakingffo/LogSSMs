@@ -294,13 +294,11 @@ __device__ void write_state_tiles(
   }
 }
 
-template <typename LogT, typename StateT, int kHeadKDim, int kHeadVDim, bool kPrefetchNextSegment = false, bool kSegmentedDecay = false>
-__global__ __launch_bounds__(128)
+template <typename LogT, typename StateT, int kHeadKDim, int kHeadVDim,
+          bool kPrefetchNextSegment, bool kSegmentedDecay, int kTileK, int kTileV, int kWarps>
+__global__ __launch_bounds__(kWarps * 32)
 void log_state_kernel(const __grid_constant__ LogStateRestoreParams params) {
   using namespace nvcuda;
-  constexpr int kWarps = 4;
-  constexpr int kTileK = 64;
-  constexpr int kTileV = 64;
   constexpr int kChunk = 16;
   constexpr int kBuffers = 2;
   constexpr int tiles_v = kTileV / 16, tile_count = kTileK / 16 * tiles_v;

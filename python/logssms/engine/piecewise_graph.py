@@ -32,18 +32,20 @@ def piecewise_token_buckets(max_tokens: int) -> list[int]:
     return buckets
 
 
-def _warmup_lengths(granularity, token_budget):
-    from logssms.kernel.linear_attention.tuning import PREFILL_CHUNK_BOUNDS
+def _warmup_lengths(granularity, token_budget, *, device=None):
+    from logssms.kernel.linear_attention.tuning import gdn_prefill_chunk_bounds
 
-    chunks = {1, *(n - 1 for n in PREFILL_CHUNK_BOUNDS), *PREFILL_CHUNK_BOUNDS}
+    bounds = gdn_prefill_chunk_bounds(device=device)
+    chunks = {1, *(n - 1 for n in bounds), *bounds}
     return sorted({min(token_budget, max(1, n * granularity - offset))
                    for n in chunks for offset in (0, 1)})
 
 
-def _warmup_cases(granularity, token_budget, max_requests):
+def _warmup_cases(granularity, token_budget, max_requests, *, device=None):
     cases = set()
+    lengths = _warmup_lengths(granularity, token_budget, device=device)
     for count in range(1, min(4, max_requests, token_budget) + 1):
-        for total in _warmup_lengths(granularity, token_budget):
+        for total in lengths:
             total = max(total, count)
             length, remainder = divmod(total, count)
             cases.add(tuple(length + (i < remainder) for i in range(count)))
@@ -269,6 +271,7 @@ class PiecewiseGraphRunner:
         if engine.config.model_config.is_hybrid:
             cases.update(_warmup_cases(
                 engine.config.cache_config.prefill_alignment, limit, engine.config.max_running_req,
+                device=engine.device,
             ))
         cases = sorted(cases, key=lambda lengths: (sum(lengths), lengths), reverse=True)
         logger.info_rank0(f"Preparing complete piecewise forwards: {len(cases)} cases")

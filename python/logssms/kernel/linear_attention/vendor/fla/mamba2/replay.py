@@ -119,7 +119,7 @@ def mamba2_decode_to_logstate(
 ):
     output = xbc.new_empty((len(xbc), config.num_heads, config.head_dim)) if out is None else out
     bk, bv, warps, stages = mamba2_decode_config(
-        len(xbc), config.num_heads, config.state_dim, config.head_dim, replay=not eager,
+        len(xbc), config.num_heads, config.state_dim, config.head_dim, replay=not eager, device=xbc.device,
     )
     bk = min(bk, triton.next_power_of_2(config.state_dim))
     bv = min(bv, triton.next_power_of_2(config.head_dim))

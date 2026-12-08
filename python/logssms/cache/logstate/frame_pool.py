@@ -50,6 +50,7 @@ class MHALogStatePool:
             log_payload_bytes=layout.log_payload_bytes, kv_frames_per_page=kv_page_bytes // frame_bytes,
         )
         self.layout, self.kernels, self.allocator = layout, SUPPORTED_LOG_STATE_KERNELS[recurrent_type], allocator
+        self.recurrent_type = recurrent_type
         self.shared_keys = num_key_heads < num_value_heads
         self._dtype, self._state_dtype, self.page_size, self.kv_page_size = (
             dtype, resolved_state_dtype, page_size, granularity

@@ -3,9 +3,12 @@
 namespace logssms {
 
 template <std::size_t page_size, std::size_t head_k_dim, std::size_t head_v_dim,
-          std::size_t granularity, bool segmented_decay = false>
+          std::size_t granularity, bool segmented_decay = false,
+          int tile_k = 64, int tile_v = 64, int warps = 4>
 struct LogStateConstructionKernel {
   static_assert(granularity > 0 && page_size % granularity == 0);
+  static_assert(tile_k > 0 && tile_v > 0 && tile_k % 16 == 0 && tile_v % 16 == 0);
+  static_assert(warps > 0 && warps <= 16);
 private:
   struct Views {
     LogStateKernelParams params;
@@ -91,14 +94,14 @@ private:
     std::size_t blocks, DLDevice device, const LogStateRestoreParams& params, std::int64_t state_dtype_code
   ) {
     if (state_dtype_code == 0) {
-      host::LaunchKernel(blocks, 128, device)(
-        log_state_kernel<LogT, __half, head_k_dim, head_v_dim, false, segmented_decay>, params);
+      host::LaunchKernel(blocks, warps * 32, device)(
+        log_state_kernel<LogT, __half, head_k_dim, head_v_dim, false, segmented_decay, tile_k, tile_v, warps>, params);
     } else if (state_dtype_code == 1) {
-      host::LaunchKernel(blocks, 128, device)(
-        log_state_kernel<LogT, __nv_bfloat16, head_k_dim, head_v_dim, false, segmented_decay>, params);
+      host::LaunchKernel(blocks, warps * 32, device)(
+        log_state_kernel<LogT, __nv_bfloat16, head_k_dim, head_v_dim, false, segmented_decay, tile_k, tile_v, warps>, params);
     } else {
-      host::LaunchKernel(blocks, 128, device)(
-        log_state_kernel<LogT, float, head_k_dim, head_v_dim, false, segmented_decay>, params);
+      host::LaunchKernel(blocks, warps * 32, device)(
+        log_state_kernel<LogT, float, head_k_dim, head_v_dim, false, segmented_decay, tile_k, tile_v, warps>, params);
     }
   }
 
@@ -119,7 +122,8 @@ public:
     std::int64_t decay_record_bytes,
     std::int64_t num_key_heads,
     std::int64_t log_dtype_code,
-    std::int64_t state_dtype_code
+    std::int64_t state_dtype_code,
+    std::int64_t prefetch_segments_per_task
   ) {
     using namespace host;
     auto views = verify_views(
@@ -152,13 +156,14 @@ public:
     params.log_ends = static_cast<const std::int32_t *>(log_ends.data_ptr());
     params.output_slots = static_cast<const std::int32_t *>(output_slots.data_ptr());
     params.num_tasks = num_tasks;
-    const auto macro_tiles = div_ceil(head_k_dim, std::size_t{64})
-                           * div_ceil(head_v_dim, std::size_t{64});
+    const auto macro_tiles = div_ceil(head_k_dim, std::size_t{tile_k})
+                           * div_ceil(head_v_dim, std::size_t{tile_v});
     const auto blocks = num_tasks * num_layers * num_heads * macro_tiles;
     if constexpr (page_size == 16 && granularity == 16 && head_k_dim == 128 && head_v_dim == 128) {
-      if (log_dtype_code == 1 && state_dtype_code == 2 && num_segments >= 8 * num_tasks) {
-        host::LaunchKernel(blocks, 128, views.device)(
-          log_state_kernel<__nv_bfloat16, float, head_k_dim, head_v_dim, true, segmented_decay>, params);
+      if (log_dtype_code == 1 && state_dtype_code == 2 && num_segments >= prefetch_segments_per_task * num_tasks) {
+        host::LaunchKernel(blocks, warps * 32, views.device)(
+          log_state_kernel<__nv_bfloat16, float, head_k_dim, head_v_dim, true, segmented_decay, tile_k, tile_v, warps>,
+          params);
         return;
       }
     }

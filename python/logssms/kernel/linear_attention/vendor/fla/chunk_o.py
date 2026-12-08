@@ -196,10 +196,13 @@ def chunk_fwd_o(
     config = {}
     if skip is not None:
         kernel = chunk_fwd_kernel_o_configured
-        config = mamba2_prefill_output_config(BT, B * NT)
+        config = mamba2_prefill_output_config(
+            BT, B * NT, requests=B if cu_seqlens is None else len(cu_seqlens) - 1,
+            heads=HV, state_dim=K, head_dim=V, device=q.device,
+        )
     elif BT == 32:
         kernel = chunk_fwd_kernel_o_configured
-        config = prefill_config("output", B * NT)
+        config = prefill_config("output", B * NT, device=q.device)
     def grid(meta): return (triton.cdiv(V, meta['BV']), NT, B * HV)
     kernel[grid](
         q=q,

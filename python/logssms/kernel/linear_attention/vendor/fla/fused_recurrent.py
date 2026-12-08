@@ -12,7 +12,9 @@ import triton.language as tl
 
 from logssms.cache.logstate.layout import LOG_STATE_REPLAY_WINDOW
 from ...layout import decay_pointer, log_pointer, slotted_state_offset, state_pointer
-from ...tuning import decode_config, gdn_fp32_decode_config
+from ...tuning import (
+    decode_config, gdn_fp32_decode_config, gdn_generic_decode_config, gdn_slotted_decode_config,
+)
 
 from .op import exp
 
@@ -306,11 +308,12 @@ def fused_recurrent_gated_delta_rule_to_logstate(
     if tiled:
         fp32_gdn = state_dtype == torch.float32 and query.dtype == torch.bfloat16 and pool.page_size == 16
         config = gdn_fp32_decode_config if fp32_gdn else decode_config
-        block_k, block_v, num_warps, num_stages = config(batch_size)
+        block_k, block_v, num_warps, num_stages = config(batch_size, device=query.device)
     else:
         block_k = None
-        block_v = 8 if head_v_dim < 128 else (16 if batch_size == 1 else 32)
-        num_warps, num_stages = (1 if enable_eager_state else 4), 3
+        block_v, num_warps, num_stages = gdn_generic_decode_config(
+            batch_size, head_v_dim, eager=enable_eager_state, device=query.device,
+        )
     block_v = min(block_v, triton.next_power_of_2(head_v_dim))
     if not enable_eager_state:
         block_v = max(block_v, 16)
@@ -407,7 +410,8 @@ def fused_recurrent_gated_delta_rule_to_slots(
     output = torch.empty_like(value) if out is None else out
     assert output.shape == value.shape and output.dtype == value.dtype and output.is_contiguous()
     block_k = triton.next_power_of_2(head_k_dim)
-    block_v = min(32, triton.next_power_of_2(head_v_dim))
+    block_v, num_warps, num_stages = gdn_slotted_decode_config(slotted=True, device=query.device)
+    block_v = min(block_v, triton.next_power_of_2(head_v_dim))
     grid = (triton.cdiv(head_v_dim, block_v), batch_size * num_v_heads)
     _fused_recurrent_gated_delta_kernel[grid](
         query.contiguous(), key.contiguous(), value.contiguous(),
@@ -442,8 +446,8 @@ def fused_recurrent_gated_delta_rule_to_slots(
         PAGE_SIZE=0,
         REPLAY_WINDOW=0,
         REPLAY_WORK=False,
-        num_warps=1,
-        num_stages=3,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return output
 
@@ -484,7 +488,8 @@ def fused_recurrent_gated_delta_rule(
     )
 
     block_k = triton.next_power_of_2(head_k_dim)
-    block_v = min(8, triton.next_power_of_2(head_v_dim))
+    block_v, num_warps, num_stages = gdn_slotted_decode_config(slotted=False, device=query.device)
+    block_v = min(block_v, triton.next_power_of_2(head_v_dim))
     grid = (triton.cdiv(head_v_dim, block_v), batch_size * num_v_heads)
     _fused_recurrent_gated_delta_kernel[grid](
         query,
@@ -534,8 +539,8 @@ def fused_recurrent_gated_delta_rule(
         PAGE_SIZE=0,
         REPLAY_WINDOW=0,
         REPLAY_WORK=False,
-        num_warps=1,
-        num_stages=3,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return output, states
 

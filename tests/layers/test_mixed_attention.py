@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,9 @@ def test_plan_waits_only_for_the_same_wrapper(monkeypatch):
         def synchronize(self):
             self.waits += 1
 
+        def query(self):
+            return False
+
         def record(self):
             self.records += 1
 
@@ -25,6 +29,7 @@ def test_plan_waits_only_for_the_same_wrapper(monkeypatch):
             pass
 
     monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(BatchDecodeWithPagedKVCacheWrapper=type("Decode", (), {})))
     backend = FlashInferBackend.__new__(FlashInferBackend)
     backend.profile_plan = False
     wrappers = [Wrapper(), Wrapper()]

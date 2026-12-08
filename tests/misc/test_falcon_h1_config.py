@@ -98,5 +98,5 @@ def test_mamba2_decode_tiles_for_sharded_falcon(replay):
         for batch in (1, 8, 32):
             bk, bv, warps, _ = mamba2_decode_config(batch, heads, 256, 64, replay=replay)
             assert 256 % bk == 64 % bv == 0
-            assert 16 <= bv < 64 and warps >= 4
+            assert 16 <= bv <= 64 and warps in (1, 2, 4)
             assert mamba2_decode_config(batch, heads, 128, 128, replay=replay) == decode_config(batch)

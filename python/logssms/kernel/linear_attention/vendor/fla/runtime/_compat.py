@@ -7,9 +7,16 @@
 
 import inspect
 
+import torch
 import triton
 
 from ._config import FLA_CACHE_RESULTS
 
 SUPPORTS_AUTOTUNE_CACHE = "cache_results" in inspect.signature(triton.autotune).parameters
 autotune_cache_kwargs = {"cache_results": FLA_CACHE_RESULTS} if SUPPORTS_AUTOTUNE_CACHE else {}
+
+if not torch.cuda.is_available():
+    def _benchmark_on_launch(*args, **kwargs):
+        return triton.runtime.driver.active.get_benchmarker()(*args, **kwargs)
+
+    autotune_cache_kwargs["do_bench"] = _benchmark_on_launch

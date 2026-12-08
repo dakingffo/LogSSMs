@@ -215,7 +215,7 @@ def mamba2_prefill(xbc, keys, queries, values, decay, D, state_io: ChunkStateIO,
         )
     hidden = torch.empty((chunks, heads, state_dim, head_dim), device=xbc.device, dtype=keys.dtype)
     bk, k_tiles, state_config = mamba2_prefill_state_config(
-        requests, chunk_size, state_dim, head_dim, heads=heads,
+        requests, chunk_size, state_dim, head_dim, heads=heads, chunks=chunks, device=xbc.device,
     )
     k_blocks = triton.cdiv(state_dim, bk)
     bv = state_config.pop("BV")

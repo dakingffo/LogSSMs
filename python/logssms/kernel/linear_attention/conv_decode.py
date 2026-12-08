@@ -33,6 +33,7 @@ def _conv_decode_kernel(
     HAS_BIAS: tl.constexpr, SPLIT_QKV: tl.constexpr, INPLACE: tl.constexpr,
     ROUND_CONV: tl.constexpr,
     LOGSTATE: tl.constexpr, BLOCK_C: tl.constexpr,
+    K_PAD: tl.constexpr,
     END0: tl.constexpr, END1: tl.constexpr,
     SCALE0: tl.constexpr, SCALE1: tl.constexpr, SCALE2: tl.constexpr,
     WRITE_GRANULE_SIZE: tl.constexpr,
@@ -42,29 +43,30 @@ def _conv_decode_kernel(
 
     read_slot = tl.load(ReadSlots + b * READ_STRIDE)
     write_slot = tl.load(WriteSlots + b * WRITE_STRIDE)
+    do_write_log = write_slot >= 0
     if LOGSTATE:
         read_granule = tl.load(ReadGranules + b)
-        write_granule = tl.load(WriteGranules + b)
-        if WRITE_GRANULE_SIZE != 1:
-            write_granule = write_granule // WRITE_GRANULE_SIZE
+        raw_offset = tl.load(WriteGranules + b)
+        write_granule = raw_offset // WRITE_GRANULE_SIZE
+        if WRITE_GRANULE_SIZE > 1:
+            do_write_log = do_write_log & ((raw_offset + 1) % WRITE_GRANULE_SIZE == 0)
         work_slot = tl.load(WorkSlots + b)
         state_ptr = tl.cast(Storage, tl.pointer_type(X.dtype.element_ty))
         if CONV_FRAMES == 1:
-            read_frame = tl.load(FrameTable + read_slot * NUM_GRANULES + read_granule)
-            write_frame = tl.load(FrameTable + write_slot * NUM_GRANULES + write_granule)
-            work_frame = tl.load(FrameTable + work_slot * NUM_GRANULES)
+            read_frame = tl.load(FrameTable + read_slot * NUM_GRANULES + read_granule,
+                                 read_slot >= 0, other=0)
             old_base = _frame_element_offset(read_frame, FRAME_ELEMS) + LAYER * C * STATE_LEN
-            new_base = _frame_element_offset(write_frame, FRAME_ELEMS) + LAYER * C * STATE_LEN
-            work_base = _frame_element_offset(work_frame, FRAME_ELEMS) + LAYER * C * STATE_LEN
+            if (read_slot == work_slot) & (read_granule == 0):
+                work_base = old_base
+            else:
+                work_frame = tl.load(FrameTable + work_slot * NUM_GRANULES)
+                work_base = _frame_element_offset(work_frame, FRAME_ELEMS) + LAYER * C * STATE_LEN
         else:
             old_base = 0
-            new_base = 0
             work_base = 0
     else:
         state_ptr = StandardState
         old_base = slotted_state_offset(read_slot, LAYER, STATE_SLOT_STRIDE, STATE_LAYER_STRIDE)
-        new_base = slotted_state_offset(write_slot, LAYER, STATE_SLOT_STRIDE, STATE_LAYER_STRIDE)
-        work_base = 0
 
     # Load each tap once. Each lane owns one channel, including both
     # destinations when the history is updated in place.
@@ -82,24 +84,34 @@ def _conv_decode_kernel(
     current = tl.load(x_ptr, active, other=0)
     history += (_scale_conv_input(current, ch, END0, END1, SCALE0, SCALE1, SCALE2),)
 
+    taps = tl.arange(0, K_PAD)
+    weights = tl.load(W + ch[:, None] * (STATE_LEN + 1) + taps[None, :],
+                      active[:, None] & (taps[None, :] <= STATE_LEN), other=0)
     acc = tl.zeros((BLOCK_C,), tl.float32)
     for tap in tl.static_range(STATE_LEN + 1):
-        weight = tl.load(W + ch * (STATE_LEN + 1) + tap, active, other=0)
+        weight = tl.gather(weights, tl.full((BLOCK_C, 1), tap, tl.int32), 1).reshape((BLOCK_C,))
         acc += history[tap] * weight
-        if tap < STATE_LEN:
+    if not LOGSTATE or do_write_log:
+        if LOGSTATE and CONV_FRAMES == 1:
+            write_frame = tl.load(FrameTable + write_slot * NUM_GRANULES + write_granule)
+            new_base = _frame_element_offset(write_frame, FRAME_ELEMS) + LAYER * C * STATE_LEN
+        elif not LOGSTATE:
+            new_base = slotted_state_offset(write_slot, LAYER, STATE_SLOT_STRIDE, STATE_LAYER_STRIDE)
+        for tap in tl.static_range(STATE_LEN):
             if LOGSTATE and CONV_FRAMES > 1:
                 dst = conv_pointer(state_ptr, FrameTable, write_slot, write_granule, element + tap,
                                    NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, active)
             else:
                 dst = state_ptr + new_base + ch * STATE_LEN + tap
-            tl.store(dst, history[tap + 1], active & (write_slot >= 0))
-            if LOGSTATE:
-                if CONV_FRAMES > 1:
-                    work = conv_pointer(state_ptr, FrameTable, work_slot, 0, element + tap,
-                                        NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, active)
-                else:
-                    work = state_ptr + work_base + ch * STATE_LEN + tap
-                tl.store(work, history[tap + 1], active)
+            tl.store(dst, history[tap + 1], active if LOGSTATE else active & do_write_log)
+    if LOGSTATE:
+        for tap in tl.static_range(STATE_LEN):
+            if CONV_FRAMES > 1:
+                work = conv_pointer(state_ptr, FrameTable, work_slot, 0, element + tap,
+                                    NUM_GRANULES, CONV_FRAMES, FRAME_ELEMS, active)
+            else:
+                work = state_ptr + work_base + ch * STATE_LEN + tap
+            tl.store(work, history[tap + 1], active)
     if HAS_BIAS:
         acc += tl.load(Bias + ch, active, other=0).to(tl.float32)
     if ROUND_CONV:
@@ -136,6 +148,10 @@ def conv_decode(
     input_boundaries: tuple[int, int] | None = None,
     input_scales: tuple[float, float, float] = (1., 1., 1.),
 ):
+    """Update the work history and write Log snapshots at token-offset boundaries.
+
+    Explicit write_granules select an unconditional snapshot for each valid slot.
+    """
     assert mixed_qkv.is_cuda and mixed_qkv.ndim == 2
     assert 1 <= config.state_len <= 5
     bs, channels = mixed_qkv.shape
@@ -182,6 +198,7 @@ def conv_decode(
         read_slots.stride(0), write_slots.stride(0), frame_elems, num_granules,
         pool.allocator.conv_frames if logstate else 1,
         bias is not None, split_qkv, inplace, round_conv, logstate, 256,
+        triton.next_power_of_2(config.state_len + 1),
         *_conv_input_scale_args(channels, input_boundaries, input_scales),
         write_granule_size,
         num_warps=4,

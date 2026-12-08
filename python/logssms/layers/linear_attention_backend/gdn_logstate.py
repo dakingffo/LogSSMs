@@ -200,7 +200,7 @@ class GatedDeltaLogStateBackend(LogStateLinearAttnBackend, BaseGatedDeltaBackend
             read_slots=metadata.conv_read_slots,
             read_granules=metadata.conv_read_granules,
             write_slots=metadata.log_slots,
-            write_granules=metadata.token_offsets // pool.layout.granularity,
+            write_token_offsets=metadata.token_offsets,
             work_slots=metadata.work_slots,
             pool=pool,
         )

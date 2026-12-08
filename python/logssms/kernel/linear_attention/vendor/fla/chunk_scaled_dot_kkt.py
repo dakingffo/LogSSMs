@@ -107,7 +107,7 @@ def chunk_scaled_dot_kkt_fwd(
     config = {}
     if BT == 32 and K == 128:
         kernel = chunk_scaled_dot_kkt_fwd_kernel_configured
-        config = prefill_config("kkt", B * NT)
+        config = prefill_config("kkt", B * NT, device=k.device)
     kernel[(NT, B * HV)](
         k=k,
         g=g,

@@ -326,7 +326,7 @@ def chunk_gated_delta_rule_fwd_h(
         assert H % log_io.num_key_heads == HV % log_io.num_key_heads == 0
 
     fp32_gdn = logstate and state_io.storage.dtype == torch.float32 and k.dtype == torch.bfloat16 and K == V == 128
-    config = prefill_state_config(N, BT, fp32_gdn=fp32_gdn, chunks=NT)
+    config = prefill_state_config(N, BT, fp32_gdn=fp32_gdn, chunks=NT, device=k.device)
     BV = config.pop("BV")
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[(triton.cdiv(V, BV), N * HV)](
         k=k, v=u, w=w, v_new=v_new, g=g, h=h,

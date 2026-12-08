@@ -370,7 +370,7 @@ def solve_tril(
         merge_fn = solve_tril_16x16_kernel
     elif BT == 32:
         merge_fn = merge_16x16_to_32x32_inverse_kernel
-        config = prefill_config("solve", B * NT)
+        config = prefill_config("solve", B * NT, device=A.device)
     elif BT == 64:
         merge_fn = merge_16x16_to_64x64_inverse_kernel
 
