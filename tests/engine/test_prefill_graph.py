@@ -10,6 +10,7 @@ from logssms.cache.config import LogStateCacheConfig
 from logssms.core import Batch, ChunkedRequest, Request, SamplingParams
 from logssms.engine.engine import Engine
 from logssms.engine.mixed_graph import MixedGraphRunner
+from logssms.engine.piecewise_graph import PiecewiseGraphRunner
 from logssms.engine.prefill_graph import PrefillGraphRunner
 from logssms.layers.attention_backend import fi
 from logssms.layers.linear_attention_backend.logstate import LogStateLinearAttnMetadata
@@ -101,7 +102,7 @@ class Graph:
 
 
 def make_engine(monkeypatch, *, profiled=False, policy="prefill-first", graph_bs=8,
-                mode="partition", spec=False, attention=True, max_prefill_tokens=1024):
+                mode="partition", spec=False, attention=True, max_prefill_tokens=2048):
     pool = (11, 42)
     handles = []
     torch_graph = Mock(side_effect=lambda graph, *, pool, stream: handles.append(pool) or nullcontext())
@@ -157,10 +158,11 @@ def make_engine(monkeypatch, *, profiled=False, policy="prefill-first", graph_bs
 def test_prefill_graph_capture_pool_and_chunked_request_order(monkeypatch, profiled):
     engine, logits, pools = make_engine(monkeypatch, profiled=profiled)
     runner = engine.prefill_graph_runner
-    assert len(runner.graphs) == len(pools) == 118
+    assert len(runner.graphs) == len(pools) == 152
     assert runner.logits_buf is logits and set(pools) == {engine.decode_graph_runner.pool}
     assert all(not hasattr(graph, "logits") for graph in runner.graphs.values())
-    assert runner.can_use_cuda_graph(Batch([req(1, 1024)], "prefill"))
+    assert runner.can_use_cuda_graph(Batch([req(1, 2048)], "prefill"))
+    assert runner.can_use_cuda_graph(Batch([req(1, 1024), req(2, 512)], "prefill"))
 
     batch = Batch([req(0, 7), req(1, 35, chunked=True), req(2, 18)], "prefill")
     allocations = []
@@ -199,7 +201,7 @@ def test_prefill_graph_capture_pool_and_chunked_request_order(monkeypatch, profi
     assert batch.reqs[0].cached_len == 35
 
 
-@pytest.mark.parametrize("lengths,hidden", [([2, 1024], False), ([1025, 1], False), ([513, 200], False),
+@pytest.mark.parametrize("lengths,hidden", [([2, 2048], False), ([2049, 1], False), ([1025, 200], False),
                                             ([3, 120], True)])
 def test_prefill_eager_fallback_does_not_reorder_or_set_graph_metadata(monkeypatch, lengths, hidden):
     engine, _, _ = make_engine(monkeypatch)
@@ -225,6 +227,57 @@ def test_prefill_graph_enable_gates(monkeypatch, disable):
     engine, _, handles = make_engine(monkeypatch, **disable)
     assert not PrefillGraphRunner.enabled_for(engine)
     assert not handles
+
+
+@pytest.mark.parametrize("mode,budget,full_count,piece_count", [
+    ("hybrid", 8192, 118, 4),
+    ("hybrid", 1024, 118, 0),
+    ("partition", 8192, 152, 0),
+    ("piecewise", 8192, 0, 25),
+])
+def test_engine_prefill_modes_share_pool_and_route_by_length(monkeypatch, mode, budget, full_count, piece_count):
+    engine, _, handles = make_engine(monkeypatch, mode="piecewise")
+    engine.config.prefill_graph_mode = mode
+    engine.config.max_prefill_tokens = budget
+    engine.config.mixed_prefill_tokens = 128
+    engine.config.model_config.vocab_size = 5
+    engine.dtype = torch.bfloat16
+    engine.model.model = SimpleNamespace(layers=SimpleNamespace(op_list=[]))
+    pool = engine.decode_graph_runner.pool
+
+    def check_full_capture(*_):
+        assert engine.ctx.piecewise_graph_runner is None
+
+    def make_piecewise(*args, **kwargs):
+        assert len(handles) == full_count
+        runner = PiecewiseGraphRunner(*args, **kwargs)
+        runner.graphs = {n: object() for n in runner.buckets}
+        runner.warmup = Mock()
+        return runner
+
+    engine.attn_backend.make_prefill_capture.side_effect = check_full_capture
+    monkeypatch.setattr("logssms.engine.engine.PiecewiseGraphRunner", make_piecewise)
+    monkeypatch.setattr("logssms.engine.piecewise_graph.logger.warning_rank0", lambda _: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", Mock())
+    engine._init_prefill_graphs()
+
+    full, piece = engine.prefill_graph_runner, engine.piecewise_graph_runner
+    assert engine.ctx.piecewise_graph_runner is piece
+    assert engine.mixed_graph_runner.pool is pool
+    assert len(handles) == full_count and all(handle is pool for handle in handles)
+    if full is not None:
+        assert full.pool is pool
+        assert full.logits_buf is engine.mixed_graph_runner.logits_buf
+        assert full.can_use_cuda_graph(Batch([req(1, 1024)], "prefill"))
+        assert full.can_use_cuda_graph(Batch([req(1, 1025)], "prefill")) == (mode == "partition")
+    if piece_count:
+        assert piece.pool is pool and len(piece.buckets) == piece_count
+        piece.warmup.assert_called_once_with(engine)
+        assert piece.can_use_cuda_graph(Batch([req(1, 1024)], "prefill")) == (mode == "piecewise")
+        for n in (1025, 2048, 2049):
+            assert piece.can_use_cuda_graph(Batch([req(1, n)], "prefill")) == (n <= 2048)
+    else:
+        assert piece is None
 
 
 def test_all_chunked_prefill_does_not_call_sampler():

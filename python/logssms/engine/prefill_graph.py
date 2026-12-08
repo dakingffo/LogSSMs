@@ -11,7 +11,10 @@ from logssms.kernel.metadata import copy_metadata, make_batch_mapping
 from logssms.layers.linear_attention_backend.mixed import MixedLinearCopyPlan, prepare_prefill_linear_metadata
 from logssms.utils import init_logger
 from logssms.utils.batch import BatchIndices
-from logssms.utils.mixed import PREFILL_GRAPH_MAX_TOKENS, full_prefill_buckets, select_prefill_partition
+from logssms.utils.mixed import (
+    PREFILL_GRAPH_MAX_TOKENS, PREFILL_HYBRID_PARTITION_MAX_TOKENS,
+    full_prefill_buckets, select_prefill_partition,
+)
 
 
 logger = init_logger(__name__)
@@ -31,8 +34,7 @@ class PrefillGraphRunner:
         self.logits_buf = logits_buf
         self.backend = engine.attn_backend
         self.linear_backend = engine.linear_attn_backend if engine.config.model_config.is_hybrid else None
-        config = engine.config
-        self.max_tokens = min(config.max_prefill_tokens, PREFILL_GRAPH_MAX_TOKENS)
+        self.max_tokens = self.token_limit(engine.config)
         self.buckets = self.buckets_for(engine)
         if not self.buckets:
             return
@@ -56,8 +58,14 @@ class PrefillGraphRunner:
         logger.info_rank0(f"Captured {len(self.graphs)} prefill CUDA graphs (max={self.max_tokens} tokens)")
 
     @staticmethod
+    def token_limit(config) -> int:
+        cap = (PREFILL_HYBRID_PARTITION_MAX_TOKENS if config.prefill_graph_mode == "hybrid"
+               else PREFILL_GRAPH_MAX_TOKENS)
+        return min(config.max_prefill_tokens, cap)
+
+    @staticmethod
     def enabled_for(engine) -> bool:
-        return (engine.config.prefill_graph_mode == "partition"
+        return (engine.config.prefill_graph_mode in ("hybrid", "partition")
                 and engine.decode_graph_runner.max_graph_bs > 0
                 and not engine.config.enable_specualtive_decoding
                 and hasattr(engine.attn_backend, "make_prefill_capture"))
@@ -68,7 +76,7 @@ class PrefillGraphRunner:
             return ()
         config = engine.config
         return tuple(
-            p for p in full_prefill_buckets(config.max_prefill_tokens, config.cache_config.prefill_alignment)
+            p for p in full_prefill_buckets(cls.token_limit(config), config.cache_config.prefill_alignment)
             if len(p) <= config.max_running_req
         )
 

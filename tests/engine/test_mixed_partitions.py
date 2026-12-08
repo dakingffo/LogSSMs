@@ -33,17 +33,25 @@ def test_aligned_halving_combines_asymmetric_and_independent_splits():
 
 def test_full_prefill_bucket_schedule():
     parts = full_prefill_buckets(8192, 16)
-    assert parts == full_prefill_buckets(1024, 16)
-    assert len(parts) == 118
+    assert parts == full_prefill_buckets(2048, 16)
+    assert len(parts) == 152
+    lower = full_prefill_buckets(1024, 16)
+    assert len(lower) == 118
+    assert parts[:len(lower)] == lower
+    assert {sum(p) for p in parts[len(lower):]} == {1280, 1536, 1792, 2048}
     assert parts == tuple(sorted(set(parts), key=lambda p: (sum(p), len(p), p)))
-    assert (16, 16) in parts and (16, 16) not in full_prefill_buckets(1024, 32)
+    assert (16, 16) in parts and (16, 16) not in full_prefill_buckets(2048, 32)
     assert (512, 384) in parts
     assert (1024,) in parts
+    assert (1536,) in parts and (768, 768) in parts
+    assert (1792,) in parts and (1024, 768) in parts
+    assert (2048,) in parts and (1024, 1024) in parts
     for granularity in (16, 32, 64):
-        for part in full_prefill_buckets(1024, granularity):
+        for part in full_prefill_buckets(2048, granularity):
             budget = sum(part)
             if budget > 32:
-                step = max(granularity, 32 if budget <= 256 else 64 if budget <= 512 else 128)
+                step = max(granularity,
+                           32 if budget <= 256 else 64 if budget <= 512 else 128 if budget <= 1024 else 256)
                 assert all(cap % step == 0 for cap in part)
             assert part == tuple(sorted(part, reverse=True))
 

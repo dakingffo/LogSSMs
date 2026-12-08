@@ -3,19 +3,20 @@ from functools import cache
 from itertools import product
 
 
-PREFILL_GRAPH_MAX_TOKENS = 1024
+PREFILL_GRAPH_MAX_TOKENS = 2048
+PREFILL_HYBRID_PARTITION_MAX_TOKENS = 1024
 
-_PREFILL_TIERS = ((64, 256, 32), (320, 512, 64), (640, PREFILL_GRAPH_MAX_TOKENS, 128))
+_PREFILL_TIERS = ((64, 256, 32), (320, 512, 64), (640, 1024, 128), (1280, PREFILL_GRAPH_MAX_TOKENS, 256))
 
 
-def prefill_token_buckets(max_tokens: int) -> list[int]:
+def prefill_token_buckets(max_tokens: int, *, min_tokens: int = 1) -> list[int]:
     limit = min(max_tokens, PREFILL_GRAPH_MAX_TOKENS)
     buckets = [n for n in (1, 2, 4, 8, 16, 32) if n <= limit]
     for start, end, step in _PREFILL_TIERS:
         buckets.extend(range(start, min(end, limit) + 1, step))
     if buckets and buckets[-1] != limit:
         buckets.append(limit)
-    return buckets
+    return [n for n in buckets if n >= min_tokens]
 
 
 @cache

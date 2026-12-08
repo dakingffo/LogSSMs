@@ -20,8 +20,8 @@ from logssms.utils.mixed import prefill_token_buckets
 logger = init_logger(__name__)
 
 
-def piecewise_token_buckets(max_tokens: int) -> list[int]:
-    return prefill_token_buckets(max_tokens)
+def piecewise_token_buckets(max_tokens: int, *, min_tokens: int = 1) -> list[int]:
+    return prefill_token_buckets(max_tokens, min_tokens=min_tokens)
 
 
 def _warmup_lengths(granularity, token_budget, *, device=None):
@@ -140,10 +140,11 @@ class GraphBridge:
 
 
 class PiecewiseGraphRunner:
-    def __init__(self, model, max_tokens: int, stream: torch.cuda.Stream, pool=None):
+    def __init__(self, model, max_tokens: int, stream: torch.cuda.Stream, pool=None, *, min_tokens: int = 1):
         self.enabled = True
         self.stream = stream
-        self.buckets = piecewise_token_buckets(max_tokens)
+        self.min_tokens = min_tokens
+        self.buckets = piecewise_token_buckets(max_tokens, min_tokens=min_tokens)
         self.graphs: dict[tuple[object, Callable, int], PiecewiseGraphPiece] = {}
         self.buffers: dict[tuple, torch.Tensor] = {}
         self.pieces: set[tuple[object, Callable]] = set()
@@ -252,7 +253,7 @@ class PiecewiseGraphRunner:
             return False
         inputs = getattr(batch, "input_ids", None)
         tokens = len(inputs) if inputs is not None else sum(req.extend_len for req in batch.reqs)
-        return 0 < tokens <= self.buckets[-1]
+        return self.min_tokens <= tokens <= self.buckets[-1]
 
     @torch.inference_mode()
     def warmup(self, engine) -> None:
@@ -265,7 +266,10 @@ class PiecewiseGraphRunner:
                 engine.config.cache_config.prefill_alignment, limit, engine.config.max_running_req,
                 device=engine.device,
             ))
-        cases = sorted(cases, key=lambda lengths: (sum(lengths), lengths), reverse=True)
+        cases = sorted(
+            (lengths for lengths in cases if self.min_tokens <= sum(lengths) <= limit),
+            key=lambda lengths: (sum(lengths), lengths), reverse=True,
+        )
         logger.info_rank0(f"Preparing complete piecewise forwards: {len(cases)} cases")
         replays, padded = self.replays, self.padded_tokens
         try:

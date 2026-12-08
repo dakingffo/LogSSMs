@@ -433,13 +433,12 @@ def test_explicit_mixed_budget_fits_64_token_prefill(tmp_path):
     assert args.mixed_prefill_tokens == args.max_prefill_tokens == 64
 
 
-@pytest.mark.parametrize("mode", ("partition", "piecewise"))
+@pytest.mark.parametrize("mode", ("hybrid", "partition", "piecewise"))
 def test_prefill_graph_mode_cli_and_engine_config(tmp_path, mode):
     argv = ["--model", str(tmp_path), "--dummy-weight", "--dtype", "float32"]
-    if mode == "piecewise":
-        argv += ["--prefill-graph-mode", mode]
-    assert parse_args(argv).prefill_graph_mode == mode
-    assert EngineConfig(**config_kwargs()).prefill_graph_mode == "partition"
+    assert parse_args(argv).prefill_graph_mode == "hybrid"
+    assert parse_args([*argv, "--prefill-graph-mode", mode]).prefill_graph_mode == mode
+    assert EngineConfig(**config_kwargs()).prefill_graph_mode == "hybrid"
     assert EngineConfig(**config_kwargs(), prefill_graph_mode=mode).prefill_graph_mode == mode
 
 

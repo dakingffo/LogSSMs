@@ -170,9 +170,10 @@ def parse_args(args: list[str]) -> ServerArgs:
 
     parser.add_argument(
         "--prefill-graph-mode",
-        choices=("partition", "piecewise"),
+        choices=("hybrid", "partition", "piecewise"),
         default=ServerArgs.prefill_graph_mode,
-        help="CUDA graph strategy for pure prefill batches up to 1024 tokens.",
+        help="Hybrid uses partition graphs up to 1024 tokens and piecewise graphs from "
+             "1025 to 2048. Partition and piecewise modes use their own strategy up to 2048.",
     )
 
     parser.add_argument(

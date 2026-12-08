@@ -23,7 +23,7 @@ from logssms.models import make_model, load_target_weight
 from logssms.utils import (
     init_logger, is_sm90_supported, is_sm100_supported, torch_dtype
 )
-from logssms.utils.mixed import PREFILL_GRAPH_MAX_TOKENS
+from logssms.utils.mixed import PREFILL_GRAPH_MAX_TOKENS, PREFILL_HYBRID_PARTITION_MAX_TOKENS
 
 from .config import EngineConfig
 from .decode_graph import DecodeGraphRunner, get_free_memory, mem_GB
@@ -201,6 +201,10 @@ class Engine:
             vocab_size=config.model_config.vocab_size,
             dummy_req=self.dummy_req,
         )
+        self._init_prefill_graphs()
+
+    def _init_prefill_graphs(self) -> None:
+        config = self.config
         self.prefill_graph_runner = None
         self.piecewise_graph_runner = self.ctx.piecewise_graph_runner = None
         mixed_slots = (min(config.max_running_req, self.decode_graph_runner.max_graph_bs)
@@ -213,12 +217,15 @@ class Engine:
                 (max_slots, config.model_config.vocab_size),
                 dtype=self.dtype, device=self.device,
             )
-        if config.prefill_graph_mode == "partition":
+        mode = config.prefill_graph_mode
+        if mode in ("hybrid", "partition"):
             self.prefill_graph_runner = PrefillGraphRunner(self, graph_logits)
-        elif self.decode_graph_runner.max_graph_bs > 0:
+        min_tokens = PREFILL_HYBRID_PARTITION_MAX_TOKENS + 1 if mode == "hybrid" else 1
+        if (mode in ("hybrid", "piecewise") and self.decode_graph_runner.max_graph_bs > 0
+                and config.max_prefill_tokens >= min_tokens):
             self.piecewise_graph_runner = self.ctx.piecewise_graph_runner = PiecewiseGraphRunner(
                 self.model, min(config.max_prefill_tokens, PREFILL_GRAPH_MAX_TOKENS), self.stream,
-                pool=self.decode_graph_runner.pool,
+                pool=self.decode_graph_runner.pool, min_tokens=min_tokens,
             )
             self.piecewise_graph_runner.warmup(self)
         if config.scheduling_policy == "mixed" and config.max_running_req > 1:
@@ -389,7 +396,7 @@ class Engine:
         graph_used = prefill_graph or self.decode_graph_runner.can_use_cuda_graph(batch)
         piecewise_runner = self.piecewise_graph_runner
         graph_used = graph_used or (
-            piecewise_runner is not None and piecewise_runner.can_use_cuda_graph(batch)
+            not prefill_graph and piecewise_runner is not None and piecewise_runner.can_use_cuda_graph(batch)
         )
         with profiler.record_batch(batch, "prepare", graph_used=graph_used):
             with profiler.record_stage("pad_batch"):
@@ -475,7 +482,7 @@ class Engine:
         runner = self.prefill_graph_runner
         prefill_graph = runner is not None and runner.can_use_cuda_graph(batch)
         piecewise_runner = self.piecewise_graph_runner
-        piecewise_graph = piecewise_runner is not None and piecewise_runner.can_use_cuda_graph(batch)
+        piecewise_graph = not prefill_graph and piecewise_runner is not None and piecewise_runner.can_use_cuda_graph(batch)
         graph_used = decode_graph or prefill_graph or piecewise_graph or mixed_graph
         with profiler.record_batch(batch, "forward", graph_used=graph_used) as sample:
             sample["graph_kind"] = ("mixed" if mixed_graph else "decode" if decode_graph else

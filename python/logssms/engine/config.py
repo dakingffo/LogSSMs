@@ -25,7 +25,7 @@ class EngineConfig:
     max_running_req         : int              = 128
     scheduling_policy       : str              = "prefill-first"
     mixed_prefill_tokens    : int              = 128
-    prefill_graph_mode      : str              = "partition"
+    prefill_graph_mode      : str              = "hybrid"
     attention_backend       : str              = "auto"
     moe_backend             : str              = "auto"
     cuda_graph_bs           : list[int] | None = None
@@ -52,8 +52,8 @@ class EngineConfig:
             object.__setattr__(self, "cache_config", parser.make_config(defaults))
         if self.scheduling_policy not in ("prefill-first", "mixed"):
             raise ValueError("scheduling_policy must be prefill-first or mixed")
-        if self.prefill_graph_mode not in ("partition", "piecewise"):
-            raise ValueError("prefill_graph_mode must be partition or piecewise")
+        if self.prefill_graph_mode not in ("hybrid", "partition", "piecewise"):
+            raise ValueError("prefill_graph_mode must be hybrid, partition, or piecewise")
         alignment = self.cache_config.prefill_alignment
         if self.mixed_prefill_tokens <= 0 or self.mixed_prefill_tokens % alignment:
             raise ValueError(f"mixed_prefill_tokens must be a positive multiple of {alignment}")

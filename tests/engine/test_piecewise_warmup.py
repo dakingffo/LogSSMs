@@ -8,8 +8,9 @@ from logssms.engine import piecewise_graph
 
 
 @pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("min_tokens", [1, 5])
 @pytest.mark.parametrize("fail", [False, True])
-def test_complete_piecewise_forward_after_capture(monkeypatch, hybrid, fail):
+def test_complete_piecewise_forward_after_capture(monkeypatch, hybrid, fail, min_tokens):
     active = []
     forwarded = []
     prepared = []
@@ -17,7 +18,8 @@ def test_complete_piecewise_forward_after_capture(monkeypatch, hybrid, fail):
     runner = object.__new__(piecewise_graph.PiecewiseGraphRunner)
     runner.enabled = True
     runner.graphs = {object(): object()}
-    runner.buckets = [1, 2, 4, 8]
+    runner.min_tokens = min_tokens
+    runner.buckets = [n for n in (1, 2, 4, 8) if n >= min_tokens]
     runner.replays, runner.padded_tokens = 5, 7
 
     @contextmanager
@@ -66,7 +68,8 @@ def test_complete_piecewise_forward_after_capture(monkeypatch, hybrid, fail):
             runner.warmup(engine)
     else:
         runner.warmup(engine)
-        assert {(1,), (2,), (4,), (8,)} <= set(forwarded)
+        assert {(n,) for n in runner.buckets} <= set(forwarded)
+        assert all(min_tokens <= sum(case) <= 8 for case in forwarded)
         assert {len(case) for case in forwarded} == ({1, 2, 3, 4} if hybrid else {1})
     assert len(prepared) == len(forwarded)
     assert forwarded == released
