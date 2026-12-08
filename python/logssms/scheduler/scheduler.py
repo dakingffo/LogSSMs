@@ -303,13 +303,16 @@ class Scheduler(SchedulerIOMixin):
             if not adder.use_mixed:
                 mixed_decode_cap = 0
             if batch is not None and mixed_decode_cap > 0:
-                partition = self.engine.mixed_graph_runner.partition(tuple(req.extend_len for req in batch.reqs))
+                prefill_reqs = sorted(batch.reqs, key=lambda req: req.extend_len, reverse=True)
+                partition = self.engine.mixed_graph_runner.partition(tuple(req.extend_len for req in prefill_reqs))
+                assert partition is not None and len(partition) >= len(prefill_reqs)
+                assert all(req.extend_len <= cap for req, cap in zip(prefill_reqs, partition))
                 mixed_decode_cap = min(mixed_decode_cap, self.config.max_running_req - len(partition))
                 with self.profiler.record_schedule_step("ar_select"):
                     decode = self.ar_manager.schedule_next_batch(max_requests=mixed_decode_cap)
                 if decode is not None:
                     batch = Batch(
-                        reqs=batch.reqs + decode.reqs, phase="mixed",
+                        reqs=prefill_reqs + decode.reqs, phase="mixed",
                         num_prefill_reqs=batch.size,
                     )
                     batch.prefill_partition = partition
@@ -345,7 +348,10 @@ class Scheduler(SchedulerIOMixin):
                 self._report_stall(adder)
             return None
 
+        prefill_graph = getattr(self.engine, "prefill_graph_runner", None)
         graph_used = (
+            prefill_graph is not None and prefill_graph.can_use_cuda_graph(batch)
+        ) or (
             self.engine.piecewise_graph_runner is not None
             and self.engine.piecewise_graph_runner.can_use_cuda_graph(batch)
         ) or (

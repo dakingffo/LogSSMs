@@ -156,12 +156,13 @@ class FlashInferBackend(BaseAttnBackend):
         if self.segmented_kv:
             metadata.physical_indices = self.kvcache.project_kv_indices(metadata.indices, metadata.physical_indices)
         started = perf_counter_ns() if self.profile_plan else 0
-        event = self._plan_events.get(metadata.wrapper)
+        key = getattr(metadata.wrapper, "_pin_memory_int_workspace_buffer", metadata.wrapper)
+        event = self._plan_events.get(key)
         if event is not None:
             if not event.query():
                 event.synchronize()
         else:
-            event = self._plan_events[metadata.wrapper] = torch.cuda.Event()
+            event = self._plan_events[key] = torch.cuda.Event()
         ready = perf_counter_ns() if self.profile_plan else 0
         if isinstance(metadata.wrapper, BatchDecodeWithPagedKVCacheWrapper):
             metadata.wrapper.plan(
@@ -339,34 +340,26 @@ class FlashInferBackend(BaseAttnBackend):
 
     @cached_property
     def _mixed_float_workspaces(self):
-        return (torch.empty_like(self.float_workspace_buffer),
-                torch.empty_like(self.float_workspace_buffer))
+        return [self.float_workspace_buffer, None]
 
     @cached_property
     def _mixed_wrappers(self):
-        from flashinfer import BatchDecodeWithPagedKVCacheWrapper, BatchPrefillWithPagedKVCacheWrapper
+        return [self.prefill_wrapper, None]
 
-        return (
-            BatchPrefillWithPagedKVCacheWrapper(
-                self._mixed_float_workspaces[0], kv_layout="NHD", backend="fa2"),
-            BatchDecodeWithPagedKVCacheWrapper(
-                self._mixed_float_workspaces[1], kv_layout="NHD", backend="fa2",
-                use_tensor_cores=self.use_tensor_cores),
-        )
+    def _mixed_decode_wrapper(self):
+        from flashinfer import BatchDecodeWithPagedKVCacheWrapper
 
-    def prepare_mixed_metadata(self, batch: Batch) -> None:
-        from logssms.kernel.metadata import gather_paged_indices
-        from logssms.utils.batch import BatchIndices
+        if self._mixed_wrappers[1] is None:
+            workspace = self._mixed_float_workspaces[1] = torch.empty_like(self.float_workspace_buffer)
+            self._mixed_wrappers[1] = BatchDecodeWithPagedKVCacheWrapper(
+                workspace, kv_layout="NHD", backend="fa2", use_tensor_cores=self.use_tensor_cores,
+            )
+        return self._mixed_wrappers[1]
 
-        assert batch.is_mixed and batch.prefill_count > 0
-        page_size = getattr(self.kvcache, "attention_page_size", getattr(self.kvcache, "kv_page_size", 1))
-        packet = batch.prepared_indices
-        if packet is None:
-            packet = BatchIndices.make(batch, self.device, page_size)
-        pages = gather_paged_indices(packet, get_global_ctx().page_table)
+    def _graph_prefill_metadata(self, batch, packet, pages):
+        count = batch.prefill_count
         q = packet.cu_seqlens_q_cpu
         k = packet.cu_seqlens_k_cpu
-        count = batch.prefill_count
         first_pages = int(k[count])
         padding = packet.prefill_padding
         unused_slots = max(0, len(batch.prefill_partition) - count)
@@ -385,66 +378,111 @@ class FlashInferBackend(BaseAttnBackend):
         indices = torch.cat((pages[:first_pages], pages[:1].expand(pad_sequences)))
         seq = torch.cat((packet.seq_lens_cpu[:count], packet.seq_lens_cpu.new_ones(pad_sequences)))
         last = torch.cat((packet.last_page_len_cpu[:count], packet.last_page_len_cpu.new_ones(pad_sequences)))
-        prefill = FIMetadata(
-            qo, kv, qo.to(self.device, non_blocking=True), indices, last,
+        return FIMetadata(
+            qo, kv, packet.cu_seqlens_q_gpu[:count + 1], indices, last,
             self.qo_head_local, self.kv_head_local, self.config.head_dim,
-            page_size, "NONE", seq, self.kvcache.dtype, self._mixed_wrappers[0],
+            packet.page_size, "NONE", seq, self.kvcache.dtype, self._mixed_wrappers[0],
         )
+
+    def prepare_prefill_graph_metadata(self, batch: Batch) -> None:
+        from logssms.kernel.metadata import gather_paged_indices
+
+        assert batch.is_prefill and batch.prepared_indices is not None
+        packet = batch.prepared_indices
+        pages = gather_paged_indices(packet, get_global_ctx().page_table)
+        batch.attn_metadata = self._graph_prefill_metadata(batch, packet, pages)
+
+    def prepare_mixed_metadata(self, batch: Batch) -> None:
+        from logssms.kernel.metadata import gather_paged_indices
+        from logssms.utils.batch import BatchIndices
+
+        assert batch.is_mixed and batch.prefill_count > 0
+        page_size = getattr(self.kvcache, "attention_page_size", getattr(self.kvcache, "kv_page_size", 1))
+        packet = batch.prepared_indices
+        if packet is None:
+            packet = BatchIndices.make(batch, self.device, page_size)
+        pages = gather_paged_indices(packet, get_global_ctx().page_table)
+        prefill = self._graph_prefill_metadata(batch, packet, pages)
+        q, k, count = packet.cu_seqlens_q_cpu, packet.cu_seqlens_k_cpu, batch.prefill_count
+        first_pages = int(k[count])
         decode_q = q[count:] - q[count]
         decode = FIMetadata(
             decode_q, k[count:] - first_pages, packet.cu_seqlens_q_gpu[count:],
             pages[first_pages:], packet.last_page_len_cpu[count:],
             self.qo_head_local, self.kv_head_local, self.config.head_dim,
             page_size, "NONE", packet.seq_lens_cpu[count:], self.kvcache.dtype,
-            self._mixed_wrappers[1],
+            self._mixed_decode_wrapper(),
         )
-        batch.attn_metadata = FIMixedMetadata(prefill, decode, int(qo[-1]), count)
+        batch.attn_metadata = FIMixedMetadata(prefill, decode, int(prefill.cu_seqlens_q_cpu[-1]), count)
+
+    def _make_prefill_capture(self, source: FIMetadata, max_seq_len: int) -> FIMetadata:
+        from flashinfer import BatchPrefillWithPagedKVCacheWrapper
+
+        size = len(source.seq_lens_cpu)
+        kwargs = dict(dtype=torch.int32, device=self.device)
+        pages_per_req = div_ceil(max_seq_len, source.page_size)
+        qo = torch.empty(size + 1, **kwargs)
+        wrapper = BatchPrefillWithPagedKVCacheWrapper(
+            self._mixed_float_workspaces[0], kv_layout="NHD", backend="fa2", use_cuda_graph=True,
+            qo_indptr_buf=qo, paged_kv_indptr_buf=torch.empty_like(qo),
+            paged_kv_indices_buf=torch.empty(size * pages_per_req, **kwargs),
+            paged_kv_last_page_len_buf=torch.empty(size, **kwargs),
+        )
+        shared = self._mixed_wrappers[0]
+        wrapper._int_workspace_buffer = shared._int_workspace_buffer
+        wrapper._pin_memory_int_workspace_buffer = shared._pin_memory_int_workspace_buffer
+        if hasattr(shared, "_kv_lens_buffer"):
+            wrapper._kv_lens_buffer = shared._kv_lens_buffer
+        physical = None
+        if self.segmented_kv:
+            physical = self._capture_physical_indices(
+                "mixed_prefill", max(self.max_graph_bs, size) * pages_per_req,
+            )
+        planned = replace(source, wrapper=wrapper, cu_seqlens_q_gpu=qo, initialized=False,
+                          physical_indices=physical)
+        self._initialize_metadata_once(planned)
+        return planned
+
+    def make_prefill_capture(self, batch: Batch, max_seq_len: int) -> None:
+        batch.attn_metadata = self._make_prefill_capture(batch.attn_metadata, max_seq_len)
+
+    def _prepare_graph_replay(self, target: FIMetadata, source: FIMetadata) -> None:
+        planned = replace(source, wrapper=target.wrapper, initialized=False,
+                          physical_indices=target.physical_indices)
+        self._initialize_metadata_once(planned)
+        source.plan_cpu_ms = planned.plan_cpu_ms
+
+    def prepare_prefill_replay(self, captured: Batch, runtime: Batch) -> None:
+        self._prepare_graph_replay(captured.attn_metadata, runtime.attn_metadata)
 
     def make_mixed_capture(self, batch: Batch, max_seq_len: int) -> None:
-        from flashinfer import BatchDecodeWithPagedKVCacheWrapper, BatchPrefillWithPagedKVCacheWrapper
+        from flashinfer import BatchDecodeWithPagedKVCacheWrapper
 
         metadata = batch.attn_metadata
-        for index, field in enumerate(("prefill", "decode")):
-            source = getattr(metadata, field)
-            size = len(source.seq_lens_cpu)
-            kwargs = dict(dtype=torch.int32, device=self.device)
-            qo = torch.empty(size + 1, **kwargs)
-            kv = torch.empty(size + 1, **kwargs)
-            pages = torch.empty(size * div_ceil(max_seq_len, source.page_size), **kwargs)
-            last = torch.empty(size, **kwargs)
-            common = dict(kv_layout="NHD", backend="fa2", use_cuda_graph=True)
-            workspace = self._mixed_float_workspaces[index]
-            if field == "prefill":
-                wrapper = BatchPrefillWithPagedKVCacheWrapper(
-                    workspace, **common, qo_indptr_buf=qo, paged_kv_indptr_buf=kv,
-                    paged_kv_indices_buf=pages, paged_kv_last_page_len_buf=last)
-            else:
-                qo.copy_(source.cu_seqlens_q_cpu)
-                wrapper = BatchDecodeWithPagedKVCacheWrapper(
-                    workspace, **common, use_tensor_cores=self.use_tensor_cores,
-                    paged_kv_indptr_buffer=kv, paged_kv_indices_buffer=pages,
-                    paged_kv_last_page_len_buffer=last)
-            # Planning and replay are ordered on the model stream. The two
-            # parts need separate buffers because both plans precede replay.
-            wrapper._int_workspace_buffer = self._mixed_wrappers[index]._int_workspace_buffer
-            physical = None
-            if self.segmented_kv:
-                # Buckets share storage by phase. Size each phase for the largest graph batch.
-                capacity = self.max_graph_bs * div_ceil(max_seq_len, source.page_size)
-                physical = self._capture_physical_indices("mixed_" + field, max(capacity, pages.numel()))
-            planned = replace(source, wrapper=wrapper, cu_seqlens_q_gpu=qo, initialized=False,
-                              physical_indices=physical)
-            setattr(metadata, field, planned)
-            self._initialize_metadata_once(planned)
+        metadata.prefill = self._make_prefill_capture(metadata.prefill, max_seq_len)
+        source = metadata.decode
+        size = len(source.seq_lens_cpu)
+        kwargs = dict(dtype=torch.int32, device=self.device)
+        pages_per_req = div_ceil(max_seq_len, source.page_size)
+        wrapper = BatchDecodeWithPagedKVCacheWrapper(
+            self._mixed_float_workspaces[1], kv_layout="NHD", backend="fa2", use_cuda_graph=True,
+            use_tensor_cores=self.use_tensor_cores,
+            paged_kv_indptr_buffer=torch.empty(size + 1, **kwargs),
+            paged_kv_indices_buffer=torch.empty(size * pages_per_req, **kwargs),
+            paged_kv_last_page_len_buffer=torch.empty(size, **kwargs),
+        )
+        wrapper._int_workspace_buffer = self._mixed_wrappers[1]._int_workspace_buffer
+        physical = (self._capture_physical_indices("mixed_decode", max(self.max_graph_bs, size) * pages_per_req)
+                    if self.segmented_kv else None)
+        qo = source.cu_seqlens_q_cpu.to(self.device, non_blocking=True)
+        planned = replace(source, wrapper=wrapper, cu_seqlens_q_gpu=qo, initialized=False,
+                          physical_indices=physical)
+        metadata.decode = planned
+        self._initialize_metadata_once(planned)
 
     def prepare_mixed_replay(self, captured: Batch, runtime: Batch) -> None:
-        for field in ("prefill", "decode"):
-            source = getattr(runtime.attn_metadata, field)
-            target = getattr(captured.attn_metadata, field)
-            planned = replace(source, wrapper=target.wrapper, initialized=False,
-                              physical_indices=target.physical_indices)
-            self._initialize_metadata_once(planned)
-            source.plan_cpu_ms = planned.plan_cpu_ms
+        self._prepare_graph_replay(captured.attn_metadata.prefill, runtime.attn_metadata.prefill)
+        self._prepare_graph_replay(captured.attn_metadata.decode, runtime.attn_metadata.decode)
 
     def warmup_mixed(self, dummy_req: Request) -> None:
         logger.info_rank0("Preparing mixed attention kernels")

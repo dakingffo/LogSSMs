@@ -1,3 +1,4 @@
+from itertools import combinations_with_replacement, permutations
 from types import SimpleNamespace
 
 import pytest
@@ -5,45 +6,66 @@ import pytest
 from logssms.cache.config import LogStateCacheConfig, NaiveCacheConfig, RadixCacheConfig
 from logssms.engine.mixed_graph import MixedGraphRunner
 from logssms.scheduler.prefill import PrefillAdder
-from logssms.utils.mixed import prefill_buckets, prefill_partitions, select_prefill_partition
+from logssms.utils.mixed import (
+    full_prefill_buckets, halving_partitions, max_next_prefill_capacity,
+    prefill_buckets, select_prefill_partition,
+)
 
 
-@pytest.mark.parametrize("granularity,expected", [
-    (32, [(32,32,32,32), (64,64), (128,)]),
-    (16, [(16,)*8, (32,)*4, (64,64), (128,)]),
-    (64, [(64,64), (128,)]),
-])
-def test_partitions(granularity, expected):
-    assert prefill_partitions(128, granularity) == tuple(expected)
+@pytest.mark.parametrize("budget,step", [(128, 16), (160, 32), (448, 64), (896, 128)])
+def test_aligned_halving_partitions(budget, step):
+    parts = halving_partitions(budget, step)
+    assert parts == tuple(sorted(set(parts)))
+    assert (budget,) in parts
+    assert (step,) * (budget // step) in parts
+    assert all(sum(p) == budget and all(n % step == 0 for n in p) for p in parts)
+    assert all(tuple(sorted(p, reverse=True)) == p for p in parts)
 
 
-@pytest.mark.parametrize("budget", [64, 96, 128, 160, 192, 256])
-@pytest.mark.parametrize("alignment", [16, 32, 64])
-def test_partitions_preserve_budget_and_halve_slot_count(budget, alignment):
-    if budget % alignment:
-        with pytest.raises(ValueError):
-            prefill_partitions(budget, alignment)
-        return
-    parts = prefill_partitions(budget, alignment)
-    assert all(len(new) == (len(old) + 1) // 2 for old, new in zip(parts, parts[1:]))
-    assert len(parts[-1]) == 1
-    assert all(sum(p) == budget and all(n % alignment == 0 for n in p) for p in parts)
-    assert all(new == tuple(sum(old[i:i + 2]) for i in range(0, len(old), 2))
-               for old, new in zip(parts, parts[1:]))
+def test_aligned_halving_combines_asymmetric_and_independent_splits():
+    parts = halving_partitions(896, 128)
+    assert (512, 384) in parts
+    assert (384, 256, 256) in parts
+    assert (512, 256, 128) in parts
+    assert (256, 256, 128, 128, 128) in parts
+    assert len(prefill_buckets(128, 16)) == 17
 
 
-def test_odd_budget_retains_the_last_unpaired_slot():
-    assert prefill_partitions(160, 32) == (
-        (32, 32, 32, 32, 32), (64, 64, 32), (128, 32), (160,),
-    )
-    buckets = prefill_buckets(160, 32)
-    assert select_prefill_partition(buckets, (64, 64, 32)) == (64, 64, 32)
-    assert select_prefill_partition(buckets, (32, 32, 32, 32)) == (32,) * 5
+def test_full_prefill_bucket_schedule():
+    parts = full_prefill_buckets(8192, 16)
+    assert parts == full_prefill_buckets(1024, 16)
+    assert len(parts) == 118
+    assert parts == tuple(sorted(set(parts), key=lambda p: (sum(p), len(p), p)))
+    assert (16, 16) in parts and (16, 16) not in full_prefill_buckets(1024, 32)
+    assert (512, 384) in parts
+    assert (1024,) in parts
+    for granularity in (16, 32, 64):
+        for part in full_prefill_buckets(1024, granularity):
+            budget = sum(part)
+            if budget > 32:
+                step = max(granularity, 32 if budget <= 256 else 64 if budget <= 512 else 128)
+                assert all(cap % step == 0 for cap in part)
+            assert part == tuple(sorted(part, reverse=True))
+
+
+def test_next_capacity_matches_brute_force_over_all_assignments():
+    for partition in prefill_buckets(8, 2):
+        for count in range(len(partition) + 1):
+            for lengths in combinations_with_replacement(range(1, 6), count):
+                desc = tuple(reversed(lengths))
+                possible = [
+                    n for n in range(1, partition[0] + 1)
+                    if len(desc) < len(partition) and any(
+                        all(x <= cap for x, cap in zip(order, partition))
+                        for order in permutations((*desc, n))
+                    )
+                ]
+                assert max_next_prefill_capacity(partition, desc) == max(possible, default=0)
 
 
 @pytest.mark.parametrize("cache_config,expected", [
-    (LogStateCacheConfig(granularity=16), 50),
-    (LogStateCacheConfig(granularity=32), 32),
+    (LogStateCacheConfig(granularity=16), 80),
+    (LogStateCacheConfig(granularity=32), 37),
     (LogStateCacheConfig(granularity=64), 17),
     (NaiveCacheConfig(page_size=64), 17),
     (NaiveCacheConfig(page_size=128), 17),
@@ -68,17 +90,34 @@ def test_graph_enumeration(monkeypatch, cache_config, expected, maximum):
         )
     monkeypatch.setattr(MixedGraphRunner, "_capture_batch", capture)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: SimpleNamespace(pool=lambda: None))
-    monkeypatch.setattr(torch.cuda, "graph", lambda *a, **k: nullcontext())
+    pool = (42, 1)
+    pools = []
+    def graph(_graph, *, pool, stream):
+        pools.append(pool)
+        return nullcontext()
+    monkeypatch.setattr(torch.cuda, "graph", graph)
     monkeypatch.setattr("logssms.engine.mixed_graph.logger.info_rank0", lambda _: None)
     engine = SimpleNamespace(
         config=SimpleNamespace(mixed_prefill_tokens=128, cache_config=cache_config,
                                max_running_req=maximum, scheduling_policy="mixed"),
-        decode_graph_runner=SimpleNamespace(max_graph_bs=maximum),
+        decode_graph_runner=SimpleNamespace(max_graph_bs=maximum, pool=pool),
+        prefill_graph_runner=SimpleNamespace(pool=pool),
         attn_backend=SimpleNamespace(make_mixed_capture=lambda *a: None),
-        ctx=SimpleNamespace(forward_batch=lambda _: nullcontext()),
-        model=SimpleNamespace(forward=lambda: None), max_seq_len=1024, stream=None,
+        model=SimpleNamespace(forward=lambda: torch.ones(current.sample_indices.numel(), 4)),
+        max_seq_len=1024, stream=None,
     )
-    runner = MixedGraphRunner(engine)
+    def forward_batch(batch):
+        nonlocal current
+        current = batch
+        return nullcontext()
+
+    current = None
+    engine.ctx = SimpleNamespace(forward_batch=forward_batch)
+    logits_buf = torch.empty(maximum, 4)
+    runner = MixedGraphRunner(engine, logits_buf)
+    assert runner.pool == pool and all(handle == pool for handle in pools)
+    assert runner.logits_buf is logits_buf
+    assert not hasattr(next(iter(runner.graphs.values())), "logits")
     if maximum == 32:
         assert len(runner.graphs) == expected
     assert all(size > len(p) for size, p in made)
@@ -113,25 +152,27 @@ def test_prefill_bucket_capacities(budget, alignment, capacities):
     assert sorted({sum(p) for p in buckets}) == capacities
     assert len(buckets) == len(set(buckets))
     for capacity in capacities:
-        assert {p for p in buckets if sum(p) == capacity} == set(prefill_partitions(capacity, alignment))
+        assert {p for p in buckets if sum(p) == capacity} == set(halving_partitions(capacity, alignment))
 
 
 @pytest.mark.parametrize("alignment,lengths,expected", [
     (32, [1], (32,)), (32, [32], (32,)), (32, [33], (64,)),
     (32, [65], (128,)), (32, [20,20], (32,32)),
     (32, [60,20], (64,64)), (32, [20,60], (64,64)),
-    (32, [20,20,20], (32,32,32,32)), (32, [32]*4, (32,)*4),
+    (32, [20,20,20], (64,32,32)), (32, [32]*4, (32,)*4),
     (16, [1], (16,)), (16, [1,1], (16,16)),
-    (16, [30,10,10], (32,32,32,32)),
+    (16, [30,10,10], (32,16,16)),
     (64, [1], (64,)), (64, [1,1], (64,64)),
 ])
-def test_select_smallest_bucket_without_reordering(alignment, lengths, expected):
+def test_select_smallest_bucket_for_any_order(alignment, lengths, expected):
     runner = MixedGraphRunner.__new__(MixedGraphRunner)
     runner.buckets = prefill_buckets(128, alignment)
     runner.admission_buckets = runner.buckets
     runner.sizes = [2,4,8,16,32]
     partition = runner.partition(lengths)
     assert partition == expected
+    assert all(runner.partition(order) == expected for order in permutations(lengths))
+    assert runner.partition([129]) is None
     batch = SimpleNamespace(is_mixed=True, hidden_captor=None, size=len(lengths)+1,
                             prefill_partition=(),
                             prefill_reqs=[SimpleNamespace(extend_len=n) for n in lengths],
@@ -146,14 +187,16 @@ def test_select_smallest_bucket_without_reordering(alignment, lengths, expected)
 
 @pytest.mark.parametrize("lengths,expected", [
     ([32,32,32,32], [32,32,32,32]),
-    ([64,32,32], [64,32]),
+    ([64,32,32], [64,32,32]),
     ([32,96], [32,64]),
     ([100,1,1], [100]),
-    ([1,100,1], [1,64]),
+    ([1,100,1], [1,64,1]),
+    ([16,64,16], [16,64,16]),
+    ([32,16,64], [32,16,64]),
 ])
 def test_fcfs_chunk_limits_do_not_skip_or_reorder(lengths, expected):
     adder = PrefillAdder(8192, None, None, mixed_token_budget=128,
-                        mixed_partitions=prefill_partitions(128,32))
+                        mixed_partitions=prefill_buckets(128,32))
     admitted = []
     for n in lengths:
         adder._select_budget(n)

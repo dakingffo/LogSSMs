@@ -15,6 +15,7 @@ from logssms.core import (
     Context 
 )
 from logssms.utils import init_logger
+from logssms.utils.mixed import max_next_prefill_capacity
 
 from .ar import ForwardInput, ForwardOutput
 
@@ -84,9 +85,9 @@ class PrefillAdder:
     def _chunk_budget(self, remain_len: int) -> int:
         if not self.use_mixed or not self.mixed_partitions:
             return self.token_budget
-        index = len(self._mixed_lengths)
-        candidates = [p[index] for p in self.mixed_partitions if len(p) > index
-                      and all(n <= cap for n, cap in zip(self._mixed_lengths, p))]
+        desc = sorted(self._mixed_lengths, reverse=True)
+        candidates = [capacity for p in self.mixed_partitions
+                      if (capacity := max_next_prefill_capacity(p, desc)) > 0]
         if not candidates:
             return 0
         desired = min(remain_len, self.token_budget)

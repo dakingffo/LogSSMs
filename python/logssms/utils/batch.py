@@ -82,6 +82,11 @@ class BatchIndices:
         return cls._make(batch, device, page_size, split=batch.prefill_count)
 
     @classmethod
+    def make_prefill_graph(cls, batch, device, page_size: int):
+        assert batch.is_prefill and batch.prefill_token_capacity >= batch.prefill_tokens
+        return cls._make_general(batch, device, page_size)[0]
+
+    @classmethod
     def _make_decode(cls, batch, device: torch.device, page_size: int):
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
@@ -180,7 +185,7 @@ class BatchIndices:
         pages = [(length + page_size - 1) // page_size for length in lengths]
         cu_q = list(accumulate(extended, initial=0))
         cu_k = list(accumulate(pages, initial=0))
-        padding_after = batch.prefill_count if batch.is_mixed else 0
+        padding_after = batch.prefill_count if batch.prefill_token_capacity else 0
         padding = max(0, batch.prefill_token_capacity - cu_q[padding_after]) if padding_after else 0
         counts = batch.cache_metadata.replay_counts if batch.cache_metadata is not None else None
         if counts is None:

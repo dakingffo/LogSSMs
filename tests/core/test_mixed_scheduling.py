@@ -84,7 +84,7 @@ def scheduler(monkeypatch, count=3, max_running=8, budget=16, policy="mixed", ad
 
 @pytest.mark.parametrize("count,limit,budget,size", [
     (1, 8, 16, 4), (2, 8, 16, 5), (3, 8, 16, 6),
-    (8, 6, 16, 5), (15, 16, 16, 15), (8, 8, 2, 5),
+    (8, 6, 16, 6), (15, 16, 16, 16), (8, 8, 2, 5),
     (20, 32, 32, 23), (20, 24, 32, 23),
 ])
 def test_mixed_request_capacity_and_only_selected_prefill_analyzed(monkeypatch, count, limit, budget, size):
@@ -140,6 +140,32 @@ def test_mixed_admission_respects_partition_capacities(monkeypatch):
     assert len(batch.decode_reqs) == 2 and batch.size == 4
     assert seen == [(24, 128), (25, 92), (26, 40)]
     assert [p.uid for p in s.prefill_manager.pending_list] == [26, 27]
+
+
+@pytest.mark.parametrize("lengths", [(16, 64, 16), (32, 16, 64)])
+def test_mixed_admits_fcfs_then_sorts_prefill_rows(monkeypatch, lengths):
+    s, _ = scheduler(monkeypatch, count=2)
+    arrivals = dict(zip((24, 25, 26), lengths, strict=True))
+    seen = []
+
+    def add(adder, pending):
+        length = arrivals[pending.uid]
+        assert adder._remaining_prefill_budget(length) >= length
+        seen.append(pending.uid)
+        adder._mixed_lengths.append(length)
+        adder.token_budget -= length
+        cls = ChunkedRequest if pending.uid == 25 else Request
+        return cls(torch.zeros(length, dtype=torch.int32), pending.uid, 0, 20,
+                   pending.uid, pending.sampling_params, None, length + 20)
+
+    monkeypatch.setattr(PrefillAdder, "try_add_one", add)
+    batch = s._schedule_next_batch()
+    assert seen == [24, 25, 26]
+    assert [req.extend_len for req in batch.prefill_reqs] == sorted(lengths, reverse=True)
+    assert batch.prefill_partition == (64, 32, 32)
+    assert [req.uid for req in batch.decode_reqs] == [1, 2]
+    assert [pending.uid for pending in s.prefill_manager.pending_list] == [25]
+    assert s.prefill_manager.pending_list[0].chunked_req in batch.prefill_reqs
 
 
 @pytest.mark.parametrize("head_len,tail_len,cached_len,chunked,phase,lengths,pending", [
@@ -405,6 +431,16 @@ def test_explicit_mixed_budget_fits_64_token_prefill(tmp_path):
         "--scheduling-policy", "mixed", "--max-prefill-tokens", "64", "--mixed-prefill-tokens", "64",
     ])
     assert args.mixed_prefill_tokens == args.max_prefill_tokens == 64
+
+
+@pytest.mark.parametrize("mode", ("partition", "piecewise"))
+def test_prefill_graph_mode_cli_and_engine_config(tmp_path, mode):
+    argv = ["--model", str(tmp_path), "--dummy-weight", "--dtype", "float32"]
+    if mode == "piecewise":
+        argv += ["--prefill-graph-mode", mode]
+    assert parse_args(argv).prefill_graph_mode == mode
+    assert EngineConfig(**config_kwargs()).prefill_graph_mode == "partition"
+    assert EngineConfig(**config_kwargs(), prefill_graph_mode=mode).prefill_graph_mode == mode
 
 
 @pytest.mark.parametrize("args", [

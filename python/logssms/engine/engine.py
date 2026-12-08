@@ -23,11 +23,13 @@ from logssms.models import make_model, load_target_weight
 from logssms.utils import (
     init_logger, is_sm90_supported, is_sm100_supported, torch_dtype
 )
+from logssms.utils.mixed import PREFILL_GRAPH_MAX_TOKENS
 
 from .config import EngineConfig
 from .decode_graph import DecodeGraphRunner, get_free_memory, mem_GB
 from .piecewise_graph import PiecewiseGraphRunner
 from .mixed_graph import MixedGraphRunner
+from .prefill_graph import PrefillGraphRunner
 from .profile import EngineProfiler
 from .sample import BatchSamplingArgs, Sampler
 
@@ -184,8 +186,6 @@ class Engine:
         )
 
         speculative_skip_graphs = config.enable_specualtive_decoding
-        if config.scheduling_policy == "mixed" and config.max_running_req > 1:
-            self.attn_backend.warmup_mixed(self.dummy_req)
         self.decode_graph_runner = DecodeGraphRunner(
             stream=self.stream,
             device=self.device,
@@ -201,16 +201,30 @@ class Engine:
             vocab_size=config.model_config.vocab_size,
             dummy_req=self.dummy_req,
         )
-        piecewise_tokens = config.max_prefill_tokens
-        self.piecewise_graph_runner = self.ctx.piecewise_graph_runner = (
-            PiecewiseGraphRunner(
-                self.model, piecewise_tokens, self.stream,
+        self.prefill_graph_runner = None
+        self.piecewise_graph_runner = self.ctx.piecewise_graph_runner = None
+        mixed_slots = (min(config.max_running_req, self.decode_graph_runner.max_graph_bs)
+                       if config.scheduling_policy == "mixed" else 0)
+        prefill_slots = max(map(len, PrefillGraphRunner.buckets_for(self)), default=0)
+        max_slots = max(prefill_slots, mixed_slots if mixed_slots >= 2 else 0)
+        graph_logits = None
+        if max_slots:
+            graph_logits = torch.empty(
+                (max_slots, config.model_config.vocab_size),
+                dtype=self.dtype, device=self.device,
             )
-            if self.decode_graph_runner.max_graph_bs > 0 else None
-        )
-        if self.piecewise_graph_runner is not None:
+        if config.prefill_graph_mode == "partition":
+            self.prefill_graph_runner = PrefillGraphRunner(self, graph_logits)
+        elif self.decode_graph_runner.max_graph_bs > 0:
+            self.piecewise_graph_runner = self.ctx.piecewise_graph_runner = PiecewiseGraphRunner(
+                self.model, min(config.max_prefill_tokens, PREFILL_GRAPH_MAX_TOKENS), self.stream,
+                pool=self.decode_graph_runner.pool,
+            )
             self.piecewise_graph_runner.warmup(self)
-        self.mixed_graph_runner = MixedGraphRunner(self)
+        if config.scheduling_policy == "mixed" and config.max_running_req > 1:
+            self.attn_backend.warmup_mixed(self.dummy_req)
+        self.mixed_graph_runner = MixedGraphRunner(self, graph_logits)
+        torch.cuda.empty_cache()
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
         torch.distributed.init_process_group(
@@ -269,16 +283,24 @@ class Engine:
                 ):
                     return self._prepare_mixed_batch(batch, cache_manager)
             return self._prepare_mixed_batch(batch, cache_manager)
+        runner = self.prefill_graph_runner
+        prefill_graph = runner is not None and runner.order_batch(batch)
         if self.profiler.enabled:
-            return self._prepare_batch_profiled(batch, cache_manager)
+            return self._prepare_batch_profiled(batch, cache_manager, prefill_graph=prefill_graph)
         self.decode_graph_runner.pad_batch(batch)
         cache_manager.allocate(batch.reqs, phase=batch.phase)
         cache_manager.prepare_batch(batch)
-        input_mapping, write_mapping = self._prepare_indices(batch)
-        self.attn_backend.prepare_metadata(batch)
-        if self.config.model_config.is_hybrid:
-            self.linear_attn_backend.prepare_metadata(batch)
-        sample_args = self.sampler.prepare(batch)
+        if prefill_graph:
+            input_mapping, write_mapping = runner.prepare_indices(self, batch)
+            self.attn_backend.prepare_prefill_graph_metadata(batch)
+            runner.prepare_linear_metadata(batch)
+            sample_args = self._prepare_graph_sampling(batch)
+        else:
+            input_mapping, write_mapping = self._prepare_indices(batch)
+            self.attn_backend.prepare_metadata(batch)
+            if self.config.model_config.is_hybrid:
+                self.linear_attn_backend.prepare_metadata(batch)
+            sample_args = self.sampler.prepare(batch)
         return ForwardInput(
             batch=batch,
             sample_args=sample_args,
@@ -297,6 +319,7 @@ class Engine:
         batch.prefill_partition = batch.prefill_partition or self.mixed_graph_runner.partition(
             tuple(req.extend_len for req in prefill.reqs)
         )
+        assert batch.prefill_partition is not None and len(batch.prefill_partition) >= prefill.size
         slots = len(batch.prefill_partition) + decode.size
         size = self.mixed_graph_runner.padded_size(slots)
         decode.padded_reqs = decode.reqs + [self.dummy_req] * (size - slots)
@@ -351,14 +374,19 @@ class Engine:
                     prefill, decode, batch.prefill_token_capacity, len(batch.prefill_partition),
                 )
         with stage("sampler_prepare"):
-            params = [req.sampling_params for req in batch.reqs if not isinstance(req, ChunkedRequest)]
             batch.sample_indices, batch.sample_req_indices = packet.sample_tuple
-            sample_args = self.sampler.prepare_params(params)
+            sample_args = self._prepare_graph_sampling(batch)
         return ForwardInput(batch, sample_args, mapping, writes)
 
-    def _prepare_batch_profiled(self, batch: Batch, cache_manager) -> ForwardInput:
+    def _prepare_graph_sampling(self, batch: Batch) -> BatchSamplingArgs:
+        return self.sampler.prepare_params([
+            req.sampling_params for req in batch.reqs if not isinstance(req, ChunkedRequest)
+        ])
+
+    def _prepare_batch_profiled(self, batch: Batch, cache_manager, *, prefill_graph=False) -> ForwardInput:
         profiler = self.profiler
-        graph_used = self.decode_graph_runner.can_use_cuda_graph(batch)
+        runner = self.prefill_graph_runner
+        graph_used = prefill_graph or self.decode_graph_runner.can_use_cuda_graph(batch)
         piecewise_runner = self.piecewise_graph_runner
         graph_used = graph_used or (
             piecewise_runner is not None and piecewise_runner.can_use_cuda_graph(batch)
@@ -371,14 +399,21 @@ class Engine:
             with profiler.record_stage("cache_prepare"):
                 cache_manager.prepare_batch(batch)
             with profiler.record_stage("positions_mappings"):
-                input_mapping, write_mapping = self._prepare_indices(batch)
+                input_mapping, write_mapping = (
+                    runner.prepare_indices(self, batch) if prefill_graph else self._prepare_indices(batch)
+                )
             with profiler.record_stage("attention_metadata"):
-                self.attn_backend.prepare_metadata(batch)
+                if prefill_graph:
+                    self.attn_backend.prepare_prefill_graph_metadata(batch)
+                else:
+                    self.attn_backend.prepare_metadata(batch)
             with profiler.record_stage("linear_metadata"):
-                if self.config.model_config.is_hybrid:
+                if prefill_graph:
+                    runner.prepare_linear_metadata(batch)
+                elif self.config.model_config.is_hybrid:
                     self.linear_attn_backend.prepare_metadata(batch)
             with profiler.record_stage("sampler_prepare"):
-                sample_args = self.sampler.prepare(batch)
+                sample_args = self._prepare_graph_sampling(batch) if prefill_graph else self.sampler.prepare(batch)
         return ForwardInput(batch, sample_args, input_mapping, write_mapping)
 
     def prepare_profile_result(self) -> dict | None:
@@ -408,6 +443,8 @@ class Engine:
                 logits = self.mixed_graph_runner.replay(batch)
             elif self.decode_graph_runner.can_use_cuda_graph(batch):
                 logits = self.decode_graph_runner.replay(batch)
+            elif self.prefill_graph_runner is not None and self.prefill_graph_runner.can_use_cuda_graph(batch):
+                logits = self.prefill_graph_runner.replay(batch)
             else:
                 logits = self.model.forward()
         self.cache_manager.after_forward(batch)
@@ -421,24 +458,30 @@ class Engine:
     def _sample_batch(self, logits: torch.Tensor, batch: Batch, args: BatchSamplingArgs) -> torch.Tensor:
         if batch.is_verify:
             return self.sampler.reject_sample(logits, batch).to(torch.int32)
+        selected = batch.sample_req_indices
+        if selected is not None and not selected.numel():
+            return selected.new_full((batch.size,), -1, dtype=torch.int32)
         tokens = self.sampler.sample(logits[:batch.size], args).to(torch.int32)
-        if batch.is_mixed:
-            assert batch.sample_req_indices is not None
-            if len(batch.sample_req_indices) != batch.size:
-                output = tokens.new_full((batch.size,), -1)
-                output.scatter_(0, batch.sample_req_indices, tokens)
-                return output
+        if selected is not None and len(selected) != batch.size:
+            output = tokens.new_full((batch.size,), -1)
+            output.scatter_(0, selected, tokens)
+            return output
         return tokens
 
     def _forward_batch_profiled(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         profiler = self.profiler
         decode_graph = self.decode_graph_runner.can_use_cuda_graph(batch)
         mixed_graph = batch.is_mixed and self.mixed_graph_runner.can_use_cuda_graph(batch)
+        runner = self.prefill_graph_runner
+        prefill_graph = runner is not None and runner.can_use_cuda_graph(batch)
         piecewise_runner = self.piecewise_graph_runner
         piecewise_graph = piecewise_runner is not None and piecewise_runner.can_use_cuda_graph(batch)
-        graph_used = decode_graph or piecewise_graph or mixed_graph
+        graph_used = decode_graph or prefill_graph or piecewise_graph or mixed_graph
         with profiler.record_batch(batch, "forward", graph_used=graph_used) as sample:
-            sample["graph_kind"] = "mixed" if mixed_graph else "decode" if decode_graph else "piecewise" if piecewise_graph else None
+            sample["graph_kind"] = ("mixed" if mixed_graph else "decode" if decode_graph else
+                                    "prefill" if prefill_graph else "piecewise" if piecewise_graph else None)
+            if prefill_graph:
+                sample["prefill_partition"] = batch.prefill_partition
             if piecewise_graph:
                 sample["piece_bucket_tokens"] = piecewise_runner.token_bucket(len(batch.input_ids))
             if self.config.model_config.is_hybrid:
@@ -459,6 +502,8 @@ class Engine:
                         logits = self.mixed_graph_runner.replay(batch, profiler=profiler)
                 elif decode_graph:
                     logits = self.decode_graph_runner.replay(batch, profiler=profiler)
+                elif prefill_graph:
+                    logits = runner.replay(batch, profiler=profiler)
                 else:
                     replays = piecewise_runner.replays if piecewise_graph else 0
                     padded = piecewise_runner.padded_tokens if piecewise_graph else 0
@@ -482,6 +527,8 @@ class Engine:
     def shutdown(self) -> None:
         self.cache_manager.shutdown()
         self.mixed_graph_runner.destroy_cuda_graphs()
+        if self.prefill_graph_runner is not None:
+            self.prefill_graph_runner.destroy_cuda_graphs()
         if self.piecewise_graph_runner is not None:
             self.piecewise_graph_runner.destroy_cuda_graphs()
         self.decode_graph_runner.destroy_cuda_graphs()

@@ -14,22 +14,14 @@ from logssms.core import Batch, Request
 from logssms.kernel.metadata import make_batch_mapping
 from logssms.utils import init_logger, nvtx_annotate
 from logssms.utils.batch import BatchIndices
+from logssms.utils.mixed import prefill_token_buckets
 
 
 logger = init_logger(__name__)
 
 
 def piecewise_token_buckets(max_tokens: int) -> list[int]:
-    if max_tokens < 1:
-        return []
-    buckets = [1, 2, 4, 8, 16, 32]
-    buckets += list(range(64, min(max_tokens, 1024) + 1, 32))
-    buckets += list(range(1088, min(max_tokens, 4096) + 1, 64))
-    buckets += list(range(4224, max_tokens + 1, 128))
-    buckets = [size for size in buckets if size <= max_tokens]
-    if buckets[-1] != max_tokens:
-        buckets.append(max_tokens)
-    return buckets
+    return prefill_token_buckets(max_tokens)
 
 
 def _warmup_lengths(granularity, token_budget, *, device=None):
@@ -148,14 +140,14 @@ class GraphBridge:
 
 
 class PiecewiseGraphRunner:
-    def __init__(self, model, max_tokens: int, stream: torch.cuda.Stream):
+    def __init__(self, model, max_tokens: int, stream: torch.cuda.Stream, pool=None):
         self.enabled = True
         self.stream = stream
         self.buckets = piecewise_token_buckets(max_tokens)
         self.graphs: dict[tuple[object, Callable, int], PiecewiseGraphPiece] = {}
         self.buffers: dict[tuple, torch.Tensor] = {}
         self.pieces: set[tuple[object, Callable]] = set()
-        self.pool = None
+        self.pool = pool
         self.replays = 0
         self.padded_tokens = 0
         self.capture_seconds = 0.0

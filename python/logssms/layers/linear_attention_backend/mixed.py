@@ -1,4 +1,4 @@
-"""Fixed-capacity metadata for mixed prefill/decode graph buckets.
+"""Fixed-capacity linear metadata for prefill and mixed graph buckets.
 
 Prepare ordinary metadata with actual token lengths first, then normalize outside
 capture. Buckets must fix prefill request count, token capacity, padded decode
@@ -56,41 +56,25 @@ def _packed_pad(
     )
 
 
-def prepare_mixed_linear_metadata(
-    prefill: Batch,
-    decode: Batch,
-    prefill_capacity: int,
-    prefill_slots: int | None = None,
-) -> tuple[LinearAttnMetadata | LogStateLinearAttnMetadata,
-           LinearAttnMetadata | LogStateLinearAttnMetadata]:
-    """Normalize already-prepared metadata, install it, and return both dataclasses.
-
-    Inputs to the prefill forward must have exactly ``prefill_capacity`` rows;
-    only the first sum(req.extend_len) output rows are meaningful. Unused
-    prefill slots have zero-length sequences and disabled State writes. Decode must already be
-    prepared for its padded bucket size, with ordinary dummy-request slots.
-
-    GDN and Mamba2 support standard and LogState caches.
-    Pure-path metadata objects/tensors are never modified. Call on fresh ordinary
-    metadata before each replay, then copy into the captured dataclasses.
-    """
-    pm, dm = prefill.linear_attn_metadata, decode.linear_attn_metadata
-    if not isinstance(pm, (LinearAttnMetadata, LogStateLinearAttnMetadata)):
-        raise TypeError("mixed prefill requires prepared linear metadata")
-    if type(dm) is not type(pm) or pm.phase != "prefill" or dm.phase != "decode":
-        raise ValueError("mixed metadata requires matching prefill/decode backends")
+def prepare_prefill_linear_metadata(
+    prefill: Batch, prefill_capacity: int, prefill_slots: int | None = None,
+) -> LinearAttnMetadata | LogStateLinearAttnMetadata:
+    """Pad actual-length metadata with zero-length requests and disabled state writes."""
+    pm = prefill.linear_attn_metadata
+    if not isinstance(pm, (LinearAttnMetadata, LogStateLinearAttnMetadata)) or pm.phase != "prefill":
+        raise TypeError("graph prefill requires prepared linear metadata")
     lengths = [req.extend_len for req in prefill.reqs]
     if not lengths or any(length <= 0 for length in lengths):
-        raise ValueError("mixed prefill requires nonempty positive request lengths")
+        raise ValueError("graph prefill requires nonempty positive request lengths")
     if prefill_capacity < sum(lengths):
-        raise ValueError("actual prefill length exceeds mixed graph capacity")
+        raise ValueError("actual prefill length exceeds graph capacity")
     indices = pm.prefill_indices
     if indices is None or len(indices.cu_seqlens) != len(lengths) + 1:
         raise ValueError("prepare ordinary actual-length metadata before normalization")
     requests = len(lengths)
     slots = requests if prefill_slots is None else prefill_slots
     if not requests <= slots <= prefill_capacity:
-        raise ValueError("invalid mixed prefill slot count")
+        raise ValueError("invalid prefill graph slot count")
 
     if isinstance(pm, LogStateLinearAttnMetadata):
         from logssms.core import get_global_ctx
@@ -110,7 +94,7 @@ def prepare_mixed_linear_metadata(
         )
     chunk_capacity = len(packed.chunk_indices)
     if pm.chunk_write_slots is None or pm.conv_token_slots is None:
-        raise ValueError("mixed prefill requires direct-write metadata")
+        raise ValueError("graph prefill requires direct-write metadata")
     updates = dict(
         prefill_indices=packed,
         chunk_write_slots=pad(pm.chunk_write_slots, chunk_capacity, -1),
@@ -142,16 +126,27 @@ def prepare_mixed_linear_metadata(
                     pm.conv_read_granules, pm.conv_read_granules[:1].expand(missing),
                 )),
             )
+    pad.finish()
+    prefill.linear_attn_metadata = replace(pm, **updates)
+    return prefill.linear_attn_metadata
+
+
+def prepare_mixed_linear_metadata(
+    prefill: Batch, decode: Batch, prefill_capacity: int, prefill_slots: int | None = None,
+) -> tuple[LinearAttnMetadata | LogStateLinearAttnMetadata,
+           LinearAttnMetadata | LogStateLinearAttnMetadata]:
+    pm, dm = prefill.linear_attn_metadata, decode.linear_attn_metadata
+    if type(dm) is not type(pm) or dm.phase != "decode":
+        raise ValueError("mixed metadata requires matching prefill/decode backends")
+    pm = prepare_prefill_linear_metadata(prefill, prefill_capacity, prefill_slots)
     decode_updates = {}
     if isinstance(dm, LinearAttnMetadata):
         for name in ("slots", "read_slots", "write_slots"):
             tensor = getattr(dm, name)
             if tensor is not None:
                 decode_updates[name] = tensor.to(torch.int64)
-    pad.finish()
-    normalized = replace(pm, **updates), replace(dm, **decode_updates)
-    prefill.linear_attn_metadata, decode.linear_attn_metadata = normalized
-    return normalized
+    decode.linear_attn_metadata = replace(dm, **decode_updates)
+    return pm, decode.linear_attn_metadata
 
 
 class MixedLinearCopyPlan:
@@ -217,4 +212,4 @@ class MixedLinearCopyPlan:
             self.tensors[i][1].copy_(sources[i])
 
 
-__all__ = ["prepare_mixed_linear_metadata", "MixedLinearCopyPlan"]
+__all__ = ["prepare_prefill_linear_metadata", "prepare_mixed_linear_metadata", "MixedLinearCopyPlan"]

@@ -100,6 +100,7 @@ class DecodeGraphRunner:
         self.dummy_req = dummy_req
         self.stream = stream
         self.device = device
+        self.pool = None
         self._capture_graphs(max_seq_len, vocab_size, model)
 
     def _capture_graphs(self, max_seq_len: int, vocab_size: int, model: BaseLLMModel):
@@ -129,7 +130,6 @@ class DecodeGraphRunner:
             unit="batch",
             disable=not get_tp_info().is_primary(),
         )
-        pool = None
         for bs in pbar:
             free_memory = get_free_memory(self.device)
             pbar.desc = f"Capturing graphs: bs = {bs:<3} | avail_mem = {mem_GB(free_memory)}"
@@ -143,10 +143,10 @@ class DecodeGraphRunner:
                 self.linear_attn_backend.prepare_for_capture(batch)
             with get_global_ctx().forward_batch(batch):
                 self.buffer.logits[:bs] = model.forward()
-                with torch.cuda.graph(graph, pool=pool, stream=self.stream):
+                with torch.cuda.graph(graph, pool=self.pool, stream=self.stream):
                     self.buffer.logits[:bs] = model.forward()
-            if pool is None:
-                pool = graph.pool()
+            if self.pool is None:
+                self.pool = graph.pool()
             self.graphs[bs] = graph
 
         free_memory = get_free_memory(self.device)

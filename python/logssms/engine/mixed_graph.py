@@ -24,13 +24,18 @@ logger = init_logger(__name__)
 class MixedGraph:
     graph : torch.cuda.CUDAGraph
     batch : Batch
-    logits: torch.Tensor
     linear_copy: MixedLinearCopyPlan | None = None
 
 
 class MixedGraphRunner:
-    def __init__(self, engine):
+    def __init__(self, engine, logits_buf: torch.Tensor | None):
         self.graphs = {}
+        self.logits_buf = logits_buf
+        self.pool = (
+            getattr(getattr(engine, "prefill_graph_runner", None), "pool", None)
+            or getattr(getattr(engine, "piecewise_graph_runner", None), "pool", None)
+            or engine.decode_graph_runner.pool
+        )
         self.sizes = []
         self.capacity = engine.config.mixed_prefill_tokens
         self.buckets = prefill_buckets(self.capacity, engine.config.cache_config.prefill_alignment)
@@ -43,7 +48,7 @@ class MixedGraphRunner:
         self.sizes = sorted({maximum, *(1 << n for n in range(1, maximum.bit_length()))})
         if maximum >= 24 and 24 not in self.sizes:
             self.sizes.insert(bisect_left(self.sizes, 24), 24)
-        pool = None
+        assert self.pool is not None and self.logits_buf is not None
         for size in reversed(self.sizes):
             for partition in reversed(self.buckets):
                 count = len(partition)
@@ -51,13 +56,12 @@ class MixedGraphRunner:
                     continue
                 batch = self._capture_batch(engine, size, partition)
                 self.backend.make_mixed_capture(batch, engine.max_seq_len)
+                output = self.logits_buf[:len(batch.sample_indices)]
                 with engine.ctx.forward_batch(batch):
                     engine.model.forward()
                     graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, pool=pool, stream=engine.stream):
-                        logits = engine.model.forward()
-                if pool is None:
-                    pool = graph.pool()
+                    with torch.cuda.graph(graph, pool=self.pool, stream=engine.stream):
+                        output.copy_(engine.model.forward())
                 linear_copy = (MixedLinearCopyPlan(tuple(part.linear_attn_metadata for part in batch.mixed_parts))
                                if self.linear_backend is not None else None)
                 copy_metadata(
@@ -66,15 +70,16 @@ class MixedGraphRunner:
                 )
                 if linear_copy is not None:
                     linear_copy.copy(tuple(part.linear_attn_metadata for part in batch.mixed_parts))
-                self.graphs[size, partition] = MixedGraph(graph, batch, logits, linear_copy)
+                self.graphs[size, partition] = MixedGraph(graph, batch, linear_copy)
         logger.info_rank0(f"Captured {len(self.graphs)} mixed CUDA graphs: prefill={self.capacity}, requests={self.sizes}")
 
     def _capture_batch(self, engine, size, partition):
         count = len(partition)
+        lengths = (min(capacity, engine.max_seq_len) for capacity in partition)
         prefill = Batch([
-            replace(engine.dummy_req, input_ids=torch.zeros(capacity, dtype=torch.int32),
-                    max_device_len=capacity + 1)
-            for capacity in partition
+            replace(engine.dummy_req, input_ids=torch.zeros(length, dtype=torch.int32),
+                    max_device_len=length + 1)
+            for length in lengths
         ], "prefill")
         decode = Batch([engine.dummy_req] * (size - count), "decode")
         prefill.padded_reqs, decode.padded_reqs = prefill.reqs, decode.reqs
@@ -90,7 +95,9 @@ class MixedGraphRunner:
         page_size = getattr(engine.kv_cache, "attention_page_size", getattr(engine.kv_cache, "kv_page_size", 1))
         packet, pp, dp = BatchIndices.make_mixed(batch, engine.device, page_size)
         batch.prepared_indices = packet
-        batch.positions, mapping, batch.out_loc = make_batch_mapping(packet, engine.page_table, decode=True)
+        batch.positions, mapping, batch.out_loc = make_batch_mapping(
+            packet, engine.page_table, decode=True, dummy_row=engine.dummy_req.table_idx,
+        )
         packet.token_table_ids = mapping[0]
         offset = 0
         for part, indices in ((prefill, pp), (decode, dp)):
@@ -100,11 +107,11 @@ class MixedGraphRunner:
             indices.token_table_ids = mapping[0][offset:end]
             if self.linear_backend is not None:
                 self.linear_backend.prepare_metadata(part)
-            offset = end
+            offset = batch.prefill_token_capacity if part is prefill else end
         if self.linear_backend is not None:
-            prepare_mixed_linear_metadata(prefill, decode, batch.prefill_token_capacity)
+            prepare_mixed_linear_metadata(prefill, decode, batch.prefill_token_capacity, count)
         self.backend.prepare_mixed_metadata(batch)
-        batch.input_ids = torch.zeros(packet.num_tokens, dtype=torch.int32, device=engine.device)
+        batch.input_ids = torch.zeros(len(batch.positions), dtype=torch.int32, device=engine.device)
         batch.sample_indices, batch.sample_req_indices = packet.sample_tuple
         return batch
 
@@ -118,6 +125,8 @@ class MixedGraphRunner:
         partition = batch.prefill_partition or self.partition(
             tuple(req.extend_len for req in batch.prefill_reqs)
         )
+        if partition is None:
+            return None
         return self.padded_size(len(batch.decode_reqs) + len(partition)), partition
 
     def can_use_cuda_graph(self, batch):
@@ -141,7 +150,7 @@ class MixedGraphRunner:
                 captured.linear_copy.copy(tuple(part.linear_attn_metadata for part in batch.mixed_parts))
         with stage("mixed_graph_launch"):
             captured.graph.replay()
-        return captured.logits[:count]
+        return self.logits_buf[:count]
 
     def destroy_cuda_graphs(self):
         self.graphs.clear()

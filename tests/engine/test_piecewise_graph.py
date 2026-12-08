@@ -18,29 +18,37 @@ def single_rank():
 
 def test_piecewise_buckets_cover_budget_without_dense_capture():
     expected = ([1, 2, 4, 8, 16, 32]
-                + list(range(64, 1025, 32))
-                + list(range(1088, 4097, 64))
-                + list(range(4224, 8193, 128)))
+                + list(range(64, 257, 32))
+                + list(range(320, 513, 64))
+                + list(range(640, 1025, 128)))
     assert piecewise_token_buckets(8192) == expected
-    assert len(expected) == 117
+    assert len(expected) == 21
     assert piecewise_token_buckets(0) == []
     assert piecewise_token_buckets(1) == [1]
     assert piecewise_token_buckets(97)[-2:] == [96, 97]
-    assert piecewise_token_buckets(600)[-2:] == [576, 600]
+    assert piecewise_token_buckets(600)[-2:] == [512, 600]
 
 
-@pytest.mark.parametrize("budget", [1, 16, 31, 32, 33, 1023, 1024, 1025,
-                                   4095, 4096, 4097, 8191, 8192, 8193])
+@pytest.mark.parametrize("budget", [1, 16, 31, 32, 33, 1023, 1024, 1025, 4096, 8192])
 def test_prefill_buckets_respect_boundaries_and_exact_budget(budget):
     buckets = piecewise_token_buckets(budget)
     assert buckets == sorted(set(buckets))
-    assert buckets[0] == 1 and buckets[-1] == budget
+    assert buckets[0] == 1 and buckets[-1] == min(budget, 1024)
     for previous, current in zip(buckets, buckets[1:]):
-        step = 32 if previous < 1024 else 64 if previous < 4096 else 128
+        step = 32 if current <= 256 else 64 if current <= 512 else 128
         assert 0 < current - previous <= step
-        if current == budget:
+        if current == min(budget, 1024):
             continue
         assert current <= 32 or current % step == 0
+
+
+def test_piecewise_accepts_shared_pool_and_drops_its_reference():
+    model = SimpleNamespace(model=SimpleNamespace(layers=SimpleNamespace(op_list=[])))
+    pool = (1, 2)
+    runner = PiecewiseGraphRunner(model, 1024, None, pool=pool)
+    assert runner.pool is pool
+    runner.destroy_cuda_graphs()
+    assert runner.pool is None
 
 
 class _Layer:

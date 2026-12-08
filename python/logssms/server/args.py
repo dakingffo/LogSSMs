@@ -148,7 +148,7 @@ def parse_args(args: list[str]) -> ServerArgs:
         default=ServerArgs.cuda_graph_max_bs,
         help=(
             "Maximum request bucket for decode and mixed CUDA graphs. Also enables "
-            "piecewise prefill graphs. Defaults to --max-running-requests. Use 0 to disable all graphs."
+            "prefill graphs. Defaults to --max-running-requests. Use 0 to disable all graphs."
         ),
     )
 
@@ -166,6 +166,13 @@ def parse_args(args: list[str]) -> ServerArgs:
         dest="max_prefill_tokens",
         default=ServerArgs.max_prefill_tokens,
         help="Chunk Prefill maximum chunk size in tokens.",
+    )
+
+    parser.add_argument(
+        "--prefill-graph-mode",
+        choices=("partition", "piecewise"),
+        default=ServerArgs.prefill_graph_mode,
+        help="CUDA graph strategy for pure prefill batches up to 1024 tokens.",
     )
 
     parser.add_argument(

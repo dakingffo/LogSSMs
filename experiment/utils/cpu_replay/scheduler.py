@@ -420,9 +420,10 @@ class RecordedEngine(Engine):
         self.ctx = SimpleNamespace(kv_cache=getattr(manager, "logstate_pool", getattr(manager, "pool", None)))
         self.stream = SimpleNamespace(wait_stream=lambda _: None)
         self.profiler = SimpleNamespace(enabled=False)
+        self.prefill_graph_runner = None
         self.piecewise_graph_runner = None
         self.decode_graph_runner = SimpleNamespace(
-            max_graph_bs=0,
+            max_graph_bs=0, pool=None,
             can_use_cuda_graph=lambda _: False,
             pad_batch=lambda batch: setattr(batch, "padded_reqs", batch.reqs),
         )
@@ -437,7 +438,7 @@ class RecordedEngine(Engine):
             torch.zeros(1, dtype=torch.int32), self.config.max_running_req, 0, 1, -1,
             SamplingParams(max_tokens=1), None, 2,
         )
-        self.mixed_graph_runner = MixedGraphRunner(self)
+        self.mixed_graph_runner = MixedGraphRunner(self, None)
 
     def prepare_batch(self, batch, cache_manager):
         self.scheduler.observe_admissions(batch)
