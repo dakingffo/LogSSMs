@@ -137,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dataset", default="sharegpt")
     parser.add_argument("--min-turns", type=int, default=6, help="Minimum user turns per session")
     parser.add_argument("--num-sessions", type=int, default=16, help="Sweep 16, 32, 48 and 64 in separate runs")
+    parser.add_argument("--warmup-sessions", type=int, default=4, help="Independent sessions before measurement")
     parser.add_argument("--output-len", type=int, default=1024)
     parser.add_argument("--ignore-eos", action="store_true", help="Generate exactly --output-len tokens")
     parser.add_argument("--max-seq-len", type=int, default=18432)
@@ -152,6 +153,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--min-turns must be at least two")
     if min(args.num_sessions, args.output_len, args.max_seq_len, args.request_timeout) <= 0:
         parser.error("Session count, lengths and timeout must be positive")
+    if args.warmup_sessions < 0:
+        parser.error("Warmup session count must be nonnegative")
     name = args.name or f"{datetime.now():%Y%m%d-%H%M%S}-pid{os.getpid()}"
     if Path(name).name != name or name in (".", ".."):
         parser.error("--name must be a single directory name")
@@ -159,16 +162,21 @@ def main(argv: list[str] | None = None) -> int:
     from transformers import AutoTokenizer
 
     protocol = ChatProtocol(AutoTokenizer.from_pretrained(args.tokenizer))
-    sessions = select_sessions(
-        args.dataset, protocol, num_sessions=args.num_sessions, min_turns=args.min_turns,
+    selected = select_sessions(
+        args.dataset, protocol, num_sessions=args.num_sessions + args.warmup_sessions, min_turns=args.min_turns,
         seed=args.seed, output_len=args.output_len, max_seq_len=args.max_seq_len,
     )
+    sessions = selected[:args.num_sessions]
+    warmup = selected[args.num_sessions:]
+    warmup_output_len = min(args.output_len, 64)
     manifest = {
         "dataset": args.dataset, "seed": args.seed, "min_turns": args.min_turns,
         "dispatch_policy": "serial_per_session",
         "chat_template_sha256": hashlib.sha256(protocol.tokenizer.chat_template.encode()).hexdigest(),
         "chat_template_kwargs": protocol.kwargs, "sessions": [asdict(session) for session in sessions],
         "output_len": args.output_len, "max_seq_len": args.max_seq_len, "ignore_eos": args.ignore_eos,
+        "warmup_sessions": [asdict(session) for session in warmup],
+        "warmup_output_len": warmup_output_len,
     }
     run_dir = args.out_dir.resolve() / name
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -178,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     history: list[dict] = []
+    warmup_history: list[dict] = []
     report = {
         "api": args.api, "engine": args.engine or args.api, "base_url": args.base_url,
         "model": args.model or args.tokenizer, "ignore_eos": args.ignore_eos,
@@ -186,19 +195,32 @@ def main(argv: list[str] | None = None) -> int:
         "status": "running",
     }
     save_json(run_dir / "report.json", report)
+
+    async def run() -> dict:
+        model = args.model or args.tokenizer
+        common = {
+            "api": args.api,
+            "request_timeout": args.request_timeout,
+            "max_seq_len": args.max_seq_len,
+            "ignore_eos": args.ignore_eos,
+        }
+        if warmup:
+            report["warmup"] = await run_point(
+                args.base_url, model, warmup, output_len=warmup_output_len, history=warmup_history, **common,
+            )
+        return await run_point(
+            args.base_url, model, sessions, output_len=args.output_len, history=history, **common,
+        )
+
     try:
-        report["stats"] = asyncio.run(run_point(
-            args.base_url, args.model or args.tokenizer, sessions, api=args.api,
-            output_len=args.output_len, request_timeout=args.request_timeout,
-            max_seq_len=args.max_seq_len, ignore_eos=args.ignore_eos, history=history,
-        ))
+        report["stats"] = asyncio.run(run())
         report["status"] = "complete"
     except BaseException as error:
         report["status"] = "failed"
         report["error"] = f"{type(error).__name__}: {error}"
         raise
     finally:
-        save_json(run_dir / "history.json", {"requests": history})
+        save_json(run_dir / "history.json", {"requests": history, "warmup_requests": warmup_history})
         save_json(run_dir / "report.json", report)
     stats = report["stats"]
     print_cache_stats(stats)

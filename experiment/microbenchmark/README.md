@@ -45,7 +45,7 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/microbenchmark.sh kernel \
 
 ## Step 2 · Concurrent serving overhead
 
-Run [OASST2 multi-turn serving](../multiturn_oassat/README.md) on 2× A800
+Run [OASST2 multi-turn serving](../multiturn/oassat/README.md) on 2× A800
 GPUs with TP=2, LogState16, 64 trees, and up to 1,024 output tokens per turn.
 The client stops generation on EOS. The serving script enables mixed scheduling
 with a 128-token mixed prefill budget and an 8,192-token prefill budget. It

@@ -10,16 +10,16 @@
 #
 # Examples:
 #   # Full sweep (all 5 engines x 4 concurrencies):
-#   bash experiment/multiturn_oassat/run_all.sh
+#   bash experiment/multiturn/oassat/run_all.sh
 #
 #   # Single engine or subset:
-#   ENGINES="logstate marconi" CONCURRENCIES="16 64" bash experiment/multiturn_oassat/run_all.sh
+#   ENGINES="logstate marconi" CONCURRENCIES="16 64" bash experiment/multiturn/oassat/run_all.sh
 #
 #   # Force fixed 1024 output tokens per turn (--ignore-eos):
-#   IGNORE_EOS=1 bash experiment/multiturn_oassat/run_all.sh
+#   IGNORE_EOS=1 bash experiment/multiturn/oassat/run_all.sh
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$REPO_ROOT"
 
 # --- Configurable parameters ---
@@ -43,7 +43,7 @@ LOGSSMS_PYTHON="${LOGSSMS_PYTHON:-/root/miniconda3/bin/python}"
 VLLM_PYTHON="${VLLM_PYTHON:-/root/autodl-tmp/vllm-venv/bin/python}"
 FLASHSTATES_PYTHON="${FLASHSTATES_PYTHON:-/root/autodl-tmp/flashstates-venv/bin/python}"
 SGLANG_PYTHON="${SGLANG_PYTHON:-/root/autodl-tmp/sglang-venv/bin/python}"
-SGLANG_ROOT="${SGLANG_ROOT:-/root/autodl-tmp/sglang}"
+SGLANG_ROOT="${SGLANG_ROOT:-/root/autodl-tmp/sglang-falcon-mixed}"
 
 # FlashStates GDS prefill-cost coefficients (d, e per 100k context; ratio matters)
 FLASHSTATES_PREFILL_COEFFS="${FLASHSTATES_PREFILL_COEFFS:-2.230e-5 4.34e-6}"
@@ -51,7 +51,7 @@ FLASHSTATES_PREFILL_COEFFS="${FLASHSTATES_PREFILL_COEFFS:-2.230e-5 4.34e-6}"
 ENGINES="${ENGINES:-logstate marconi flashstates vllm sglang}"
 CONCURRENCIES="${CONCURRENCIES:-16 32 48 64}"
 
-OUT_DIR="${OUT_DIR:-$REPO_ROOT/experiment/multiturn_oassat/results/qwen36-27b-a800}"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/experiment/multiturn/oassat/results/qwen36-27b-a800}"
 FIG_DIR="${FIG_DIR:-$OUT_DIR/figures}"
 LOG_DIR="${LOG_DIR:-$OUT_DIR/server_logs}"
 mkdir -p "$OUT_DIR" "$LOG_DIR"
@@ -140,7 +140,12 @@ start_server() {
                 --tensor-parallel-size "$TP_SIZE" \
                 --cache-type marconi \
                 --state-cache-dtype auto \
+                --block-size 128 \
+                --marconi-bootstrap-multiplier 5 \
                 --scheduling-policy mixed \
+                --mixed-prefill-tokens 128 \
+                --max-prefill-tokens 8192 \
+                --prefill-graph-mode hybrid \
                 --cuda-graph-max-bs "$MAX_RUNNING" \
                 --memory-ratio "$MEMORY_RATIO" \
                 --max-seq-len-override "$MAX_SEQ_LEN" \
@@ -199,8 +204,16 @@ start_server() {
                 --mem-fraction-static "$MEMORY_RATIO" \
                 --context-length "$MAX_SEQ_LEN" \
                 --max-running-requests "$MAX_RUNNING" \
+                --chunked-prefill-size 8192 \
+                --max-prefill-tokens 16384 \
+                --page-size 1 \
+                --enable-mixed-chunk \
+                --cuda-graph-backend-prefill breakable \
+                --cuda-graph-max-bs-prefill 2048 \
                 --mamba-radix-cache-strategy extra_buffer \
                 --mamba-ssm-dtype float32 \
+                --mamba-track-interval 256 \
+                --mamba-full-memory-ratio 0.9 \
                 --port "$PORT" \
                 >"$log_file" 2>&1 < /dev/null &
             ;;
@@ -261,7 +274,7 @@ for engine in $ENGINES; do
         start_server "$engine" "$server_log"
 
         client_args=(
-            -m experiment.multiturn_oassat
+            -m experiment.multiturn.oassat
             --api "$api"
             --base-url "http://127.0.0.1:${PORT}"
             --tokenizer "$MODEL"
@@ -288,15 +301,15 @@ for engine in $ENGINES; do
     done
 done
 
-# Plot if at least one completed run exists
+# Plot the OASST2 appendix if at least one completed run exists.
 completed_runs=()
 for d in "$OUT_DIR"/*; do
     [ -d "$d" ] && is_run_complete "$d" && completed_runs+=("$d")
 done
 if [ "${#completed_runs[@]}" -gt 0 ]; then
     echo "[$(date '+%F %T')] Plotting ${#completed_runs[@]} completed runs -> $FIG_DIR"
-    PYTHONPATH=".:python" "$LOGSSMS_PYTHON" -m experiment.multiturn_oassat.plot \
-        --runs "${completed_runs[@]}" --out-dir "$FIG_DIR"
+    PYTHONPATH=".:python" "$LOGSSMS_PYTHON" -m experiment.multiturn.plot \
+        --oassat-runs "${completed_runs[@]}" --out-dir "$FIG_DIR"
 fi
 
 echo "[$(date '+%F %T')] OASST2 sweep finished."

@@ -14,8 +14,7 @@
 
 namespace logssms::logstate {
 
-constexpr double kPi = 3.14159265358979323846;
-constexpr double kPriorTailAlpha = 1.0 / (kPi * kPi / 6.0);
+constexpr double kPriorTailAlpha = 0.928;
 constexpr double kPriorInternalAlpha = 1.0 - kPriorTailAlpha;
 constexpr double kPriorExposure = 32.0;
 

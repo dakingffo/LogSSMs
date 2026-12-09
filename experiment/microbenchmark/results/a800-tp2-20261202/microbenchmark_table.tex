@@ -2,24 +2,24 @@
 \hline
 Context & Prefill P50 (ms) & Prefill P99 (ms) & ParallelConstructionKernel P50 (ms) & ParallelConstructionKernel P99 (ms) \\
 \hline
-1K & 156.98 & 160.81 & 5.47 & 5.49 \\
-2K & 277.4 & 278.35 & 8.73 & 8.84 \\
-4K & 547.48 & 550.16 & 17.23 & 17.31 \\
-8K & 1100.94 & 1105.32 & 34.41 & 34.51 \\
+1K & 165.53 & 165.91 & 4.68 & 4.71 \\
+2K & 292.22 & 292.55 & 8.77 & 8.86 \\
+4K & 578.42 & 581.07 & 17.27 & 17.3 \\
+8K & 1164.6 & 1170.85 & 34.56 & 34.7 \\
 \hline
 \end{tabular}
 
 % Serving run with concurrency 64
-% 95.5% of reusable history tokens hit, including 271,471 parent-generated tokens. Pure-phase GPU timings exclude 490 mixed batches recorded by the server.
+% 96.4% of reusable history tokens hit, including 273,606 parent-generated tokens. Pure-phase GPU timings exclude 520 mixed batches recorded by the server.
 \begin{tabular}{lrrrrr}
 \hline
 Stage & Unit & Samples & P50 & P95 & P99 \\
 \hline
-Total forward & ms & 10534 & 27.57 & 30.59 & 32.59 \\
-Prepare & ms & 10534 & 0.05 & 2.03 & 3 \\
-Graph replay & ms & 10534 & 27.22 & 29.41 & 31.27 \\
-Match request & $\mu$s & 614 & 461.77 & 633.87 & 933.22 \\
-Allocate and evict & $\mu$s & 11038 & 1198.41 & 5884.5 & 8950.75 \\
-Process output & $\mu$s & 11038 & 274.49 & 609.22 & 1373.19 \\
+Total forward & ms & 10776 & 28.23 & 30.39 & 31.92 \\
+Prepare & ms & 10776 & 0.05 & 0.05 & 0.05 \\
+Graph replay & ms & 10776 & 28.09 & 30.23 & 31.74 \\
+Match request & $\mu$s & 614 & 147.54 & 181.15 & 219.22 \\
+Allocate and evict & $\mu$s & 11303 & 324.68 & 1661.07 & 2609.77 \\
+Process output & $\mu$s & 11303 & 78.14 & 228.7 & 468.88 \\
 \hline
 \end{tabular}

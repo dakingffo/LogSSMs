@@ -6,7 +6,7 @@ from experiment.utils import agentic_client
 
 def parse_args(argv: list[str] | None = None):
     return agentic_client.parse_args(
-        argv, dataset="freeinference", out_dir=Path(__file__).resolve().parent,
+        argv, dataset="freeinference", out_dir=Path(__file__).resolve().parent / "results",
         description=__doc__,
     )
 

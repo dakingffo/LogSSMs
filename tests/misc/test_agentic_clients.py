@@ -9,11 +9,35 @@ from types import SimpleNamespace
 import pytest
 
 from datasets.parser import BlockPrompt, load_replay_history
-from experiment.agentic_cctraces import client as cctraces_client
-from experiment.agentic_freeinference import client as freeinference_client
+from experiment.agentic.cctraces import client as cctraces_client
+from experiment.agentic.freeinference import client as freeinference_client
 from experiment.utils import agentic_client
 from experiment.utils.agentic_client import BlockTokenMapper, run_point
+from experiment.utils.metrics import _agentic_goodput, _agentic_hit_curve
 from experiment.utils.serving_client import TokenStream
+
+
+def test_agentic_hit_curve_uses_submission_order_and_request_weights():
+    records = [
+        {"tics": [idx], "expected_reusable_len": 100, "cached_tokens": 100}
+        for idx in range(65)
+    ]
+    records[0]["expected_reusable_len"] = 0
+    records[1]["cached_tokens"] = 0
+    records[-1].update(expected_reusable_len=8, cached_tokens=16)
+
+    assert _agentic_hit_curve(records[::-1]) == pytest.approx([62 / 63, 63 / 64])
+
+
+def test_agentic_goodput_uses_generated_token_latency_and_full_run_duration():
+    records = [{"tics": ticks} for ticks in (
+        [0, .125, .15625, 2, 3],  # Both SLOs pass even though stream teardown is slow.
+        [1, 1.125, 1.25, 2, 3],  # TTFT passes, TPOT fails.
+        [2, 2.125, 2.126, 3],    # A single token only has a TTFT constraint.
+        [3, 3.5, 3.55, 4],      # TTFT fails.
+    )]
+
+    assert _agentic_goodput(records, 4, 250, 40) == .5
 
 
 def _cc_request(t, hashes, out):

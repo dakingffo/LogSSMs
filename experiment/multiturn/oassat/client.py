@@ -24,9 +24,6 @@ from experiment.utils.serving_client import (
 )
 
 
-_ROOT = Path(__file__).resolve().parents[2]
-
-
 @dataclass(frozen=True)
 class Message:
     uid      : str
@@ -308,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--request-timeout", type=float, default=600)
     parser.add_argument("--warmup-trees", type=int, default=4)
     parser.add_argument("--name")
-    parser.add_argument("--out-dir", type=Path, default=_ROOT / "experiment/multiturn_oassat")
+    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--prepare-only", action="store_true", help="Save the workload without contacting a server")
     parser.add_argument("--save-profile", type=Path, action="append", default=[],
                         help="Copy a flushed LogSSMs scheduler rank JSON into the run directory; repeat per rank")

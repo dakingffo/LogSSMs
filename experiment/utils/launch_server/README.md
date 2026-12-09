@@ -31,6 +31,27 @@ python experiment/utils/launch_server/launch_sglang.py \
 Run the client from another terminal once the server is ready. For a clean
 comparison, restart the service before each benchmark point.
 
+## Agentic experiments
+
+For `agentic/cctraces` and `agentic/freeinference`, use the same mixed
+scheduling settings for LogState and MARCONI. The launch command sets a
+128-token mixed prefill budget for either cache type.
+
+```bash
+MODEL=/path/to/model
+CACHE_TYPE=logstate  # or marconi
+python experiment/utils/launch_server/launch_logssms.py \
+  --model-path "$MODEL" --tensor-parallel-size 2 --cache-type "$CACHE_TYPE" \
+  --max-seq-len-override 262144 --scheduling-policy mixed \
+  --mixed-prefill-tokens 128 --port 28300
+```
+
+Both clients use `--api logssms` for these servers. Set `--engine LogState` or
+`--engine MARCONI` to label the result. MARCONI uses a 128-token cache block by
+default.
+
+## vLLM
+
 vLLM uses its own installed environment. Only `--vllm-python` belongs to the
 wrapper; all other arguments are passed unchanged to `vllm serve`. Unlike the
 other launchers, its model path is a positional argument:

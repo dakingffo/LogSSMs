@@ -24,6 +24,12 @@ VARIANTS = {
     "default": ("LogState Default", "#66717d", "--", 1.8),
     "online": ("LogState Online", "#0072b2", "-", 1.9),
 }
+DEEP_REVISIT_TOKENS = 1024
+HISTORY_GROUPS = {
+    "continuation": "Full continuation",
+    "shallow_revisit": f"Shallow revisit (1–{DEEP_REVISIT_TOKENS - 1:,} tokens)",
+    "deep_revisit": f"Deep revisit (≥{DEEP_REVISIT_TOKENS:,} tokens)",
+}
 
 
 def run_variant(out, history, case, variant, heartbeat_seconds):
@@ -120,7 +126,7 @@ def analyze(data, records, case, digest, variant, *, legacy_clock_step=None, exp
     return summary, counts
 
 
-def plot(results, out, requests):
+def plot(results, out, requests, history_breakdown):
     import numpy as np
     from matplotlib import pyplot as plt
     from matplotlib.ticker import FuncFormatter
@@ -137,7 +143,10 @@ def plot(results, out, requests):
         arr = np.asarray(u, dtype=float)
         return np.sign(arr) * (np.abs(arr) ** (1.0 / power)) * scale
 
-    fig, ax = plt.subplots(figsize=(6.8, 3.8), layout="constrained")
+    fig, (ax, breakdown_ax) = plt.subplots(
+        2, 1, figsize=(7.8, 6.0), layout="constrained",
+        gridspec_kw={"height_ratios": (1.45, 1), "hspace": 0.12},
+    )
     xs = list(range(requests + 1))
     series = {}
     for variant, (label, color, style, width) in VARIANTS.items():
@@ -209,14 +218,46 @@ def plot(results, out, requests):
     ax.set(xlabel="Processed requests",
            ylabel="Historical recomputation (k tokens)",
            xlim=(0, float(inv(1.31))), ylim=(0, ymax * 1.10))
+    ax.set_title("(a) Cumulative recomputation", loc="left")
     ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y / 1000:g}"))
     ax.grid(alpha=0.25)
 
     handles, labels = ax.get_legend_handles_labels()
     fig.legend(handles, labels, loc="outside upper center", ncols=3, frameon=False)
+
+    plot_history_breakdown(breakdown_ax, history_breakdown)
     for suffix in ("pdf", "png"):
         fig.savefig(out / f"online_analysis.{suffix}", dpi=200)
     plt.close(fig)
+
+
+def plot_history_breakdown(ax, history_breakdown):
+    import numpy as np
+    from matplotlib.ticker import FixedLocator, ScalarFormatter
+
+    groups = list(history_breakdown.values())
+    y = np.arange(len(groups))
+    height = 0.22
+    for index, (variant, (_, color, _, _)) in enumerate(VARIANTS.items()):
+        tokens = [group["policies"][variant]["historical_recompute"] / 1000 for group in groups]
+        ax.barh(y + (index - 1) * height, tokens, height=0.20, color=color)
+
+    labels = [
+        f"{label}\n($n$ = {group['requests']:,})"
+        for label, group in zip(("Full continuation", "Shallow revisit", "Deep revisit"), groups)
+    ]
+    ax.set(yticks=y, yticklabels=labels, ylim=(len(groups) - 0.5, -0.5),
+           xlabel="Historical recomputation (k tokens, log scale)")
+    ax.set_title("(b) Recomputation by request type", loc="left")
+    ax.set_xscale("log")
+    ax.set_xlim(left=min(10, ax.get_xlim()[0]))
+    ax.xaxis.set_major_locator(FixedLocator([1, 2, 5, 10, 25, 50, 100, 200, 400, 800, 1600]))
+    ax.xaxis.set_major_formatter(ScalarFormatter())
+    ax.set_axisbelow(True)
+    ax.grid(axis="x", alpha=0.25)
+    ax.tick_params(axis="y", length=0)
+    for side in ("left", "right", "top"):
+        ax.spines[side].set_visible(False)
 
 
 def plot_checkpoint_spacing(results, out):
@@ -307,7 +348,39 @@ def plot_checkpoint_spacing(results, out):
     plt.close(fig)
 
 
-def write_report(out, summary):
+def analyze_history_groups(results, history_groups):
+    rows = {
+        variant: {row["uid"]: row for row in results[variant]["requests_detail"]}
+        for variant in VARIANTS
+    }
+    groups = {}
+    for group in HISTORY_GROUPS:
+        uids = [uid for uid, kind in history_groups.items() if kind == group]
+        saved = [
+            rows["default"][uid]["historical_recompute"] - rows["online"][uid]["historical_recompute"]
+            for uid in uids
+        ]
+        groups[group] = {
+            "requests": len(uids),
+            "history_tokens": sum(rows["default"][uid]["history_tokens"] for uid in uids),
+            "policies": {
+                variant: {
+                    metric: sum(rows[variant][uid][metric] for uid in uids)
+                    for metric in ("historical_recompute", "historical_kv_gap", "historical_state_gap")
+                }
+                for variant in VARIANTS
+            },
+            "online_vs_default": {
+                "tokens_saved": sum(saved),
+                "fewer_recompute_requests": sum(delta > 0 for delta in saved),
+                "equal_recompute_requests": sum(delta == 0 for delta in saved),
+                "more_recompute_requests": sum(delta < 0 for delta in saved),
+            },
+        }
+    return groups
+
+
+def write_report(out, summary, history_groups):
     lines = [
         "# Online analysis ablation",
         "",
@@ -332,6 +405,26 @@ def write_report(out, summary):
         lines.append(
             f"| {label} | {stats['peak_state_gib']:.2f} | "
             f"{stats['final_log_gib']:.2f} | {stats['final_checkpoint_gib']:.2f} |"
+        )
+    lines.extend([
+        "",
+        "## Historical prefill recomputation by request type",
+        "",
+        "Backtrack depth is the distance from the end of the parent’s prompt and generated output "
+        "to the verified common-prefix endpoint. Requests without reusable history are excluded. "
+        "Each row compares the same request IDs across policies.",
+        "",
+        "| Request type | Requests | MARCONI (tokens) | Default (tokens) | Online (tokens) | Online tokens saved vs. Default |",
+        "|---|---:|---:|---:|---:|---:|",
+    ])
+    for group, label in HISTORY_GROUPS.items():
+        stats = history_groups[group]
+        totals = " | ".join(
+            f"{stats['policies'][variant]['historical_recompute']:,}" for variant in VARIANTS
+        )
+        lines.append(
+            f"| {label} | {stats['requests']:,} | {totals} | "
+            f"{stats['online_vs_default']['tokens_saved']:+,} |"
         )
     (out / "report.md").write_text("\n".join(lines) + "\n")
 
@@ -371,10 +464,22 @@ def main():
     history, digest = trace.path, trace.sha256()
     by_uid = {record["uid"]: record for record in trace.requests}
     records = {}
+    history_groups = {}
     for uid, record in by_uid.items():
         parent = by_uid.get(record["parent"])
-        shared = 0 if parent is None else replay_history_prefix(record, parent)
-        full = parent is not None and shared == len(parent["prompt_token_ids"]) + len(parent["generated_token_ids"])
+        shared = 0
+        full = False
+        if parent is not None:
+            shared = replay_history_prefix(record, parent)
+            depth = len(parent["prompt_token_ids"]) + len(parent["generated_token_ids"]) - shared
+            full = depth == 0
+            if shared:
+                if full:
+                    history_groups[uid] = "continuation"
+                elif depth < DEEP_REVISIT_TOKENS:
+                    history_groups[uid] = "shallow_revisit"
+                else:
+                    history_groups[uid] = "deep_revisit"
         records[uid] = shared, record["output_cap"], full
     if not any(record[0] for record in records.values()):
         raise RuntimeError("Selected workload has no reusable historical prefix")
@@ -396,19 +501,21 @@ def main():
             list(pool.map(lambda v: run_variant(out, history, case, v, args.heartbeat_seconds), variants))
 
     results = {variant: json.loads((out / f"{variant}.json").read_text()) for variant in VARIANTS}
-    summary, recompute = {}, {}
+    summary = {}
     for variant, data in results.items():
-        summary[variant], recompute[variant] = analyze(
+        summary[variant], _ = analyze(
             data, records, case, digest, variant,
             legacy_clock_step=legacy_clock_step if args.plot_only else None,
             expected_arrival_batch_size=legacy_arrival_batch_size if args.plot_only else None,
         )
+    history_breakdown = analyze_history_groups(results, history_groups)
     (out / "summary.json").write_text(json.dumps({
         "case": case, "history_sha256": digest, "session_ids": sessions, "policies": summary,
+        "deep_revisit_threshold_tokens": DEEP_REVISIT_TOKENS, "history_breakdown": history_breakdown,
     }, indent=2) + "\n")
-    plot(results, out, len(records))
+    plot(results, out, len(records), history_breakdown)
     plot_checkpoint_spacing(results, out)
-    write_report(out, summary)
+    write_report(out, summary, history_breakdown)
     print(out / "report.md")
 
 

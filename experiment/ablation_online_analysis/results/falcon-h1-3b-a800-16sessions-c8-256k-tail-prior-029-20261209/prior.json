@@ -1,0 +1,7 @@
+{
+  "commit": "86ad87d1207177d29fd12a9a39522bc13daf86b3",
+  "prior_exposure": 32,
+  "tail_prior_mass": 0.928,
+  "internal_prior_mass": 0.072,
+  "tail_prior_probability": 0.029
+}

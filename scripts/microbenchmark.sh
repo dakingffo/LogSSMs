@@ -101,7 +101,7 @@ case "$cmd" in
             exit 1
         fi
 
-        "$PYTHON" -u -m experiment.multiturn_oassat \
+        "$PYTHON" -u -m experiment.multiturn.oassat \
             --api logssms --base-url "$url" --tokenizer "$model" \
             --dataset oasst2 --language en --num-trees "$num_trees" \
             --warmup-trees "$warmup_trees" --seed 0 --output-len "$output_len" \

@@ -10,6 +10,7 @@ bash scripts/ablation_online_analysis.sh
 The default Claude Code case uses Falcon-H1-3B's BF16 cache layout (`--state-cache-dtype auto`) at
 TP=2 on 2 × NVIDIA A800-SXM4-80GB (`memory_ratio=0.9`, 62.00 GiB of cache budget
 per rank), with 16-token LogState granularity and a hit half-life of 1024 admissions.
+Default and Online share the production tail-hit prior of 2.90%.
 MARCONI uses `block_size=128` and `bootstrap_multiplier=5`. It selects the first 16
 complete sessions in trace order whose requests all fit within 262,144 tokens including
 output, and replays them with up to 8 concurrent open sessions (`tree_count=16`,
@@ -27,11 +28,21 @@ with recorded output lengths and EOS ignored. The replay verifies reusable
 prefix lengths and all policies use the same trace and release rules. LogState
 enables hit materialization.
 
-The figure shows the cumulative historical prefill recomputation over processed
-requests. The report includes overall and historical hit rates, recomputed
+The recomputation figure shows cumulative historical prefill recomputation over
+processed requests above the request-type breakdown for all three policies.
+The report includes overall and historical hit rates, recomputed
 historical tokens, P95 and P99 recomputation, total prefill tokens, and
 reclamation rounds. The summary also records the peak requests in flight in a
 single session, including requests queued for admission.
+
+The report pairs historical prefill recomputation by request ID across all
+three policies. Backtrack depth measures the distance from the verified
+common-prefix endpoint to the end of the parent's prompt and generated output.
+A depth of zero is a full continuation, and a depth of at least 1,024 tokens is
+a deep revisit. Requests without reusable history are excluded from this
+breakdown. The JSON summary includes each group's KV and state gaps and the
+number of requests with less, equal, or more recomputation under Online than
+under Default.
 
 The trace is read from `datasets/cc-traces-weka-062126/traces.jsonl`. Results
 are written to `experiment/ablation_online_analysis/results/<timestamp>/`.
