@@ -7,11 +7,16 @@ from typing import TYPE_CHECKING
 import torch
 
 from logssms.tvm import call_cuda_ffi, load_jit, make_cpp_args
+from logssms.utils import init_logger
 from logssms.utils.torch_utils import make_device_vectors
-from .tuning import construction_config
+from .tuning import construction_config, construction_tiles
 
 if TYPE_CHECKING:
     from logssms.cache.logstate.frame_pool import MHALogStatePool
+
+
+logger = init_logger(__name__)
+_COPY_STATE_TILE = (64, 64, 4)
 
 
 @functools.cache
@@ -27,7 +32,7 @@ def _load_logstate_module(page_size: int, head_k_dim: int, head_v_dim: int, gran
 
 @functools.cache
 def _load_construction_module(page_size: int, head_k_dim: int, head_v_dim: int, granularity: int,
-                              segmented_decay: bool, tile_k: int = 64, tile_v: int = 64, warps: int = 4):
+                              segmented_decay: bool, tile_k: int, tile_v: int, warps: int):
     args = make_cpp_args(page_size, head_k_dim, head_v_dim, granularity, segmented_decay, tile_k, tile_v, warps)
     return load_jit(
         "logstate_construction", *args,
@@ -37,6 +42,27 @@ def _load_construction_module(page_size: int, head_k_dim: int, head_v_dim: int, 
             ("copy", f"LogStateConstructionKernel<{args}>::copy"),
         ],
     )
+
+
+def _construction_module(pool: MHALogStatePool, tile: tuple[int, int, int]):
+    layout = pool.layout
+    return _load_construction_module(
+        pool.page_size, layout.head_k_dim, layout.head_v_dim, layout.granularity,
+        pool.allocator.decay_full_frames > 0, *tile,
+    )
+
+
+def warmup_construction(pool: MHALogStatePool) -> None:
+    layout = pool.layout
+    tiles = construction_tiles(
+        pool.recurrent_type, layers=layout.num_linear_layers, heads=layout.num_value_heads,
+        state_dim=layout.head_k_dim, head_dim=layout.head_v_dim, device=pool.device,
+    )
+    tiles.add(_COPY_STATE_TILE)
+    ordered = sorted(tiles)
+    logger.info("Loading LogState construction modules (tile_k, tile_v, warps): %s", ordered)
+    for tile in ordered:
+        _construction_module(pool, tile)
 
 
 def _construction_args(pool: MHALogStatePool) -> tuple:
@@ -81,10 +107,7 @@ def restore_log_state_chains(
         state_dim=pool.layout.head_k_dim, head_dim=pool.layout.head_v_dim,
         tasks=len(chains), segments=len(segments), device=pool.device,
     )
-    module = _load_construction_module(
-        pool.page_size, pool.layout.head_k_dim, pool.layout.head_v_dim, pool.layout.granularity,
-        pool.allocator.decay_full_frames > 0, tile_k, tile_v, warps,
-    )
+    module = _construction_module(pool, (tile_k, tile_v, warps))
     offsets = [0]
     for _base, logs, _out in chains:
         offsets.append(offsets[-1] + len(logs))
@@ -141,8 +164,6 @@ def copy_states(pool: MHALogStatePool, sources: Sequence[int], destinations: Seq
     if not sources:
         return
     assert pool.device.type == "cuda"
-    module = _load_construction_module(pool.page_size, pool.layout.head_k_dim,
-                                  pool.layout.head_v_dim, pool.layout.granularity,
-                                  pool.allocator.decay_full_frames > 0)
+    module = _construction_module(pool, _COPY_STATE_TILE)
     vectors = make_device_vectors([sources, destinations], pool.device)
     call_cuda_ffi(module.copy, *_construction_args(pool), *vectors, *_construction_dims(pool))

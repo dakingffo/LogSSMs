@@ -9,11 +9,14 @@ import torch
 from logssms.cache.prefix_cache import BaseCacheHandle, BasePrefixCache, MatchResult, SizeInfo
 
 
-def common_prefix(a, b):
-    for i, (x, y) in enumerate(zip(a, b)):
-        if x != y:
+def common_prefix(a, b, start=0, end=None):
+    limit = min(len(a), len(b))
+    if end is not None:
+        limit = min(limit, end)
+    for i in range(start, limit):
+        if a[i] != b[i]:
             return i
-    return min(len(a), len(b))
+    return limit
 
 
 @dataclass(eq=False)
@@ -25,6 +28,7 @@ class MarconiNode:
     state: int | None = None
     accessed: int = 0
     locks: int = 0
+    blocks: tuple[int, ...] = ()
 
     @property
     def end(self):
@@ -74,25 +78,19 @@ class MarconiPrefixCache(BasePrefixCache):
         self.evicted = False
         self.stats = Counter()
 
-    def _blocks(self, node):
-        return set(x // self.page_size for x in node.locations)
-
-    def _retain(self, blocks):
+    def _add_node(self, node):
         if self.pool is not None:
-            self.pool.allocator.retain(blocks)
+            node.blocks = tuple(dict.fromkeys(x // self.page_size for x in node.locations))
+            self.pool.allocator.retain(node.blocks, reclaimable=node.locks == 0)
+        self.nodes.add(node)
 
-    def _release(self, blocks):
-        if self.pool is not None:
-            self.pool.allocator.release(blocks)
-
-    def _walk(self, tokens):
+    def _walk(self, tokens, end):
         node, matched, best = self.root, 0, self.root
-        while matched < len(tokens):
+        while matched < end:
             child = node.children.get(tokens[matched])
             if child is None:
                 break
-            n = common_prefix(child.tokens[matched:], tokens[matched:])
-            matched += n
+            matched = common_prefix(child.tokens, tokens, matched, end)
             if matched < child.end:
                 break
             node = child
@@ -100,9 +98,9 @@ class MarconiPrefixCache(BasePrefixCache):
                 best = node
         return matched, best
 
-    def match_prefix(self, input_ids):
+    def match_prefix(self, input_ids, *, end=None):
         tokens = tuple(input_ids.tolist()) if isinstance(input_ids, torch.Tensor) else tuple(input_ids)
-        matched, best = self._walk(tokens)
+        matched, best = self._walk(tokens, len(tokens) if end is None else end)
         branch = matched // self.page_size * self.page_size
         if branch == best.end:
             branch = 0
@@ -117,8 +115,14 @@ class MarconiPrefixCache(BasePrefixCache):
         node = handle.node
         delta = -1 if unlock else 1
         while node is not self.root:
+            was_unlocked = node.locks == 0
             node.locks += delta
             assert node.locks >= 0
+            unlocked = node.locks == 0
+            if self.pool is not None and unlocked != was_unlocked:
+                self.pool.allocator.set_reclaimable(node.blocks, unlocked)
+                if node.state is not None:
+                    self.pool.set_state_reclaimable(node.state, unlocked)
             node = node.parent
 
     def _ensure(self, tokens, locations):
@@ -129,18 +133,16 @@ class MarconiPrefixCache(BasePrefixCache):
             if child is None:
                 child = MarconiNode(tokens, locations, parent)
                 parent.children[key] = child
-                self.nodes.add(child)
-                self._retain(self._blocks(child))
+                self._add_node(child)
                 return child
-            split = parent.end + common_prefix(tokens[parent.end:], child.tokens[parent.end:])
+            split = common_prefix(tokens, child.tokens, parent.end)
             if split < child.end:
                 middle = MarconiNode(child.tokens[:split], child.locations[:split], parent,
                                      accessed=child.accessed, locks=child.locks)
                 parent.children[key] = middle
                 middle.children[child.tokens[split]] = child
                 child.parent = middle
-                self.nodes.add(middle)
-                self._retain(self._blocks(middle))
+                self._add_node(middle)
                 child = middle
             parent = child
         return parent
@@ -154,7 +156,7 @@ class MarconiPrefixCache(BasePrefixCache):
             child = parent.children.get(tokens[parent.end])
             if child is None:
                 break
-            matched = parent.end + common_prefix(tokens[parent.end:], child.tokens[parent.end:])
+            matched = common_prefix(tokens, child.tokens, parent.end)
             whole_pages = matched // self.page_size * self.page_size
             locations = child.locations[:whole_pages] + locations[whole_pages:]
             if matched < child.end:
@@ -164,7 +166,7 @@ class MarconiPrefixCache(BasePrefixCache):
         if node.state is None:
             node.state = state
             if self.pool is not None:
-                self.pool.retain_state(state)
+                self.pool.retain_state(state, reclaimable=node.locks == 0)
             self.stats["checkpoints_admitted"] += 1
         self.touch(node)
         return node
@@ -204,22 +206,17 @@ class MarconiPrefixCache(BasePrefixCache):
         else:
             del parent.children[key]
             self.stats["leaf_evictions"] += 1
-        self._release(self._blocks(node))
-        if node.state is not None and self.pool is not None:
-            self.pool.release_state(node.state)
+        if self.pool is not None:
+            self.pool.allocator.release(node.blocks, reclaimable=True)
+            if node.state is not None:
+                self.pool.release_state(node.state, reclaimable=True)
         self.nodes.remove(node)
         return True
 
     def reclaimable_blocks(self):
         if self.pool is None:
             return 0
-        references = Counter()
-        for node in self.nodes:
-            if not node.locks:
-                references.update(self._blocks(node))
-                if node.state is not None and self.pool.state_refs[node.state] == 1:
-                    references.update(self.pool.state_blocks[node.state])
-        return sum(self.pool.allocator.refs[b] == count for b, count in references.items())
+        return self.pool.allocator.reclaimable_blocks
 
     @property
     def size_info(self):
@@ -260,7 +257,7 @@ def tune_marconi(snapshot, history, page_size, cost, capacity_bytes):
             return (len(pages) * page_size * cost.kv_token_bytes
                     + sum(n.state is not None for n in tree.nodes) * cost.state_bytes)
         for prompt, sequence in history:
-            match = tree.match_prefix(prompt[:-1])
+            match = tree.match_prefix(prompt, end=len(prompt) - 1)
             h = match.cuda_handle
             tree.touch(h.node)
             hits += h.cached_len

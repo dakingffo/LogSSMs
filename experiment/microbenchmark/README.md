@@ -98,9 +98,10 @@ computing the percentiles. With a missing profiler snapshot,
 ## Plot and tables
 
 ```bash
+RESULTS=experiment/microbenchmark/results/a800-tp2-20261202
 bash scripts/microbenchmark.sh plot \
-  --kernel-json experiment/microbenchmark/results/kernel_microbench.json \
-  --overhead-json experiment/microbenchmark/results/main_exp_overhead.json
+  --kernel-json "$RESULTS/kernel-a800-tp2-20261202/kernel_microbench.json" \
+  --overhead-json "$RESULTS/serving-a800-tp2-c64-20261208/main_exp_overhead.json"
 ```
 
 Omit `--overhead-json` for the isolated GPU figure and table. The plot writes

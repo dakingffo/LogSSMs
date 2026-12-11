@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -25,13 +26,13 @@ OUT_DIR = Path(__file__).resolve().parent / "results"
 MODELS: dict[str, dict[str, Any]] = {
     "qwen": {
         "name": "Qwen3.5-2B",
-        "path": "/home/daking/models/huggingface/Qwen3.5-2B",
+        "path": os.environ.get("QWEN_MODEL_PATH", str(Path.home() / "models/huggingface/Qwen3.5-2B")),
         "state_dtype": "fp32",
         "memory_ratio": 0.85,
     },
     "falcon": {
         "name": "Falcon-H1-1.5B-Instruct",
-        "path": "/home/daking/models/huggingface/Falcon-H1-1.5B-Instruct",
+        "path": os.environ.get("FALCON_MODEL_PATH", str(Path.home() / "models/huggingface/Falcon-H1-1.5B-Instruct")),
         "state_dtype": "bf16",
         "memory_ratio": 0.85,
     },

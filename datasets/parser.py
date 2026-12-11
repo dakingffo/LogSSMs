@@ -455,6 +455,18 @@ def _iter_cc_replay_sessions(sessions: Iterator[dict], max_context: int | None) 
             for i, record in enumerate(turns):
                 prompt = record["prompt_token_ids"]
                 length = record["output_cap"]
+                if i > 1 and record["parent"] is None:
+                    best_shared = 0
+                    for j in range(i - 2, -1, -1):
+                        prior = turns[j]
+                        if prior["t"] + prior["api_time"] > record["t"]:
+                            continue
+                        shared = replay_history_prefix(record, prior)
+                        if shared > best_shared:
+                            record["parent"] = prior["uid"]
+                            best_shared = shared
+                            if shared == len(prompt):
+                                break
                 continuation = []
                 if i + 1 < len(turns):
                     child = turns[i + 1]

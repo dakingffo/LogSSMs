@@ -87,13 +87,15 @@ class LogStateCacheManager(BaseCacheManager):
         resources: CacheResources, granularity: int = LOG_STATE_GRANULARITY,
         enable_merge_adjustment: bool = True, min_sampling_len: int = 8192,
         max_density_exponent: float = 16.0, hit_half_life: int = 1024,
-        enable_hit_materialization: bool = False,
+        enable_hit_materialization: bool = False, max_prefill_tokens: int | None = None,
     ) -> None:
         pool, state_table, work_state_table = resources.linear_state, resources.state_table, resources.work_state_table
         assert isinstance(pool, MHALogStatePool), "LogStateCacheManager requires MHALogStatePool."
         assert state_table is not None and work_state_table is not None and granularity > 0 and page_size == granularity
 
         self.num_pages, self.num_states, self.num_work_states = num_pages, num_states, num_work_states
+        self.max_prefill_tokens = max_prefill_tokens or resources.page_table.shape[1]
+        self._submitted_chunks: dict[int, tuple[Request, torch.cuda.Event | None]] = {}
         self.granularity = granularity
         self.enable_merge_adjustment = enable_merge_adjustment
         self.enable_hit_materialization = enable_hit_materialization
@@ -167,10 +169,16 @@ class LogStateCacheManager(BaseCacheManager):
     def begin_prefill_admission(
         self, active_decode: tuple[tuple[Request, int], ...], inflight_prefill: tuple[Request, ...],
     ) -> PrefillAdmission:
+        if self._submitted_chunks:
+            accounted = {r.table_idx for r in inflight_prefill}
+            accounted.update(r.table_idx for r, _ in active_decode)
+            inflight_prefill += tuple(
+                req for row, (req, _) in self._submitted_chunks.items() if row not in accounted
+            )
         reserved = int(self._core["begin_prefill_admission"](
             [r.table_idx for r, _ in active_decode], [int(r.can_decode) for r, _ in active_decode],
             [r.table_idx for r in inflight_prefill], [r.max_device_len - r.output_len for r in inflight_prefill],
-            [r.max_device_len for r in inflight_prefill], [r.remain_len for r in inflight_prefill],
+            [r.max_device_len for r in inflight_prefill], self.max_prefill_tokens,
         ))
         return PrefillAdmission(active_decode, inflight_prefill, reserved)
 
@@ -187,6 +195,7 @@ class LogStateCacheManager(BaseCacheManager):
         prev = req.chunked_req
         return int(self._core["request_prefill_peak"](
             -1 if prev is None else prev.table_idx, handle.cached_len, req.input_len, req.output_len,
+            self.max_prefill_tokens, len(handle.protected_endpoints),
         ))
 
     def _acquire_prefill(
@@ -256,6 +265,16 @@ class LogStateCacheManager(BaseCacheManager):
             reserved = pool.reserve(works=1)
         return int(reserved[2][0])
 
+    def submit_prefill_chunks(self, chunks: list[Request], done: torch.cuda.Event) -> None:
+        rows = [r.table_idx for r in chunks]
+        self._core["submit_prefill_chunks"](
+            rows, [r.uid for r in chunks], [r.device_len for r in chunks],
+            [r.max_device_len - r.output_len for r in chunks], [r.input_ids for r in chunks],
+        )
+        event = done if self.device.type == "cuda" else None
+        for req in chunks:
+            self._submitted_chunks[req.table_idx] = (req, event)
+
     def _execute_eviction_gpu_cmds(self, ev) -> None:
         pool = self.logstate_pool
         if retired := torch.from_dlpack(ev["retired_slots"]).tolist():
@@ -280,6 +299,11 @@ class LogStateCacheManager(BaseCacheManager):
             attachments.append((m["owner_nid"], m["dest"], m["begin"], m["end"], m["owner_ts"]))
             releases.extend(slots if absorb else slots[:-1])
         for a in ev["active_cmds"]:
+            row = int(a["table_idx"])
+            if self._submitted_chunks and (chunk := self._submitted_chunks.get(row)) and chunk[1] is not None:
+                req, event = chunk
+                torch.cuda.current_stream(self.device).wait_event(event)
+                self._submitted_chunks[row] = (req, None)
             sources = torch.from_dlpack(a["sources"]).tolist()
             if a["log_slots"].shape[0]:
                 add_task(a, (*sources, int(a["last_slot"])), False)
@@ -396,7 +420,7 @@ class LogStateCacheManager(BaseCacheManager):
         pool, empty_i32 = self.logstate_pool, _prefix_cache_mod._EMPTY_I32
         for req in batch.reqs:
             h = req.cache_handle
-            if isinstance(h, LogStateCacheHandle) and h.recovery_slots_t.numel():
+            if isinstance(h, LogStateCacheHandle) and req.cached_len == h.cached_len and h.recovery_slots_t.numel():
                 self._core["pin_recovery"](h.recovery_slots_t, True)
                 object.__setattr__(h, "recovery_slots_t", empty_i32)
 
@@ -446,6 +470,7 @@ class LogStateCacheManager(BaseCacheManager):
             finished, old.node_id, old.cached_len, old.recovery_slots_t, old.analysis_owner,
             list(old.protected_endpoints), req.can_decode,
         )
+        self._submitted_chunks.pop(req.table_idx, None)
         ins_len = int(res["inserted_len"])
         if ins_len > 0:
             self.state_table[req.table_idx, :ins_len].fill_(-1)
@@ -528,6 +553,7 @@ class LogStateCacheManager(BaseCacheManager):
         return {k: int(st[k]) for k in (
             "eviction_rounds", "pressure_dropped_checkpoints", "pressure_pruned_checkpoints",
             "evicted_kv_tokens", "released_state_slots_from_eviction",
+            "prefill_chunk_materializations", "prefill_chunk_merges",
         )}
 
     def layout_snapshot(self) -> dict:
@@ -651,11 +677,17 @@ class LogStateCacheFactory(BaseCacheFactory):
         from logssms.cache.config import LogStateCacheConfig
         assert isinstance(plan, LogStateCachePlan) and isinstance(config.cache_config, LogStateCacheConfig)
         cc = config.cache_config
-        return LogStateCacheManager(
+        manager = LogStateCacheManager(
             plan.num_pages, plan.num_states, plan.num_work_states, config.page_size, resources,
             cc.granularity, cc.enable_merge_adjustment, cc.min_sampling_len,
             cc.max_density_exponent, cc.hit_half_life, cc.enable_hit_materialization,
+            getattr(config, "max_prefill_tokens", plan.max_seq_len),
         )
+        if manager.device.type == "cuda":
+            from logssms.kernel.linear_attention.logstate import warmup_construction
+
+            warmup_construction(manager.logstate_pool)
+        return manager
 
 
 SUPPORTED_CACHE_FACTORIES.register("logstate")(LogStateCacheFactory())

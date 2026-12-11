@@ -138,16 +138,12 @@ class LogStateLinearAttnBackend(BaseLinearAttnBackend):
         repeat_cpu_ms = (
             (perf_counter_ns() - repeat_start) / 1e6 if profile else 0.0
         )
-        previous_ids = (
-            [] if batch.is_decode else [req.cached_len - 1 for req in reqs]
-        )
         if use_packet:
             table_indices = packet.table_ids
             row_table_indices = packet.token_table_ids
-            previous_positions = packet.previous_positions
         else:
             all_ids = torch.tensor(
-                table_ids + ([] if batch.is_decode else row_ids + previous_ids),
+                table_ids if batch.is_decode else table_ids + row_ids,
                 dtype=torch.int64,
                 pin_memory=state_table.is_cuda,
             ).to(state_table.device, non_blocking=state_table.is_cuda)
@@ -156,7 +152,6 @@ class LogStateLinearAttnBackend(BaseLinearAttnBackend):
                 table_indices
                 if batch.is_decode else all_ids[len(reqs):len(reqs) + len(row_ids)]
             )
-            previous_positions = all_ids[len(reqs) + len(row_ids):]
         work_slots = work_state_table[table_indices, 0]
         positions = batch.positions
         assert len(positions) == len(row_table_indices)
@@ -170,33 +165,16 @@ class LogStateLinearAttnBackend(BaseLinearAttnBackend):
             replay_counts = torch.tensor(
                 counts, dtype=torch.int32, pin_memory=pool.device.type == "cuda"
             ).to(pool.device, non_blocking=pool.device.type == "cuda")
-            conv_read_slots = work_slots
-            conv_read_granules = torch.zeros_like(work_slots)
         else:
             replay_counts = torch.empty(0, dtype=torch.int32, device=pool.device)
-            previous_slots = state_table[
-                table_indices, previous_positions.clamp_min(0)
-            ]
-            previous_kv = ctx.page_table[
-                table_indices, previous_positions.clamp_min(0)
-            ]
-            mapped_previous = (previous_positions >= 0) & (previous_slots >= 0)
-            conv_read_slots = torch.where(
-                mapped_previous, previous_slots, work_slots
-            )
-            conv_read_granules = torch.where(
-                mapped_previous,
-                previous_kv.remainder(pool.page_size) // pool.layout.granularity,
-                0,
-            ).to(torch.int32)
 
         metadata = LogStateLinearAttnMetadata(
             phase=batch.phase,
             work_slots=work_slots,
             log_slots=log_slots,
             token_offsets=token_offsets,
-            conv_read_slots=conv_read_slots,
-            conv_read_granules=conv_read_granules,
+            conv_read_slots=work_slots,
+            conv_read_granules=torch.zeros_like(work_slots),
             replay_counts=replay_counts,
         )
         item_calls = item_cpu_ns = 0

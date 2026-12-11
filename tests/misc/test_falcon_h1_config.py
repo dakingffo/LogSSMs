@@ -2,6 +2,7 @@ import pytest
 import torch
 import subprocess
 import sys
+import json
 from transformers import FalconH1Config as HFFalconH1Config
 
 from logssms.distributed import DistributedCommunicator, DistributedInfo, tp_override
@@ -10,6 +11,8 @@ from logssms.models import make_model_config
 from logssms.models.falcon_h1 import FalconH1Config
 from logssms.layers.linear_attention_backend import make_linear_attention_backend, Mamba2Backend, Mamba2LogStateBackend
 from logssms.cache.logstate.layout import LogStateSlotLayout
+from logssms.server.args import parse_args
+from logssms.utils import load_model_config
 
 
 def raw_config():
@@ -28,6 +31,43 @@ def test_server_import_keeps_cuda_uninitialized():
         sys.executable, "-c",
         "import torch; import logssms.server.launch; assert not torch.cuda.is_initialized()",
     ], check=True, timeout=60)
+
+
+@pytest.mark.parametrize("cache_type", ["logstate", "marconi"])
+def test_hf_overrides_extend_falcon_context(cache_type, tmp_path):
+    raw_config().save_pretrained(tmp_path)
+    config_file = tmp_path / "config.json"
+    original = config_file.read_bytes()
+    argv = ["--model", str(tmp_path), "--dummy-weight", "--cache-type", cache_type]
+    args = parse_args([*argv, "--hf-overrides", '{"max_position_embeddings":262144}'])
+
+    assert args.pretrained_config.max_position_embeddings == 262144
+    assert args.model_config.rotary_config.max_position == args.max_seq_len == 262144
+    assert parse_args(argv).max_seq_len == 512
+    assert config_file.read_bytes() == original
+
+
+@pytest.mark.parametrize("value", ["{", "null", "[]"])
+def test_hf_overrides_requires_json_object(value, capsys):
+    with pytest.raises(SystemExit, match="2"):
+        parse_args(["--model", "unused", "--hf-overrides", value])
+    assert "argument --hf-overrides" in capsys.readouterr().err
+
+
+def test_hf_overrides_merge_nested_config(tmp_path):
+    original = {"model_type": "unregistered", "text_config": {
+        "max_position_embeddings": 1024, "hidden_size": 256,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000},
+    }}
+    (tmp_path / "config.json").write_text(json.dumps(original))
+    overrides = {"text_config": {"max_position_embeddings": 2048,
+                                 "rope_parameters": {"rope_theta": 50000}}}
+
+    config = load_model_config(str(tmp_path), hf_overrides=overrides)
+    assert config.text_config.max_position_embeddings == 2048
+    assert config.text_config.hidden_size == 256
+    assert config.text_config.rope_parameters == {"rope_type": "default", "rope_theta": 50000}
+    assert load_model_config(str(tmp_path)).text_config.max_position_embeddings == 1024
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4])

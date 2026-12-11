@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import multiprocessing as mp
 
 import torch
@@ -178,8 +178,8 @@ class MarconiCacheManager(BaseCacheManager):
         return True
 
     def match_req(self, req):
-        match = self.tree.match_prefix(req.input_ids[:-1])
-        return match._replace(cuda_handle=replace(match.cuda_handle, input_tokens=tuple(req.input_ids.tolist())))
+        tokens = tuple(req.input_ids.tolist())
+        return self.tree.match_prefix(tokens, end=len(tokens) - 1)
 
     def plan_prefill_chunk(self, remain_len, token_budget):
         return remain_len if remain_len <= token_budget else token_budget // 64 * 64
@@ -194,7 +194,7 @@ class MarconiCacheManager(BaseCacheManager):
         self._ensure_free(3 * self.plan.layout.state_blocks, states=3)
         states = (self.pool.allocate_state(), self.pool.allocate_state())
         branch_state = self.pool.allocate_state()
-        pages = list(dict.fromkeys(x // self.page_size for x in handle.node.locations))
+        pages = list(handle.node.blocks)
         self.pool.allocator.retain(pages)
         entry = MarconiRequest(handle, handle.input_tokens, states, pages,
                                branch_state=branch_state, branch=handle.branch_end,

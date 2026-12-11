@@ -1,4 +1,4 @@
-from logssms.cache.marconi.metadata import MarconiCacheMetadata
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
@@ -6,6 +6,7 @@ import torch
 
 from logssms.cache.marconi.layout import HybridBlockLayout
 from logssms.cache.marconi.block_pool import HybridBlockPool
+from logssms.cache.marconi.metadata import MarconiCacheMetadata
 from logssms.cache.marconi.prefix_cache import MarconiCost, MarconiPrefixCache, tune_marconi
 from logssms.cache.marconi.manager import MarconiCacheFactory
 from logssms.cache.config import MarconiCacheConfig
@@ -210,7 +211,7 @@ def test_double_state_aligned_tail_and_decode_swaps(end):
         node = match.cuda_handle.node
         check(node.state, boundary)
         assert len(node.locations) == boundary
-        assert len(manager.tree._blocks(node)) == boundary // ps
+        assert len(node.blocks) == boundary // ps
         manager.lock(match.cuda_handle)
         manager.init_with_handle(1, match.cuda_handle)
         resumed = manager.requests[1]
@@ -411,10 +412,71 @@ def test_tree_partial_page_fork_owns_its_kv():
     while tree.evict_one():
         pass
     assert tree.match_prefix(fork_tokens).cuda_handle.node is fork
-    assert all(p.allocator.refs[b] > 0 for b in tree._blocks(fork))
+    assert all(p.allocator.refs[b] > 0 for b in fork.blocks)
     tree.lock_handle(handle, unlock=True)
     tree.reset()
     assert len(p.allocator.free) == 32
+
+
+def test_reclaimable_blocks_follow_shared_kv_and_state_references():
+    p = pool()
+    allocator = p.allocator
+    tree = MarconiPrefixCache("cpu", 64, MarconiCost(1, 1, 1024, 16), pool=p)
+
+    def check(expected):
+        references = Counter()
+        for node in tree.nodes:
+            if node.locks == 0:
+                references.update({loc // tree.page_size for loc in node.locations})
+                if node.state is not None and p.state_refs[node.state] == 1:
+                    references.update(p.state_blocks[node.state])
+        scanned = sum(allocator.refs[b] == refs for b, refs in references.items())
+        assert tree.reclaimable_blocks() == scanned == expected
+
+    pages = allocator.allocate(2)
+    locations = tuple(page * 64 + t for page in pages for t in range(64))
+    state = p.allocate_state()
+    tokens = tuple(range(128))
+    left = tree.insert(tokens, locations, state)
+    check(0)
+    allocator.release(pages)
+    check(2)
+    p.release_state(state)
+    check(2 + p.layout.state_blocks)
+
+    truncated = tree.match_prefix(tokens, end=len(tokens) - 1)
+    assert truncated.tree_match_len == 127
+    assert truncated.cuda_handle.cached_len == 0
+    assert truncated.cuda_handle.branch_end == 64
+    handle = tree.match_prefix(tokens).cuda_handle
+    tree.lock_handle(handle)
+    tree.lock_handle(handle)
+    check(0)
+
+    fork_pages = allocator.allocate(2)
+    fork_locs = tuple(page * 64 + t for page in fork_pages for t in range(64))
+    fork_tokens = tokens[:80] + (999,) * 48
+    tree.insert(fork_tokens, fork_locs, state)
+    allocator.release(fork_pages)
+    assert left.parent.locks == 2
+    check(1)
+    tree.lock_handle(handle, unlock=True)
+    check(1)
+    assert tree.evict_one()
+    check(0)
+    tree.lock_handle(handle, unlock=True)
+    check(2 + p.layout.state_blocks)
+
+    allocator.retain(left.blocks)
+    p.retain_state(state)
+    check(0)
+    p.release_state(state)
+    check(p.layout.state_blocks)
+    allocator.release(left.blocks)
+    check(2 + p.layout.state_blocks)
+    tree.reset()
+    check(0)
+    assert len(allocator.free) == 32
 
 
 def test_internal_eviction_preserves_child_prefix():

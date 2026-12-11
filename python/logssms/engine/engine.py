@@ -264,7 +264,9 @@ class Engine:
             param_dtypes = {k: v.dtype for k, v in self.model.state_dict().items()}
             return {
                 k: v.to(param_dtypes.get(k, self.dtype))
-                for k, v in load_target_weight(config.model_path, self.device)
+                for k, v in load_target_weight(
+                    config.model_path, self.device, model_config=config.model_config
+                )
             }
 
     def _sync_get_memory(self) -> tuple[int, int]:

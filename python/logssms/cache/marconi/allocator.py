@@ -2,6 +2,8 @@ class BlockAllocator:
     def __init__(self, size: int) -> None:
         self.free = set(range(size))
         self.refs = [0] * size
+        self._reclaimable_refs = [0] * size
+        self.reclaimable_blocks = 0
         self.intervals = [(0, size)] if size else []
 
     def _claim(self, blocks):
@@ -51,19 +53,35 @@ class BlockAllocator:
                 break
         return self._claim(blocks)
 
-    def retain(self, blocks) -> None:
-        for block in blocks:
-            assert self.refs[block] > 0
-            self.refs[block] += 1
-
-    def release(self, blocks) -> None:
+    def _change_refs(self, blocks, refs_delta, reclaimable_delta):
+        refs = self.refs
+        reclaimable_refs = self._reclaimable_refs
+        count = self.reclaimable_blocks
         released = []
         for block in blocks:
-            assert self.refs[block] > 0
-            self.refs[block] -= 1
-            if self.refs[block] == 0:
+            before = refs[block]
+            eligible = reclaimable_refs[block]
+            after = before + refs_delta
+            new_eligible = eligible + reclaimable_delta
+            assert before > 0 and 0 <= new_eligible <= after
+            count -= before == eligible
+            count += after > 0 and after == new_eligible
+            refs[block] = after
+            reclaimable_refs[block] = new_eligible
+            if after == 0:
                 self.free.add(block)
                 released.append((block, block + 1))
+        self.reclaimable_blocks = count
+        return released
+
+    def retain(self, blocks, *, reclaimable=False) -> None:
+        self._change_refs(blocks, 1, int(reclaimable))
+
+    def set_reclaimable(self, blocks, reclaimable) -> None:
+        self._change_refs(blocks, 0, 1 if reclaimable else -1)
+
+    def release(self, blocks, *, reclaimable=False) -> None:
+        released = self._change_refs(blocks, -1, -int(reclaimable))
         if not released:
             return
         intervals = []

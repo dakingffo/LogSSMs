@@ -118,6 +118,7 @@ class LogRadixTree(BasePrefixCache):
             recovery_slots_t=rec_slots_t,
             kv_indices=kv_cpu,
             source_owner=int(res["source_owner"]),
+            protected_endpoints=tuple(res["protected_endpoints"]) if "protected_endpoints" in res else (),
             match_trace=trace,
             trace_revision=int(res["trace_rev"]),
             trace_input_len=int(res["trace_input_len"]),

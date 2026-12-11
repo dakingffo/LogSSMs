@@ -266,6 +266,7 @@ _CONSTRUCTION = {
     "gdn": ((64, 64, 4, 8), (64, 64, 2, 4)),
     "mamba2": ((64, 32, 2, 8), (64, 64, 2, 8)),
 }
+_MAMBA2_SHORT_CONSTRUCTION = ((32, 64, 2, 8), (64, 64, 8, 8))
 
 
 def construction_config(recurrent_type, *, layers=0, heads=0, state_dim=0, head_dim=0, tasks=0, segments=0,
@@ -277,8 +278,17 @@ def construction_config(recurrent_type, *, layers=0, heads=0, state_dim=0, head_
             override = _MAMBA2_SM90_RESTORE.get((layers, heads, state_dim, head_dim, tasks, segments))
             if override is not None:
                 return override
-            if tasks > 0 and segments <= tasks:
-                return (64, 64, 8, 8)
-        elif tasks > 0 and segments <= tasks:
-            return (32, 64, 2, 8)
+        if tasks > 0 and segments <= tasks:
+            return _MAMBA2_SHORT_CONSTRUCTION[sm90]
     return baseline
+
+
+def construction_tiles(recurrent_type, *, layers, heads, state_dim, head_dim, device=None, arch=None):
+    sm90 = is_sm90_or_newer(device, arch=arch)
+    configs = [_CONSTRUCTION[recurrent_type][sm90]]
+    if recurrent_type == "mamba2":
+        configs.append(_MAMBA2_SHORT_CONSTRUCTION[sm90])
+        if sm90:
+            shape = (layers, heads, state_dim, head_dim)
+            configs.extend(config for key, config in _MAMBA2_SM90_RESTORE.items() if key[:4] == shape)
+    return {config[:3] for config in configs}

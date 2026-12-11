@@ -20,7 +20,6 @@ from logssms.cache.marconi.manager import (
     MarconiCachePlan,
     marconi_layout,
 )
-from logssms.cache.marconi.prefix_cache import MarconiPrefixCache
 from logssms.core import ChunkedRequest, Request, SamplingParams
 from logssms.distributed.info import DistributedInfo
 from logssms.engine import Engine, ForwardOutput
@@ -343,7 +342,7 @@ def make_manager(case, mode, max_seq_len, window, half_life, *, enable_hit_mater
             num_work_states=rows, page_size=g, resources=resources, granularity=g,
             enable_merge_adjustment=mode == "online",
             enable_hit_materialization=enable_hit_materialization,
-            min_sampling_len=window, hit_half_life=half_life,
+            min_sampling_len=window, hit_half_life=half_life, max_prefill_tokens=case.get("max_prefill_tokens", 8192),
         )
     # Only the CPU planner's instrumentation is enabled; no CUDA timing events.
     manager._profile_enabled = False
@@ -391,21 +390,11 @@ def numerical_boundaries(mode="default"):
             lambda *args: None,
         ))
         if mode == "marconi":
-            orig_blocks = MarconiPrefixCache._blocks
-
-            def cached_blocks(self, node):
-                cached = getattr(node, "_cached_blocks", None)
-                if cached is None:
-                    cached = orig_blocks(self, node)
-                    node._cached_blocks = cached
-                return cached
-
             stack.enter_context(patch(
                 "logssms.cache.marconi.manager.ProcessPoolExecutor",
                 lambda *args, **kwargs: _SyncExecutor(),
             ))
             stack.enter_context(patch("torch.distributed.broadcast", lambda *args, **kwargs: None))
-            stack.enter_context(patch.object(MarconiPrefixCache, "_blocks", cached_blocks))
         yield
 
 

@@ -194,6 +194,16 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=LogStateCac
         tree = getattr(manager, "tree", manager.prefix_cache)
         granularity = getattr(manager, "granularity", manager.page_size)
 
+        marconi_kv_matches = {}
+        if mode == "marconi":
+            record_match = manager.record_match
+
+            def capture_match(req, match, *, input_len):
+                record_match(req, match, input_len=input_len)
+                marconi_kv_matches[req.uid] = match.tree_match_len
+
+            manager.record_match = capture_match
+
         def observe_admissions(batch):
             for req in batch.prefill_reqs:
                 if req.uid in samples:
@@ -202,7 +212,10 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=LogStateCac
                 parent_end = history_lengths[record["uid"]]
                 hit = req.prefix_cached_len
                 trace_info = getattr(req.cache_handle, "match_trace", None)
-                matched = trace_info.matched_len if trace_info is not None else hit
+                if mode == "marconi":
+                    matched = marconi_kv_matches.pop(req.uid)
+                else:
+                    matched = trace_info.matched_len if trace_info is not None else hit
                 sample = dict(
                     uid=record["uid"], parent=record["parent"], depth=record["depth"],
                     dispatch_index=record["dispatch_index"], admission_index=len(samples),
@@ -357,6 +370,7 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=LogStateCac
                 materialize_log_count=0,
                 marconi_alpha=manager.tree.alpha,
                 marconi_tune_results=manager.tune_results,
+                marconi_kv_matches_recorded=True,
             )
         else:
             eviction_summary = (manager.eviction_stats() if hasattr(manager, "eviction_stats")

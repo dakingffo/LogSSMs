@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 from dataclasses import dataclass
 
 import torch
 
 from logssms.distributed import DistributedInfo
 from logssms.scheduler import SchedulerConfig
-from logssms.utils import init_logger
+from logssms.utils import init_logger, load_model_config
 from logssms.utils.args import parse_bool
 
 
@@ -21,6 +22,16 @@ class ServerArgs(SchedulerConfig):
     @property
     def distributed_addr(self) -> str:
         return f"tcp://127.0.0.1:{self.server_port + 1}"
+
+
+def _parse_hf_overrides(value: str) -> dict:
+    try:
+        overrides = json.loads(value)
+    except json.JSONDecodeError as error:
+        raise argparse.ArgumentTypeError(f"Invalid JSON: {error.msg}") from error
+    if not isinstance(overrides, dict):
+        raise argparse.ArgumentTypeError("Expected a JSON object.")
+    return overrides
 
 
 def parse_args(args: list[str]) -> ServerArgs:
@@ -63,6 +74,14 @@ def parse_args(args: list[str]) -> ServerArgs:
         type=str,
         required=True,
         help="A local model directory or a Hugging Face/ModelScope model ID.",
+    )
+
+    parser.add_argument(
+        "--hf-overrides",
+        type=_parse_hf_overrides,
+        metavar="JSON",
+        default=ServerArgs.hf_overrides,
+        help="Hugging Face model configuration overrides as a JSON object.",
     )
 
     parser.add_argument(
@@ -324,21 +343,22 @@ def parse_args(args: list[str]) -> ServerArgs:
         )
 
     speculator_config = kwargs.get("speculator_config")
-    if (
+    resolve_speculator = (
         speculator_config is not None
         and speculator_config.requires_model_resolution
-    ):
+    )
+    dtype_str = kwargs["dtype"]
+    if dtype_str == "auto" or resolve_speculator:
+        pretrained_config = load_model_config(
+            kwargs["model_path"], hf_overrides=kwargs["hf_overrides"]
+        )
+    if resolve_speculator:
         from logssms.models import make_model_config
-        from logssms.utils import load_model_config
 
-        model_config = make_model_config(load_model_config(kwargs["model_path"]))
+        model_config = make_model_config(pretrained_config)
         kwargs["speculator_config"] = speculator_config.resolve(model_config)
 
-    if (dtype_str := kwargs["dtype"]) == "auto":
-        from logssms.utils import load_model_config
-
-
-        pretrained_config = load_model_config(kwargs["model_path"])
+    if dtype_str == "auto":
         dtype_str = (
             getattr(pretrained_config, "dtype", None)
             or getattr(pretrained_config, "torch_dtype", None)

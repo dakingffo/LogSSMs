@@ -1,6 +1,7 @@
 import functools
 import json
 import os
+from copy import deepcopy
 from typing import Any, Literal
 
 from tqdm.asyncio import tqdm
@@ -117,17 +118,36 @@ def _make_config_namespace(config: dict[str, Any]) -> Any:
     )
 
 
+def _apply_config_overrides(config: dict[str, Any], overrides: dict[str, Any]) -> None:
+    for key, value in overrides.items():
+        current = config.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            _apply_config_overrides(current, value)
+        else:
+            config[key] = deepcopy(value)
+
+
 def load_model_config(
     model_path: str,
     source    : ModelSource = "huggingface",
+    *,
+    hf_overrides: dict[str, Any] | None = None,
 ) -> PretrainedConfig:
     model_path = resolve_model_path(model_path, source, download_weights=False)
     raw_config = _load_config_json(model_path)
+    if hf_overrides:
+        _apply_config_overrides(raw_config, hf_overrides)
     model_type = raw_config.get("model_type")
     if model_type is not None and model_type not in CONFIG_MAPPING:
         return _make_config_namespace(raw_config)
 
     try:
+        if hf_overrides:
+            config_cls = (
+                CONFIG_MAPPING[model_type] if model_type is not None
+                else type(_load_transformers_config(model_path))
+            )
+            return config_cls.from_dict(raw_config)
         config = _load_transformers_config(model_path)
         return type(config)(**config.to_dict())
     except Exception:

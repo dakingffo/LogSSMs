@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 import torch
 
-from logssms.core import Batch, Request
+from logssms.core import Batch, ChunkedRequest, Request
 from logssms.message import (
     AbortBackendMsg,
     BaseBackendMsg,
@@ -398,6 +398,8 @@ class Scheduler(SchedulerIOMixin):
         batch, sample_args, input_mapping, _ = forward_input
         batch.input_ids = self.token_pool[input_mapping]
         forward_output = self.engine.forward_batch(batch, sample_args)
+        if batch.prefill_count and (chunks := [r for r in batch.prefill_reqs if isinstance(r, ChunkedRequest)]):
+            self.cache_manager.submit_prefill_chunks(chunks, forward_output.copy_done_event)
         self.prefill_manager.advance_for_next_schedule(
             self.engine.ctx, forward_input, forward_output
         )

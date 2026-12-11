@@ -257,21 +257,6 @@ def _agentic_hit_curve(records: list[dict]) -> list[float]:
     return curve
 
 
-def _agentic_goodput(
-    records: list[dict], duration_s: float, ttft_slo_ms: float, tpot_slo_ms: float,
-) -> float:
-    passing = 0
-    for row in records:
-        ticks = row["tics"]
-        output_length = len(ticks) - 3
-        if output_length < 1:
-            continue
-        ttft_ms = (ticks[1] - ticks[0]) * 1000.0
-        tpot_ms = (ticks[-3] - ticks[1]) * 1000.0 / (output_length - 1) if output_length > 1 else 0.0
-        passing += ttft_ms <= ttft_slo_ms and tpot_ms <= tpot_slo_ms
-    return passing / duration_s
-
-
 _SUMMARY_ENGINE_ORDER = ("logssms", "logstate", "marconi", "flashstates", "vllm", "sglang")
 _SUMMARY_ENGINE_STYLES = {
     "logssms": ("LogSSMs", "#1B4F72", ""),

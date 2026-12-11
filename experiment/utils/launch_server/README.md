@@ -33,9 +33,11 @@ comparison, restart the service before each benchmark point.
 
 ## Agentic experiments
 
-For `agentic/cctraces` and `agentic/freeinference`, use the same mixed
-scheduling settings for LogState and MARCONI. The launch command sets a
-128-token mixed prefill budget for either cache type.
+For Claude Code, use the [Falcon-H1-3B launch commands](../../agentic/cctraces/README.md)
+to apply the same 256K context override to LogState, MARCONI, and vLLM.
+
+For FreeInference, the launch command sets a 128-token mixed prefill budget
+for either LogSSMs cache type.
 
 ```bash
 MODEL=/path/to/model
@@ -49,6 +51,20 @@ python experiment/utils/launch_server/launch_logssms.py \
 Both clients use `--api logssms` for these servers. Set `--engine LogState` or
 `--engine MARCONI` to label the result. MARCONI uses a 128-token cache block by
 default.
+
+### SGLang for FreeInference
+
+Set `MODEL` and `SGLANG_PYTHON` to the model path and the SGLang environment's
+Python executable.
+
+```bash
+python experiment/utils/launch_server/launch_sglang.py \
+  --sglang-python "$SGLANG_PYTHON" --model-path "$MODEL" --tp-size 2 \
+  --context-length 262144 --mamba-radix-cache-strategy extra_buffer \
+  --enable-mixed-chunk --port 28300
+```
+
+Run the FreeInference client with `--api sglang --engine SGLang`.
 
 ## vLLM
 

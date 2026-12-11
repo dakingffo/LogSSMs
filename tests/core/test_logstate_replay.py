@@ -278,6 +278,36 @@ def test_marconi_replay_runs_dependencies_and_pressure_eviction(tmp_path):
     assert len(result["final_layout"]) > 0
 
 
+def test_marconi_replay_reports_kv_hits_before_the_first_checkpoint(tmp_path):
+    case = make_case()
+    case.update(
+        cache_bytes_per_rank=400 * 1024**2,
+        output_cap=64,
+        model={**case["model"], "attention_heads": 16, "hidden_size": 2560, "intermediate_size": 9216},
+    )
+    prompt = list(range(256))
+    output = [*range(256, 319), case["eos_token_id"]]
+    requests = [
+        dict(uid=uid, parent=parent, tree_id="tree", depth=index, dispatch_index=index,
+             prompt_token_ids=ids, generated_token_ids=output)
+        for index, (uid, parent, ids) in enumerate([
+            ("parent", None, prompt),
+            ("child", "parent", prompt[:192] + list(range(400, 464))),
+        ])
+    ]
+    history = tmp_path / "history.json"
+    history.write_text(json.dumps({"requests": requests}))
+
+    result = replay(case, history, "marconi", trace_mode="dependencies")
+
+    assert result["marconi_kv_matches_recorded"]
+    child = result["requests_detail"][1]
+    assert child["tree_match"] == 192
+    assert child["recoverable"] == 0
+    assert child["historical_state_gap"] == 192
+    assert child["historical_kv_gap"] == 0
+
+
 def test_identical_live_decodes_share_published_granules_then_diverge(tmp_path):
     case = make_case()
     case.update(granularity=16, max_running_requests=4, cache_bytes_per_rank=800 * 1024**2, output_cap=64)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from argparse import ArgumentParser
+from bisect import bisect_left, bisect_right
 from math import isfinite
 from pathlib import Path
 
@@ -12,19 +13,17 @@ from experiment.utils.metrics import (
     _AGENTIC_HIT_WINDOW,
     _SUMMARY_ENGINE_ORDER,
     _SUMMARY_ENGINE_STYLES,
-    _agentic_goodput,
     _agentic_hit_curve,
 )
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
-from matplotlib.ticker import MaxNLocator, PercentFormatter
+from matplotlib.ticker import MaxNLocator, NullLocator, PercentFormatter
 
 
 _ROOT = Path(__file__).resolve().parent
-_TTFT_MARKERS = (("P50", "o"), ("P90", "s"), ("P99", "^"))
+_TTFT_SLO_TICKS = (0.1, 0.25, 1, 5)
 _STYLE = {
     "font.family": "DejaVu Sans",
     "font.size": 7,
@@ -41,7 +40,7 @@ _STYLE = {
 }
 
 
-def _load_runs(parser, name, directories, ttft_slo_ms, tpot_slo_ms):
+def _load_runs(parser, name, directories):
     if not directories:
         parser.error(f"No completed runs found for {name}. Supply its run directories.")
     points, fingerprints = {}, {}
@@ -68,20 +67,25 @@ def _load_runs(parser, name, directories, ttft_slo_ms, tpot_slo_ms):
         group = points.setdefault(engine, {})
         if concurrency in group:
             parser.error(f"Duplicate {name} {engine} run at concurrency {concurrency}: {report_path}")
+        start = min(record["dispatched_at"] for record in records) + 0.5
+        measured = [record for record in records if record["dispatched_at"] >= start]
+        ttft = sorted(record["tics"][1] - record["tics"][0] for record in measured if len(record["tics"]) > 3)
+        duration = max((record["tics"][-1] for record in measured), default=start) - start
+        if not ttft or not 0 < duration < float("inf"):
+            parser.error(f"No TTFT samples at least 0.5 seconds after first submission: {history_path}")
         group[concurrency] = {
             "hit_curve": _agentic_hit_curve(records),
-            "ttft_ms": stats["ttft_ms"][1:4],
-            "throughput": stats["req_per_s"],
-            "goodput": _agentic_goodput(records, stats["duration_s"], ttft_slo_ms, tpot_slo_ms),
+            "ttft_seconds": ttft,
+            "ttft_window_s": duration,
         }
 
     counts = sorted(fingerprints)
-    if len(counts) != 2 or any(set(group) != set(counts) for group in points.values()):
-        parser.error(f"Each {name} engine needs runs at the same two concurrency points")
+    if any(counts[-1] not in group for group in points.values()):
+        parser.error(f"Each {name} engine needs a run at concurrency {counts[-1]}")
     for group in points.values():
         if not any(isfinite(rate) for rate in group[counts[-1]]["hit_curve"]):
             parser.error(f"Each high-concurrency {name} run needs a {_AGENTIC_HIT_WINDOW}-request reuse window")
-    return counts, points
+    return counts[-1], points
 
 
 def _draw_hits(axis, name, concurrency, points, styles):
@@ -97,44 +101,42 @@ def _draw_hits(axis, name, concurrency, points, styles):
              ylabel="Request hit rate", xlim=(0, last),
              ylim=(min(0.99, max(0, lowest - 0.005)), 1.003))
     axis.xaxis.set_major_locator(MaxNLocator(nbins=6, integer=True))
-    axis.yaxis.set_major_locator(MaxNLocator(nbins=4))
+    axis.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=(1, 2, 2.5, 5, 10)))
     axis.yaxis.set_major_formatter(PercentFormatter(1.0))
 
 
-def _draw_ttft(axis, name, counts, points, styles):
-    engines = [engine for engine in styles if engine in points]
-    width = 0.74 / len(engines)
-    for index, engine in enumerate(engines):
-        color = styles[engine][1]
-        for position, concurrency in enumerate(counts):
-            x = position + (index - (len(engines) - 1) / 2) * width
-            latencies = points[engine][concurrency]["ttft_ms"]
-            axis.vlines(x, latencies[0], latencies[-1], color=color, linewidth=0.85)
-            for latency, (_, marker) in zip(latencies, _TTFT_MARKERS, strict=True):
-                axis.plot(x, latency, marker=marker, color=color, markersize=3, linestyle="none")
-    latencies = [value for group in points.values() for point in group.values() for value in point["ttft_ms"]]
-    if 0 < min(latencies) < max(latencies) / 10:
-        axis.set_yscale("log")
-    axis.set(title=name, xlabel="Concurrency", ylabel="TTFT (ms)")
-    axis.set_xticks(range(len(counts)), counts)
+def _draw_ttft_sensitivity(axis, name, concurrency, points, styles, *, sampled_concurrency=None):
+    low, high = _TTFT_SLO_TICKS[0], _TTFT_SLO_TICKS[-1]
+    marker_style = dict(linestyle="none", marker="o", markersize=2.2, markeredgewidth=0.6)
+    has_samples = False
+    for engine, group in points.items():
+        _, color, _ = styles[engine]
+        point = group[concurrency]
+        latencies = point["ttft_seconds"]
+        duration = point["ttft_window_s"]
+        first = bisect_right(latencies, low)
+        last = bisect_left(latencies, high)
+        thresholds = [low, *latencies[first:last], high]
+        counts = [*range(first, last + 1), bisect_right(latencies, high)]
+        axis.step(thresholds, [value / duration for value in counts], where="post", color=color, linewidth=1.25)
 
+        if sampled_concurrency != concurrency and sampled_concurrency in group:
+            sample = group[sampled_concurrency]
+            goodput = [bisect_right(sample["ttft_seconds"], slo) / sample["ttft_window_s"]
+                       for slo in _TTFT_SLO_TICKS]
+            axis.plot(_TTFT_SLO_TICKS, goodput, color=color, clip_on=False, zorder=4, **marker_style)
+            has_samples = True
 
-def _draw_rates(axis, name, counts, points, styles):
-    engines = [engine for engine in styles if engine in points]
-    width = 0.78 / len(engines)
-    for index, engine in enumerate(engines):
-        color = styles[engine][1]
-        for position, concurrency in enumerate(counts):
-            x = position + (index - (len(engines) - 1) / 2) * width
-            point = points[engine][concurrency]
-            total = point["throughput"]
-            axis.bar(x, total, width=width * 0.88, color=color, alpha=0.24)
-            axis.bar(x, point["goodput"], width=width * 0.88, color=color)
-            axis.annotate(f"{total:.2f}", (x, total), xytext=(0, 3),
-                          textcoords="offset points", ha="center", fontsize=7)
-    axis.set(title=name, xlabel="Concurrency", ylabel="Requests/s")
-    axis.set_xticks(range(len(counts)), counts)
-    axis.margins(y=0.18)
+    if has_samples:
+        axis.legend(handles=[Line2D([], [], color="#333333", label=f"C = {sampled_concurrency}", **marker_style),
+                             Line2D([], [], color="#333333", linewidth=1.25, label=f"C = {concurrency}")],
+                    loc="upper center", bbox_to_anchor=(0.5, -0.36), borderaxespad=0,
+                    ncol=2, handlelength=1.5, columnspacing=0.9)
+    axis.set(title=name, xlabel="TTFT SLO (s)", ylabel="Goodput (req/s)",
+             xscale="log", xlim=(low, high), ylim=(0, None))
+    axis.set_xticks(_TTFT_SLO_TICKS, [f"{value:g}" for value in _TTFT_SLO_TICKS])
+    axis.xaxis.set_minor_locator(NullLocator())
+    axis.yaxis.set_major_locator(MaxNLocator(nbins=4))
 
 
 def _save(figure, out_dir: Path, name: str) -> None:
@@ -147,28 +149,27 @@ def _save(figure, out_dir: Path, name: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", choices=("cctraces", "freeinference"), help="Plot one dataset")
     parser.add_argument("--cctraces-runs", nargs="+", type=Path, help="Completed Claude Code runs")
     parser.add_argument("--freeinference-runs", nargs="+", type=Path, help="Completed FreeInference runs")
     parser.add_argument("--out-dir", type=Path, default=_ROOT / "figures")
-    parser.add_argument("--slo-ttft-ms", type=float, default=250.0)
-    parser.add_argument("--slo-tpot-ms", type=float, default=40.0)
     args = parser.parse_args(argv)
-    if not all(isfinite(value) and value > 0 for value in (args.slo_ttft_ms, args.slo_tpot_ms)):
-        parser.error("SLO thresholds must be positive and finite")
 
     datasets = []
-    for name, dataset, directories in (
-        ("Claude Code", "cctraces", args.cctraces_runs),
-        ("FreeInference", "freeinference", args.freeinference_runs),
+    for name, dataset, directories, sampled_concurrency in (
+        ("Claude Code", "cctraces", args.cctraces_runs, 4),
+        ("FreeInference", "freeinference", args.freeinference_runs, 8),
     ):
+        if args.dataset is not None and dataset != args.dataset:
+            continue
         if directories is None:
             directories = sorted(path.parent for path in (_ROOT / dataset / "results").glob("*/report.json"))
-        counts, points = _load_runs(parser, name, directories, args.slo_ttft_ms, args.slo_tpot_ms)
-        datasets.append((name, counts, points))
+        concurrency, points = _load_runs(parser, name, directories)
+        datasets.append((name, concurrency, points, sampled_concurrency))
 
     rank = {engine: index for index, engine in enumerate(_SUMMARY_ENGINE_ORDER)}
     engines = sorted(
-        {engine for _, _, points in datasets for engine in points},
+        {engine for _, _, points, _ in datasets for engine in points},
         key=lambda engine: (rank.get(engine, len(rank)), engine),
     )
     styles = {
@@ -178,29 +179,17 @@ def main(argv: list[str] | None = None) -> int:
     engine_handles = [Line2D([], [], color=color, label=label) for label, color, _ in styles.values()]
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
+    count = len(datasets)
+    summary_name = f"{args.dataset}_summary" if args.dataset else "agentic_summary"
     with plt.rc_context(_STYLE):
-        figure = plt.figure(figsize=(3.4, 4.8), layout="constrained")
-        grid = figure.add_gridspec(3, 2, height_ratios=(1, 1, 1.15))
+        figure = plt.figure(figsize=(3.4, 3.5 if count == 1 else 4.8), layout="constrained")
+        grid = figure.add_gridspec(count + 1, count, height_ratios=[1] * count + [1.15])
         figure.legend(handles=engine_handles, loc="outside upper center", ncol=3)
-        for index, (name, counts, points) in enumerate(datasets):
-            _draw_hits(figure.add_subplot(grid[index, :]), name, counts[-1], points, styles)
-            _draw_ttft(figure.add_subplot(grid[2, index]), name, counts, points, styles)
-        figure.legend(handles=[
-            Line2D([], [], color="#333333", marker=marker, linestyle="none", label=label, markersize=3.5)
-            for label, marker in _TTFT_MARKERS
-        ], loc="outside lower center", ncol=3)
-        _save(figure, args.out_dir, "agentic_summary")
-
-        figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.7), layout="constrained")
-        figure.legend(handles=engine_handles, loc="outside upper center", ncol=len(engines))
-        for axis, (name, counts, points) in zip(axes, datasets, strict=True):
-            _draw_rates(axis, name, counts, points, styles)
-        figure.legend(handles=[
-            Patch(facecolor="#555555", alpha=0.24, label="Total throughput"),
-            Patch(facecolor="#555555", label="Goodput"),
-        ], loc="outside lower center", ncol=2,
-            title=f"SLO · TTFT ≤ {args.slo_ttft_ms:g} ms, TPOT ≤ {args.slo_tpot_ms:g} ms")
-        _save(figure, args.out_dir, "appendix_throughput")
+        for index, (name, concurrency, points, sampled_concurrency) in enumerate(datasets):
+            _draw_hits(figure.add_subplot(grid[index, :]), name, concurrency, points, styles)
+            _draw_ttft_sensitivity(figure.add_subplot(grid[-1, index]), name if count > 1 else "",
+                                   concurrency, points, styles, sampled_concurrency=sampled_concurrency)
+        _save(figure, args.out_dir, summary_name)
     return 0
 
 

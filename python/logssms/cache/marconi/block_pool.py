@@ -30,6 +30,7 @@ class HybridBlockPool:
             raise ValueError("Insufficient blocks for a complete State")
         self.state_blocks: dict[int, tuple[int, ...]] = {}
         self.state_refs: dict[int, int] = {}
+        self._reclaimable_state_refs: dict[int, int] = {}
         self._state_ids = deque(range(num_blocks))
         self.group_table = torch.zeros(num_blocks, layout.state_groups, device=device, dtype=torch.int64)
 
@@ -92,15 +93,37 @@ class HybridBlockPool:
         self.group_table[slot] = torch.tensor(blocks[::width], device=self.device)
         return slot
 
-    def retain_state(self, slot):
-        self.state_refs[slot] += 1
+    def _change_state_refs(self, slot, refs_delta, reclaimable_delta):
+        before = self.state_refs[slot]
+        eligible = self._reclaimable_state_refs.get(slot, 0)
+        after = before + refs_delta
+        new_eligible = eligible + reclaimable_delta
+        assert 0 <= new_eligible <= after
+        if new_eligible:
+            self._reclaimable_state_refs[slot] = new_eligible
+        elif eligible:
+            del self._reclaimable_state_refs[slot]
 
-    def release_state(self, slot):
-        self.state_refs[slot] -= 1
-        if self.state_refs[slot] == 0:
-            self.allocator.release(self.state_blocks.pop(slot))
+        was_reclaimable = before == eligible == 1
+        if after == 0:
+            self.allocator.release(self.state_blocks.pop(slot), reclaimable=was_reclaimable)
             del self.state_refs[slot]
             self._state_ids.append(slot)
+            return
+
+        self.state_refs[slot] = after
+        reclaimable = after == new_eligible == 1
+        if reclaimable != was_reclaimable:
+            self.allocator.set_reclaimable(self.state_blocks[slot], reclaimable)
+
+    def retain_state(self, slot, *, reclaimable=False):
+        self._change_state_refs(slot, 1, int(reclaimable))
+
+    def set_state_reclaimable(self, slot, reclaimable):
+        self._change_state_refs(slot, 0, 1 if reclaimable else -1)
+
+    def release_state(self, slot, *, reclaimable=False):
+        self._change_state_refs(slot, -1, -int(reclaimable))
 
     def copy_state(self, source, target):
         width = self.layout.state_blocks_per_group

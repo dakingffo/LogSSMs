@@ -169,7 +169,11 @@ def test_sm90_tuning_tables_override_only_the_target_arch(monkeypatch):
     monkeypatch.setattr(tuning, "_MAMBA2_SM90_DECODE", {(True, 256, 128): ((129, decode_config),)})
     monkeypatch.setattr(tuning, "_MAMBA2_SM90_PREFILL_STATE", {prefill_key: (32, 1, 64, 4, 3)})
     monkeypatch.setattr(tuning, "_MAMBA2_SM90_PREFILL_OUTPUT", {prefill_key: (64, 32, 2, 2)})
-    monkeypatch.setattr(tuning, "_MAMBA2_SM90_RESTORE", {(72, 16, 256, 128, 4, 32): construct})
+    monkeypatch.setattr(tuning, "_MAMBA2_SM90_RESTORE", {
+        (72, 16, 256, 128, 4, 32): construct,
+        (72, 16, 256, 128, 8, 48): (*construct[:3], 4),
+        (36, 16, 256, 128, 4, 32): (32, 32, 2, 8),
+    })
     for arch, tuned in ((80, False), (90, True), (120, True)):
         assert (tuning.mamba2_decode_config(8, 16, 256, 128, replay=True, arch=arch) == decode_config) is tuned
         assert (tuning.mamba2_prefill_state_config(4, 16, 256, 128, 16, chunks=16, arch=arch)[0] == 32) is tuned
@@ -179,6 +183,11 @@ def test_sm90_tuning_tables_override_only_the_target_arch(monkeypatch):
         assert (tuning.construction_config(
             "mamba2", layers=72, heads=16, state_dim=256, head_dim=128, tasks=4, segments=32, arch=arch
         ) == construct) is tuned
+        assert tuning.construction_tiles(
+            "mamba2", layers=72, heads=16, state_dim=256, head_dim=128, arch=arch
+        ) == (
+            {(64, 64, 2), (64, 64, 8), (32, 64, 2)} if tuned else {(64, 32, 2), (32, 64, 2)}
+        )
 
 
 def test_sweep_output_uses_dispatch_schema(monkeypatch):
@@ -227,6 +236,51 @@ def test_restore_passes_launch_config_to_native_module(monkeypatch, recurrent_ty
     load.assert_called_once_with(16, 128, 64, 16, False, 32, 64, 2)
     assert launch.call_args.args[0] is native
     assert launch.call_args.args[-1] == 7
+
+
+@pytest.mark.parametrize("recurrent_type,arch,expected_tiles", [
+    ("gdn", 80, {(64, 64, 4)}),
+    ("gdn", 120, {(64, 64, 4), (64, 64, 2)}),
+    ("mamba2", 80, {(64, 32, 2), (32, 64, 2), (64, 64, 4)}),
+    ("mamba2", 120, {(64, 64, 2), (64, 64, 8), (64, 64, 4)}),
+])
+def test_construction_warmup_caches_runtime_modules(monkeypatch, recurrent_type, arch, expected_tiles):
+    from logssms.kernel.linear_attention import logstate
+
+    pool = SimpleNamespace(
+        page_size=16, device=torch.device("cuda:0"), recurrent_type=recurrent_type,
+        layout=SimpleNamespace(
+            num_linear_layers=2, num_key_heads=1, num_value_heads=16, head_k_dim=256,
+            head_v_dim=128, granularity=16, log_decay_bytes=2048,
+        ),
+        dtype=torch.bfloat16, state_dtype=torch.bfloat16, head_payload_bytes=65536,
+        allocator=SimpleNamespace(decay_full_frames=1, slot=lambda _: SimpleNamespace(kind="work")),
+        storage=None, payload_frame_table=None, decay_frame_table=None,
+    )
+    compile_module = Mock(return_value=SimpleNamespace(restore=object(), copy=object()))
+    launch = Mock()
+    monkeypatch.setattr(tuning, "_cuda_arch", lambda _: arch)
+    monkeypatch.setattr(logstate, "load_jit", compile_module)
+    monkeypatch.setattr(logstate, "call_cuda_ffi", launch)
+    monkeypatch.setattr(logstate, "make_device_vectors", lambda vectors, device: vectors)
+    logstate._load_construction_module.cache_clear()
+    try:
+        logstate.warmup_construction(pool)
+        assert compile_module.call_count == len(expected_tiles)
+        assert {tuple(map(int, call.args[-3:])) for call in compile_module.call_args_list} == expected_tiles
+        assert all(
+            call.args[:6] == ("logstate_construction", "16", "256", "128", "16", "true")
+            for call in compile_module.call_args_list
+        )
+        launch.assert_not_called()
+
+        logstate.restore_log_state_chains(pool, [(None, [(5, 0, 16)], 7)])
+        logstate.restore_log_state_chains(pool, [(None, [(5, 0, 16), (6, 0, 16)], 7)])
+        logstate.copy_states(pool, [7], [9])
+        assert launch.call_count == 3
+        assert compile_module.call_count == len(expected_tiles)
+    finally:
+        logstate._load_construction_module.cache_clear()
 
 
 def test_conv_decode_cpu_interpreter():

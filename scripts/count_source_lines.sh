@@ -11,7 +11,6 @@ if [[ "$#" -gt 1 ]]; then
     exit 2
 fi
 
-# 不传参数时，使用运行脚本时所在的目录。
 target_dir="${1:-$(pwd)}"
 
 if [[ ! -d "$target_dir" ]]; then
@@ -19,7 +18,6 @@ if [[ ! -d "$target_dir" ]]; then
     exit 1
 fi
 
-# 输出：文件数、空行数、注释行数、代码行数。
 count_language() {
     local comment_style="$1"
     shift

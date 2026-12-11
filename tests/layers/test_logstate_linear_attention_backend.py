@@ -185,11 +185,12 @@ def test_logstate_prefill_metadata_profile(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_logstate_unmapped_cached_prefix_reads_work_conv(phase: str) -> None:
+@pytest.mark.parametrize("previous_log", [-1, 0])
+def test_logstate_cached_prefix_reads_work_conv(phase: str, previous_log: int) -> None:
     clear_global_ctx()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ctx = _make_context(device)
-    ctx.state_table[0, :16].fill_(-1)
+    ctx.state_table[0, :16].fill_(previous_log)
     backend = GatedDeltaLogStateBackend()
     req = _make_request(cached_len=16, device_len=17)
     batch = Batch(reqs=[req], phase=phase)

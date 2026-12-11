@@ -13,7 +13,7 @@ from experiment.agentic.cctraces import client as cctraces_client
 from experiment.agentic.freeinference import client as freeinference_client
 from experiment.utils import agentic_client
 from experiment.utils.agentic_client import BlockTokenMapper, run_point
-from experiment.utils.metrics import _agentic_goodput, _agentic_hit_curve
+from experiment.utils.metrics import _agentic_hit_curve
 from experiment.utils.serving_client import TokenStream
 
 
@@ -27,17 +27,6 @@ def test_agentic_hit_curve_uses_submission_order_and_request_weights():
     records[-1].update(expected_reusable_len=8, cached_tokens=16)
 
     assert _agentic_hit_curve(records[::-1]) == pytest.approx([62 / 63, 63 / 64])
-
-
-def test_agentic_goodput_uses_generated_token_latency_and_full_run_duration():
-    records = [{"tics": ticks} for ticks in (
-        [0, .125, .15625, 2, 3],  # Both SLOs pass even though stream teardown is slow.
-        [1, 1.125, 1.25, 2, 3],  # TTFT passes, TPOT fails.
-        [2, 2.125, 2.126, 3],    # A single token only has a TTFT constraint.
-        [3, 3.5, 3.55, 4],      # TTFT fails.
-    )]
-
-    assert _agentic_goodput(records, 4, 250, 40) == .5
 
 
 def _cc_request(t, hashes, out):
@@ -182,6 +171,46 @@ def test_cc_continuation_uses_actual_output_and_interior_branch(api, cc_trace, m
     assert stats["cache"]["continuations_with_hits"] == stats["exact_continuations"] == 2
     assert stats["cache"]["cached_generated_prefix_tokens"] == 7
     assert stats["cache"]["admitted_hit_fraction"] == 1
+
+
+def test_cc_overlapping_requests_inherit_the_same_completed_prefix(tmp_path, monkeypatch):
+    trace = _write_jsonl(tmp_path / "traces.jsonl", [
+        _cc_session("cc", [
+            _cc_request(0, [1, 2], 20),
+            _cc_request(1, [1, 2, 3], 3),
+            _cc_request(1.25, [1, 2, 3], 2),
+        ]),
+    ])
+    requests = load_replay_history(trace, session_limit=1, max_context=512).requests
+    root, first, second = requests
+    assert first["parent"] == second["parent"] == root["uid"]
+
+    async def replay():
+        both_started = asyncio.Event()
+        started = set()
+
+        async def delay(uid):
+            if uid == root["uid"]:
+                return
+            started.add(uid)
+            if len(started) == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=1)
+
+        calls = _recording_stream(monkeypatch, delay=delay)
+        stats, history = await run_point(
+            "mock", "mock", requests, api="logssms", mapper=BlockTokenMapper(1000),
+            concurrency=1, output_cap=7,
+        )
+        return calls, stats, history
+
+    calls, stats, history = asyncio.run(replay())
+    first_prompt = calls[first["uid"]][0]
+    completed_prefix = calls[root["uid"]][2]
+    assert first_prompt == calls[second["uid"]][0]
+    assert first_prompt[:len(completed_prefix)] == completed_prefix
+    assert [record["expected_reusable_len"] for record in history] == [0, 135, 135]
+    assert stats["peak_inflight_per_session"] == 2
 
 
 def test_freeinference_trace_overlap_fanout_and_live_generated_prefix(free_trace, monkeypatch):

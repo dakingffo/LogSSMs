@@ -249,6 +249,9 @@ class BaseCacheManager(ABC):
     def prepare_batch(self, batch: Batch) -> None:
         return None
 
+    def submit_prefill_chunks(self, chunks: list[Request], done: torch.cuda.Event) -> None:
+        pass
+
     def after_forward(self, batch: Batch) -> None:
         return None
 

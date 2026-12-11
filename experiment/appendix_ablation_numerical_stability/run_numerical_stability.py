@@ -7,6 +7,7 @@ from __future__ import annotations
 import glob
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -32,8 +33,8 @@ from logssms.layers.mamba2 import Mamba2Config
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = Path(__file__).resolve().parent / "results"
 
-QWEN_PATH = Path("/home/daking/models/huggingface/Qwen3.5-2B")
-FALCON_PATH = Path("/home/daking/models/huggingface/Falcon-H1-1.5B-Instruct")
+QWEN_PATH = Path(os.environ.get("QWEN_MODEL_PATH", Path.home() / "models/huggingface/Qwen3.5-2B"))
+FALCON_PATH = Path(os.environ.get("FALCON_MODEL_PATH", Path.home() / "models/huggingface/Falcon-H1-1.5B-Instruct"))
 
 LENGTHS = (64, 512, 2048, 8192)
 CONT_LEN = 64

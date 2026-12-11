@@ -70,7 +70,7 @@ case "$cmd" in
             --model-path "$model" --tensor-parallel-size "$tp_size" \
             --cache-type logstate --granularity 16 --state-cache-dtype auto \
             --max-seq-len-override "$max_seq_len" --max-running-requests "$max_running_req" \
-            --cuda-graph-max-bs "$max_running_req" --max-prefill-tokens 8192 \
+            --prefill-graph-mode hybrid --cuda-graph-max-bs "$max_running_req" --max-prefill-tokens 8192 \
             --memory-ratio 0.9 --scheduling-policy mixed --mixed-prefill-tokens 128 \
             --profile-flush-interval 0 --port "$port" >"$out/server.log" 2>&1 &
         server_pid=$!

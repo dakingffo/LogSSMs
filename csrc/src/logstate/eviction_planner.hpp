@@ -7,6 +7,7 @@
 #include <limits>
 #include <optional>
 #include <queue>
+#include <span>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,6 +35,32 @@ struct LiveGranule {
   int32_t state_slot = -1, checkpoint_begin = -1;
 };
 
+struct ActiveCompactionAction {
+  int32_t table_idx = -1;
+  std::vector<int32_t> indices;
+  int32_t begin = 0, boundary = 0, end = 0, base_slot = -1;
+  std::vector<std::tuple<int32_t, int32_t, int32_t>> logs;
+  std::vector<int32_t> tree_sources;
+  std::vector<std::pair<int32_t, int32_t>> decay_counts;
+  int32_t base_frames = 0, replay = 0, frames = 0;
+  double cost = 0.0;
+  double score() const { return cost / static_cast<double>(frames); }
+};
+
+struct PrefillCompactionCandidates {
+  std::vector<ActiveCompactionAction> actions;
+  int64_t tree_revision = -1;
+  int32_t eligible_granules = -1;
+  int32_t confirmed_prefix_len = -1;
+  size_t protected_count = 0;
+};
+
+struct PrefillMatchTrace {
+  RadixTrace trace;
+  int64_t topology_revision = -1;
+  int32_t input_len = 0;
+};
+
 struct ActiveRequestState {
   bool active = false;
   int32_t table_idx = -1;
@@ -47,24 +74,18 @@ struct ActiveRequestState {
   int32_t compacted_end = 0;
   int32_t live_granule_cursor = 0;
   bool is_decode_active = false;
-  int32_t confirmed_decode_prefix_len = 0;
+  int32_t confirmed_prefix_len = 0;
+  int32_t prefill_prompt_end = 0;
+
   std::vector<LiveGranule> live_granules;
   std::vector<int32_t> protected_endpoints;
   std::vector<int32_t> input_ids_prefix;
   int64_t cached_recovery_rev = -1;
   StateRecovery cached_recovery;
-};
+  PrefillMatchTrace prefill_match;
+  PrefillCompactionCandidates prefill_candidates;
 
-struct ActiveCompactionAction {
-  int32_t table_idx = -1;
-  std::vector<int32_t> indices;
-  int32_t begin = 0, boundary = 0, end = 0, base_slot = -1;
-  std::vector<std::tuple<int32_t, int32_t, int32_t>> logs;
-  std::vector<int32_t> tree_sources;
-  std::vector<std::pair<int32_t, int32_t>> decay_counts;
-  int32_t base_frames = 0, replay = 0, frames = 0;
-  double cost = 0.0;
-  double score() const { return cost / static_cast<double>(frames); }
+  bool can_compact() const { return active && (is_decode_active || prefill_prompt_end > 0); }
 };
 
 struct EvictionPlanResult {
@@ -87,154 +108,39 @@ class EvictionPlannerCore {
       : tree(tree_), alloc(alloc_), reuse(reuse_) {}
 
   std::vector<ActiveCompactionAction> compute_active_candidates(
-      std::vector<ActiveRequestState>& req_states,
-      const std::vector<int32_t>& decode_table_idxs,
-      const std::unordered_map<int64_t, std::vector<int32_t>>& req_protected_prefixes,
-      bool score_candidates) {
+      std::vector<ActiveRequestState>& req_states, const std::vector<int32_t>& active_rows,
+      const std::unordered_map<int64_t, std::vector<int32_t>>& req_protected_prefixes) {
     std::vector<ActiveCompactionAction> out;
-    const int32_t g = tree.granularity;
-    const int32_t mat_count = alloc.materialize_log_count;
-    const int32_t ckpt_frames = alloc.payload_frames + alloc.conv_frames;
-
-    for (int32_t row : decode_table_idxs) {
+    for (int32_t row : active_rows) {
       if (row < 0 || row >= static_cast<int32_t>(req_states.size())) continue;
       auto& st = req_states[row];
-      if (!st.active || !st.is_decode_active) continue;
-      const int32_t completed = st.confirmed_decode_prefix_len;
-      const auto& granules = st.live_granules;
-      auto it = std::upper_bound(
-          granules.begin(), granules.end(), completed,
-          [](int32_t val, const LiveGranule& lg) { return val < lg.end; });
-      const int32_t eligible = static_cast<int32_t>(it - granules.begin());
-      if (eligible <= 0 || (st.compacted_end == 0 && eligible < mat_count)) continue;
-
-      std::vector<int32_t> prot = st.protected_endpoints;
-      auto pit = req_protected_prefixes.find(st.req_uid);
-      if (pit != req_protected_prefixes.end()) {
-        prot.insert(prot.end(), pit->second.begin(), pit->second.end());
+      const int32_t eligible = eligible_granules_(st);
+      if (eligible == 0) continue;
+      const auto protections = extra_protections_(req_protected_prefixes, st.req_uid);
+      const size_t begin = out.size();
+      if (st.prefill_prompt_end > 0) {
+        const auto& candidates = prefill_candidates_(st, eligible, protections);
+        out.insert(out.end(), candidates.begin(), candidates.end());
+      } else {
+        build_active_candidates_(st, eligible, protections, out);
       }
-      if (st.handle_node_id > 0 && st.handle_node_id < tree.num_nodes_capacity()) {
-        const auto& hn = tree.node(st.handle_node_id);
-        if (hn.alive && (hn.depth > st.handle_cached_len || !hn.is_leaf()) &&
-            !st.input_ids_prefix.empty()) {
-          int32_t trace_len = std::min<int32_t>(
-              static_cast<int32_t>(st.input_ids_prefix.size()), (completed / g) * g);
-          auto tr = tree.trace(st.input_ids_prefix.data(), trace_len);
-          for (int32_t cur = tr.node_id; cur > 0; cur = tree.node(cur).parent) {
-            if (tree.node(cur).is_protected) prot.push_back(tree.node(cur).depth);
+      if (out.size() == begin) continue;
+      const int32_t endpoint = st.prefill_prompt_end > 0 ? st.prefill_prompt_end : st.confirmed_prefix_len;
+      const auto& density = reuse.active_density(st.analysis_owner, endpoint);
+      const int32_t g = tree.granularity;
+      for (size_t i = begin; i < out.size(); ++i) {
+        auto& act = out[i];
+        act.frames = active_frames_(act);
+        if (act.replay > 0) {
+          NeumaierSum inc;
+          for (int32_t x = act.begin + g; x < act.end; x += g) {
+            inc.add(static_cast<double>(x - act.begin) *
+                    density.mass(static_cast<double>(x), static_cast<double>(x + g)));
           }
-        }
-      }
-      std::sort(prot.begin(), prot.end());
-      prot.erase(std::unique(prot.begin(), prot.end()), prot.end());
-      auto is_prot = [&](int32_t p) { return std::binary_search(prot.begin(), prot.end(), p); };
-      auto has_prot_inside = [&](int32_t b, int32_t e) {
-        auto lb = std::upper_bound(prot.begin(), prot.end(), b);
-        return lb != prot.end() && *lb < e;
-      };
-
-      if (st.cached_recovery_rev != tree.revision) {
-        st.cached_recovery = tree.recovery_at(st.handle_node_id, st.handle_cached_len);
-        st.cached_recovery_rev = tree.revision;
-      }
-      const auto& rec = st.cached_recovery;
-      int32_t base = rec.base_checkpoint_slot;
-      std::vector<int32_t> tree_sources;
-      if (base >= 0) tree_sources.push_back(base);
-      std::vector<std::tuple<int32_t, int32_t, int32_t>> logs;
-      logs.reserve(rec.logs.size() + mat_count);
-      for (const auto& le : rec.logs) {
-        tree_sources.push_back(le.slot);
-        logs.emplace_back(le.slot, 0, le.end - le.begin);
-      }
-      int32_t cursor = rec.position, prev_ckpt = -1;
-      std::vector<int32_t> group;
-      bool mat_found = false;
-
-      const size_t start_idx = out.size();
-      for (int32_t idx = 0; idx < eligible; ++idx) {
-        const auto& entry = granules[idx];
-        if (entry.state_slot < 0) continue;
-        if (entry.checkpoint_begin >= 0) {
-          if (alloc.slot(entry.state_slot).kind == SlotKind::kCheckpoint) {
-            base = entry.state_slot;
-            cursor = entry.end;
-            tree_sources.clear();
-            logs.clear();
-          }
-          group.clear();
-          if (prev_ckpt >= 0) {
-            const auto& left = granules[prev_ckpt];
-            if (left.end == entry.checkpoint_begin && !is_prot(left.end)) {
-              ActiveCompactionAction act;
-              act.table_idx = row;
-              act.indices = {prev_ckpt, idx};
-              act.begin = left.checkpoint_begin;
-              act.boundary = left.end;
-              act.end = entry.end;
-              act.base_frames = act.frames = ckpt_frames;
-              out.push_back(std::move(act));
-            }
-          }
-          prev_ckpt = idx;
-          continue;
-        }
-        if (mat_found || entry.begin != cursor) continue;
-        cursor = entry.end;
-        logs.emplace_back(entry.state_slot, 0, entry.end - entry.begin);
-        if (is_prot(entry.begin)) group.clear();
-        if (entry.end - entry.begin != g || has_prot_inside(entry.begin, entry.end)) {
-          group.clear();
-          continue;
-        }
-        group.push_back(idx);
-        if (static_cast<int32_t>(group.size()) != mat_count) continue;
-
-        std::vector<int32_t> slot_ids;
-        slot_ids.reserve(group.size());
-        for (int32_t gi : group) slot_ids.push_back(granules[gi].state_slot);
-
-        ActiveCompactionAction act;
-        act.table_idx = row;
-        act.indices = group;
-        act.begin = granules[group[0]].begin;
-        act.boundary = granules[group[0]].end;
-        act.end = entry.end;
-        act.base_slot = base;
-        act.logs = logs;
-        act.tree_sources = tree_sources;
-        act.base_frames = alloc.checkpoint_frame_capacity(slot_ids) - alloc.payload_frames;
-        for (int32_t sid : slot_ids) {
-          int32_t df = alloc.slot(sid).decay.frame;
-          if (df < 0) continue;
-          add_pair_count_(act.decay_counts, df);
-        }
-        act.frames = act.base_frames;
-        for (const auto& [df, cnt] : act.decay_counts) {
-          if (cnt == alloc.decay_count(df)) ++act.frames;
-        }
-        for (const auto& [_, lb, le] : act.logs) act.replay += (le - lb);
-        out.push_back(std::move(act));
-
-        if (st.compacted_end == 0) break;
-        mat_found = true;
-      }
-
-      if (score_candidates && out.size() > start_idx) {
-        const auto& density = reuse.active_density(st.analysis_owner, completed);
-        for (size_t k = start_idx; k < out.size(); ++k) {
-          auto& act = out[k];
-          if (act.replay > 0) {
-            NeumaierSum inc;
-            for (int32_t x = act.begin + g; x < act.end; x += g) {
-              inc.add(static_cast<double>(x - act.begin) *
-                      density.mass(static_cast<double>(x), static_cast<double>(x + g)));
-            }
-            act.cost = static_cast<double>(act.replay) * 1e-12 + inc.total();
-          } else {
-            act.cost = static_cast<double>(act.boundary - act.begin) *
-                       density.mass(static_cast<double>(act.boundary), static_cast<double>(act.end));
-          }
+          act.cost = static_cast<double>(act.replay) * 1e-12 + inc.total();
+        } else {
+          act.cost = static_cast<double>(act.boundary - act.begin) *
+                     density.mass(static_cast<double>(act.boundary), static_cast<double>(act.end));
         }
       }
     }
@@ -242,26 +148,28 @@ class EvictionPlannerCore {
   }
 
   int32_t active_reclaimable_frames(
-      std::vector<ActiveRequestState>& req_states,
-      const std::vector<int32_t>& decode_table_idxs,
+      std::vector<ActiveRequestState>& req_states, const std::vector<int32_t>& active_rows,
       const std::unordered_map<int64_t, std::vector<int32_t>>& req_protected_prefixes) {
-    auto cands = compute_active_candidates(req_states, decode_table_idxs, req_protected_prefixes, false);
     int32_t frames = 0;
     std::unordered_map<int32_t, std::unordered_set<int32_t>> used;
-    for (const auto& act : cands) {
-      bool blocked = false;
-      for (int32_t ts : act.tree_sources) {
-        if (tree.is_evictable_slot(ts)) { blocked = true; break; }
+    std::vector<ActiveCompactionAction> scratch;
+    for (int32_t row : active_rows) {
+      if (row < 0 || row >= static_cast<int32_t>(req_states.size())) continue;
+      auto& st = req_states[row];
+      const int32_t eligible = eligible_granules_(st);
+      if (eligible == 0) continue;
+      const auto protections = extra_protections_(req_protected_prefixes, st.req_uid);
+      if (st.prefill_prompt_end == 0) {
+        scratch.clear();
+        build_active_candidates_(st, eligible, protections, scratch);
       }
-      if (blocked) continue;
-      auto& u = used[act.table_idx];
-      bool disjoint = true;
-      for (int32_t idx : act.indices) {
-        if (u.contains(idx)) { disjoint = false; break; }
-      }
-      if (disjoint) {
-        frames += act.frames;
-        for (int32_t idx : act.indices) u.insert(idx);
+      const auto& candidates = st.prefill_prompt_end > 0 ? prefill_candidates_(st, eligible, protections) : scratch;
+      for (const auto& act : candidates) {
+        if (std::ranges::any_of(act.tree_sources, [&](int32_t slot) { return tree.is_evictable_slot(slot); })) continue;
+        auto& indices = used[act.table_idx];
+        if (std::ranges::any_of(act.indices, [&](int32_t idx) { return indices.contains(idx); })) continue;
+        frames += active_frames_(act);
+        indices.insert(act.indices.begin(), act.indices.end());
       }
     }
     return frames;
@@ -513,6 +421,168 @@ class EvictionPlannerCore {
   }
 
  private:
+  static int32_t eligible_granules_(const ActiveRequestState& st) {
+    if (!st.can_compact()) return 0;
+    const auto& granules = st.live_granules;
+    auto it = std::upper_bound(granules.begin(), granules.end(), st.confirmed_prefix_len,
+                               [](int32_t val, const LiveGranule& lg) { return val < lg.end; });
+    return static_cast<int32_t>(it - granules.begin());
+  }
+
+  static std::span<const int32_t> extra_protections_(
+      const std::unordered_map<int64_t, std::vector<int32_t>>& protections, int64_t uid) {
+    auto it = protections.find(uid);
+    if (it == protections.end()) return {};
+    return it->second;
+  }
+
+  int32_t active_frames_(const ActiveCompactionAction& act) const {
+    int32_t frames = act.base_frames;
+    for (const auto& [df, cnt] : act.decay_counts) {
+      if (cnt == alloc.decay_count(df)) ++frames;
+    }
+    return frames;
+  }
+
+  const std::vector<ActiveCompactionAction>& prefill_candidates_(ActiveRequestState& st, int32_t eligible,
+                                                                std::span<const int32_t> protections) {
+    auto& cache = st.prefill_candidates;
+    if (cache.tree_revision != tree.revision || cache.eligible_granules != eligible ||
+        cache.confirmed_prefix_len != st.confirmed_prefix_len || cache.protected_count != protections.size()) {
+      cache.actions.clear();
+      build_active_candidates_(st, eligible, protections, cache.actions);
+      cache.tree_revision = tree.revision;
+      cache.eligible_granules = eligible;
+      cache.confirmed_prefix_len = st.confirmed_prefix_len;
+      cache.protected_count = protections.size();
+    }
+    return cache.actions;
+  }
+
+  void build_active_candidates_(ActiveRequestState& st, int32_t eligible,
+                                std::span<const int32_t> extra_protections,
+                                std::vector<ActiveCompactionAction>& out) {
+    const int32_t g = tree.granularity;
+    const int32_t mat_count = alloc.materialize_log_count;
+    const int32_t ckpt_frames = alloc.payload_frames + alloc.conv_frames;
+    if (st.compacted_end == 0 && eligible < mat_count) return;
+    const auto& granules = st.live_granules;
+    const int32_t row = st.table_idx;
+
+    std::vector<int32_t> prot = st.protected_endpoints;
+    prot.insert(prot.end(), extra_protections.begin(), extra_protections.end());
+    if (!st.input_ids_prefix.empty() && st.handle_node_id < tree.num_nodes_capacity()) {
+      const auto& hn = tree.node(st.handle_node_id);
+      if (st.prefill_prompt_end > 0 || (st.handle_node_id > 0 && hn.alive &&
+          (hn.depth > st.handle_cached_len || !hn.is_leaf()))) {
+        int32_t trace_len = std::min<int32_t>(
+            static_cast<int32_t>(st.input_ids_prefix.size()), (st.confirmed_prefix_len / g) * g);
+        const auto& prefill = st.prefill_match;
+        RadixTrace tr;
+        if (st.prefill_prompt_end > 0 && prefill.topology_revision == tree.topology_revision &&
+            trace_len <= prefill.input_len) {
+          tr = tree.trace_prefix(prefill.trace, std::min(trace_len, prefill.trace.matched_len));
+        } else {
+          tr = tree.trace(st.input_ids_prefix.data(), trace_len);
+          if (st.prefill_prompt_end > 0) st.prefill_match = {tr, tree.topology_revision, trace_len};
+        }
+        for (int32_t cur = tr.node_id; cur > 0; cur = tree.node(cur).parent) {
+          if (tree.node(cur).is_protected) prot.push_back(tree.node(cur).depth);
+        }
+      }
+    }
+    std::sort(prot.begin(), prot.end());
+    prot.erase(std::unique(prot.begin(), prot.end()), prot.end());
+    auto is_prot = [&](int32_t p) { return std::binary_search(prot.begin(), prot.end(), p); };
+    auto has_prot_inside = [&](int32_t b, int32_t e) {
+      auto lb = std::upper_bound(prot.begin(), prot.end(), b);
+      return lb != prot.end() && *lb < e;
+    };
+
+    if (st.cached_recovery_rev != tree.revision) {
+      st.cached_recovery = tree.recovery_at(st.handle_node_id, st.handle_cached_len);
+      st.cached_recovery_rev = tree.revision;
+    }
+    const auto& rec = st.cached_recovery;
+    int32_t base = rec.base_checkpoint_slot;
+    std::vector<int32_t> tree_sources;
+    if (base >= 0) tree_sources.push_back(base);
+    std::vector<std::tuple<int32_t, int32_t, int32_t>> logs;
+    logs.reserve(rec.logs.size() + mat_count);
+    for (const auto& le : rec.logs) {
+      tree_sources.push_back(le.slot);
+      logs.emplace_back(le.slot, 0, le.end - le.begin);
+    }
+    int32_t cursor = rec.position, prev_ckpt = -1;
+    std::vector<int32_t> group;
+    bool mat_found = false;
+
+    for (int32_t idx = 0; idx < eligible; ++idx) {
+      const auto& entry = granules[idx];
+      if (entry.state_slot < 0) continue;
+      if (entry.checkpoint_begin >= 0) {
+        if (alloc.slot(entry.state_slot).kind == SlotKind::kCheckpoint) {
+          base = entry.state_slot;
+          cursor = entry.end;
+          tree_sources.clear();
+          logs.clear();
+        }
+        group.clear();
+        if (prev_ckpt >= 0) {
+          const auto& left = granules[prev_ckpt];
+          if (left.end == entry.checkpoint_begin && !is_prot(left.end)) {
+            ActiveCompactionAction act;
+            act.table_idx = row;
+            act.indices = {prev_ckpt, idx};
+            act.begin = left.checkpoint_begin;
+            act.boundary = left.end;
+            act.end = entry.end;
+            act.base_frames = ckpt_frames;
+            out.push_back(std::move(act));
+          }
+        }
+        prev_ckpt = idx;
+        continue;
+      }
+      if (mat_found || entry.begin != cursor) continue;
+      cursor = entry.end;
+      logs.emplace_back(entry.state_slot, 0, entry.end - entry.begin);
+      if (is_prot(entry.begin)) group.clear();
+      if (entry.end - entry.begin != g || has_prot_inside(entry.begin, entry.end)) {
+        group.clear();
+        continue;
+      }
+      group.push_back(idx);
+      if (static_cast<int32_t>(group.size()) != mat_count) continue;
+
+      std::vector<int32_t> slot_ids;
+      slot_ids.reserve(group.size());
+      for (int32_t gi : group) slot_ids.push_back(granules[gi].state_slot);
+
+      ActiveCompactionAction act;
+      act.table_idx = row;
+      act.indices = group;
+      act.begin = granules[group[0]].begin;
+      act.boundary = granules[group[0]].end;
+      act.end = entry.end;
+      act.base_slot = base;
+      act.logs = logs;
+      act.tree_sources = tree_sources;
+      act.base_frames = alloc.checkpoint_frame_capacity(slot_ids) - alloc.payload_frames;
+      for (int32_t sid : slot_ids) {
+        int32_t df = alloc.slot(sid).decay.frame;
+        if (df < 0) continue;
+        add_pair_count_(act.decay_counts, df);
+      }
+      for (const auto& [_, lb, le] : act.logs) act.replay += (le - lb);
+      out.push_back(std::move(act));
+
+      if (st.compacted_end == 0) break;
+      mat_found = true;
+    }
+
+  }
+
   struct Cand {
     double phase, score;
     int64_t timestamp;

@@ -181,6 +181,7 @@ class OnlineAnalysisScheduler {
 
   int32_t dummy_kv_frame = -1, dummy_log_slot = -1, dummy_work_slot = -1;
   std::vector<int32_t> pressure_work_slots;
+  int64_t chunk_materializations = 0, chunk_merges = 0;
   int64_t stat_eviction_rounds = 0, stat_pressure_dropped_checkpoints = 0;
   int64_t stat_pressure_pruned_checkpoints = 0, stat_evicted_kv_tokens = 0, stat_released_slots_eviction = 0;
 
@@ -220,17 +221,34 @@ class OnlineAnalysisScheduler {
     return std::min(prompt_frames + alloc->required_frames(dp, dp, 0, 0), std::max(tr_peak, steady));
   }
 
-  int32_t reservation_size(int32_t token_len, int32_t handle_cached_len, int32_t row, int32_t end_at) const {
-    const bool is_new = (row < 0);
-    int32_t begin = is_new ? handle_cached_len
-                           : (req_states[row].live_granules.empty()
-                                  ? std::max<int32_t>(0, req_states[row].request_end - token_len)
-                                  : req_states[row].live_granules.back().end);
-    int32_t end = is_new ? (begin + token_len) : req_states[row].request_end;
-    if (end_at >= 0) end = std::min(end, end_at);
-    if (begin >= end) return 0;
-    int32_t kv = div_ceil(end, tree.page_size) - (begin / tree.page_size);
-    return alloc->required_frames(kv, kv, is_new ? 1 : 0, 0);
+  int32_t prefill_reservation(int32_t begin, int32_t prompt_end, int32_t end,
+                              int32_t chunk_limit, bool is_new, int32_t protected_count) const {
+    const int32_t ps = tree.page_size;
+    const int32_t pages = std::max(0, div_ceil(prompt_end, ps) - begin / ps);
+    const int32_t expanded = alloc->required_frames(pages, pages, is_new, 0);
+    const int32_t full_peak = prefill_peak(begin, prompt_end, end, expanded, is_new);
+    if (prompt_end - begin <= chunk_limit) return full_peak;
+
+    // Each protected boundary can leave one anchor and one incomplete materialization group.
+    const int32_t segments = 1 + protected_count;
+    const int32_t chunk_pages = div_ceil(chunk_limit + begin % ps, ps);
+    const int32_t live_logs = chunk_pages + segments * (alloc->materialize_log_count - 1);
+    // Reserve a group across the final prefill/decode transition as well.
+    const int32_t decode_pages = div_ceil(end, ps) - div_ceil(prompt_end, ps);
+    const int32_t transition_logs = std::min(decode_pages, alloc->materialize_log_count + 1);
+    const int32_t peak = alloc->required_frames(pages + decode_pages, live_logs + transition_logs,
+                                                 segments + is_new, 0);
+    return std::min(full_peak, peak);
+  }
+
+  int32_t protected_count(const ActiveRequestState& st, int32_t begin, int32_t end) const {
+    std::unordered_set<int32_t> boundaries;
+    auto collect = [&](const auto& positions) {
+      for (int32_t pos : positions) if (begin < pos && pos < end) boundaries.insert(pos);
+    };
+    collect(st.protected_endpoints);
+    if (auto it = protected_prefixes.find(st.req_uid); it != protected_prefixes.end()) collect(it->second);
+    return static_cast<int32_t>(boundaries.size());
   }
 
   int32_t admission_capacity() const { return alloc->projected_free_capacity().first + tree.evictable_kv_frames() * alloc->kv_frames_per_page; }
@@ -439,6 +457,18 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
     out.Set("conv_granule", static_cast<Int>(rec.conv_granule));
     out.Set("recovery_slots", to_i32_tensor(rec_slots));
     out.Set("kv_indices", kv_t);
+    if (tr.matched_len > rec.position) {
+      std::vector<int32_t> boundaries;
+      for (int32_t id = tr.node_id; id > 0; id = core->tree.node(id).parent) {
+        const auto& n = core->tree.node(id);
+        if (n.depth <= rec.position) break;
+        if (n.is_protected && n.depth <= tr.matched_len) boundaries.push_back(n.depth);
+      }
+      if ((!tr.is_exact || !core->tree.node(tnode).is_leaf()) &&
+          (boundaries.empty() || boundaries.front() != tr.matched_len))
+        boundaries.insert(boundaries.begin(), tr.matched_len);
+      if (!boundaries.empty()) out.Set("protected_endpoints", to_list(boundaries));
+    }
     out.Set("source_owner", static_cast<Int>(rec_node > 0 ? core->tree.node(rec_node).analysis_owner : -1));
     return out;
   });
@@ -452,8 +482,9 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         for (int32_t s : rslots) if (!core->tree.has_slot(s)) { out.Set("admitted", false); return out; }
         auto dec_rows = from_list(dec_rows_l), dec_conf = from_list(dec_conf_l);
         for (size_t i = 0; i < dec_rows.size(); ++i) {
-          if (dec_rows[i] >= 0 && dec_rows[i] < static_cast<int32_t>(core->req_states.size()))
-            core->req_states[dec_rows[i]].confirmed_decode_prefix_len = dec_conf[i];
+          if (dec_rows[i] >= 0 && dec_rows[i] < static_cast<int32_t>(core->req_states.size()) &&
+              core->req_states[dec_rows[i]].prefill_prompt_end == 0)
+            core->req_states[dec_rows[i]].confirmed_prefix_len = dec_conf[i];
         }
         if (!has_adm) {
           int32_t avail = core->admission_capacity();
@@ -470,9 +501,14 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         core->tree.pin_recovery(rslots, false);
         if (clen > 0) core->tree.lock(fn, false, static_cast<int32_t>(clen));
         int32_t avail = core->admission_capacity();
-        bool ok = (total_len <= avail) ||
-                  (has_adm && !dec_rows.empty() &&
-                   total_len <= avail + core->planner.active_reclaimable_frames(core->req_states, dec_rows, core->protected_prefixes));
+        bool ok = total_len <= avail;
+        if (!ok && has_adm) {
+          for (const auto& st : core->req_states)
+            if (st.active && st.prefill_prompt_end > 0) dec_rows.push_back(st.table_idx);
+          std::sort(dec_rows.begin(), dec_rows.end());
+          dec_rows.erase(std::unique(dec_rows.begin(), dec_rows.end()), dec_rows.end());
+          ok = total_len <= avail + core->planner.active_reclaimable_frames(core->req_states, dec_rows, core->protected_prefixes);
+        }
         if (!ok) {
           if (clen > 0) core->tree.lock(fn, true, static_cast<int32_t>(clen));
           core->tree.pin_recovery(rslots, true);
@@ -501,7 +537,7 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
       });
 
   reg(r, "begin_prefill_admission",
-      [core](const List& dr, const List& dcan, const List& ir, const List& ipe, const List& iml, const List& irem) -> Int {
+      [core](const List& dr, const List& dcan, const List& ir, const List& ipe, const List& iml, Int chunk_limit) -> Int {
         int32_t res = 0;
         for (size_t i = 0; i < dr.size(); ++i) {
           if (!dcan[i]) continue;
@@ -521,22 +557,20 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
           const auto& st = core->req_states[row];
           int32_t b = st.live_granules.empty() ? st.handle_cached_len : st.live_granules.back().end;
           int32_t pe = static_cast<int32_t>(ipe[i]);
-          int32_t prompt = core->reservation_size(static_cast<int32_t>(irem[i]), 0, row, pe);
-          res += core->prefill_peak(b, pe, static_cast<int32_t>(iml[i]), prompt, false);
+          res += core->prefill_reservation(b, pe, static_cast<int32_t>(iml[i]), chunk_limit, false, core->protected_count(st, b, pe));
         }
         return res;
       });
 
-  reg(r, "request_prefill_peak", [core](Int prev_row, Int hclen, Int ilen, Int olen) -> Int {
+  reg(r, "request_prefill_peak", [core](Int prev_row, Int hclen, Int ilen, Int olen, Int chunk_limit, Int protected_count) -> Int {
     const bool is_new = (prev_row < 0);
     int32_t b = is_new ? static_cast<int32_t>(hclen)
                        : (core->req_states[static_cast<int32_t>(prev_row)].live_granules.empty()
                               ? core->req_states[static_cast<int32_t>(prev_row)].handle_cached_len
                               : core->req_states[static_cast<int32_t>(prev_row)].live_granules.back().end);
     int32_t end = static_cast<int32_t>(ilen + olen);
-    int32_t prompt = core->reservation_size(end - b, static_cast<int32_t>(hclen),
-                                            static_cast<int32_t>(prev_row), static_cast<int32_t>(ilen));
-    return core->prefill_peak(b, static_cast<int32_t>(ilen), end, prompt, is_new);
+    return core->prefill_reservation(b, ilen, end, chunk_limit, is_new,
+                                     is_new ? static_cast<int32_t>(protected_count) : core->protected_count(core->req_states[prev_row], b, ilen));
   });
 
   reg(r, "init_request",
@@ -558,6 +592,21 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
                               static_cast<int32_t>(tnode), static_cast<int32_t>(tlen),
                               static_cast<int32_t>(tilen), trev};
       });
+
+  reg(r, "submit_prefill_chunks", [core](const List& rows, const List& uids, const List& ends,
+                                         const List& prompt_ends, const tvm::ffi::Array<tvm::ffi::Tensor>& inputs) {
+    for (size_t i = 0; i < rows.size(); ++i) {
+      auto& st = core->req_states.at(rows[i]);
+      check(st.active && st.req_uid == uids[i] && !st.is_decode_active &&
+            ends[i] >= st.confirmed_prefix_len && ends[i] < prompt_ends[i], "Invalid prefill chunk");
+      std::vector<int32_t> scratch;
+      const int32_t* ids = cpu_i32(inputs[i], scratch);
+      check(inputs[i].size(0) == ends[i], "Prefill token history length mismatch");
+      st.input_ids_prefix.insert(st.input_ids_prefix.end(), ids + st.input_ids_prefix.size(), ids + ends[i]);
+      st.confirmed_prefix_len = ends[i];
+      st.prefill_prompt_end = prompt_ends[i];
+    }
+  });
 
   reg(r, "try_allocate_batch",
       [core](const List& rows, const List& dev_lens, const List& max_lens, const List& clens, Int pt_w_i) -> Result {
@@ -622,20 +671,21 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         auto dr = from_list(dr_l), dc = from_list(dc_l);
         std::vector<int32_t> active_rows;
         for (size_t i = 0; i < dr.size(); ++i) {
-          if (dr[i] >= 0 && dr[i] < static_cast<int32_t>(core->req_states.size()) && core->req_states[dr[i]].active) {
-            core->req_states[dr[i]].confirmed_decode_prefix_len = dc[i];
+          if (dr[i] >= 0 && dr[i] < static_cast<int32_t>(core->req_states.size()) &&
+              core->req_states[dr[i]].active && core->req_states[dr[i]].prefill_prompt_end == 0) {
+            core->req_states[dr[i]].confirmed_prefix_len = dc[i];
             if (dcan_l[i]) { core->req_states[dr[i]].is_decode_active = true; active_rows.push_back(dr[i]); }
           }
         }
         for (const auto& st : core->req_states) {
-          if (st.active && st.is_decode_active &&
+          if (st.can_compact() &&
               std::find(active_rows.begin(), active_rows.end(), st.table_idx) == active_rows.end())
             active_rows.push_back(st.table_idx);
         }
         std::sort(active_rows.begin(), active_rows.end());
         std::vector<ActiveCompactionAction> active_cands;
         if (!active_rows.empty())
-          active_cands = core->planner.compute_active_candidates(core->req_states, active_rows, core->protected_prefixes, true);
+          active_cands = core->planner.compute_active_candidates(core->req_states, active_rows, core->protected_prefixes);
         auto plan = core->planner.plan(static_cast<int32_t>(np), static_cast<int32_t>(ns), static_cast<int32_t>(nw), active_cands);
         Result out;
         out.Set("ok", plan.ok);
@@ -689,6 +739,11 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         out.Set("has_active", !plan.active_actions.empty());
         for (const auto& act : plan.active_actions) {
           auto& st = core->req_states[act.table_idx]; auto& lgs = st.live_granules;
+          if (st.prefill_prompt_end > 0) {
+            st.prefill_candidates.eligible_granules = -1;
+            if (act.logs.empty()) ++core->chunk_merges;
+            else ++core->chunk_materializations;
+          }
           std::vector<int32_t> sources, ls, ll;
           for (size_t i = 0; i + 1 < act.indices.size(); ++i) {
             sources.push_back(lgs[act.indices[i]].state_slot);
@@ -772,6 +827,10 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
             tr = {nid, ml, in_n, nid == 0 || in_n == core->tree.node(nid).length};
           } else {
             tr = core->tree.trace(p, usable);
+          }
+          if (row >= 0 && row < static_cast<int32_t>(core->req_states.size())) {
+            auto& st = core->req_states[row];
+            if (st.active && st.req_uid == uids[i]) st.prefill_match = {tr, core->tree.topology_revision, usable};
           }
           traces.push_back(tr);
           if (tr.matched_len > 0 && (!tr.is_exact || (tr.matched_len <= usable && !core->tree.node(tr.node_id).is_leaf())))
@@ -1025,6 +1084,9 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         if (!finished && adopted > 0 && cl == last_adopted_end) {
           cc_src = new_rec.conv_slot; cc_gran = new_rec.conv_granule; cc_dst = st.work_slot;
         }
+        st.prefill_prompt_end = 0;
+        st.prefill_match = {};
+        st.prefill_candidates = {};
         if (finished) {
           core->protected_prefixes.erase(uid); core->sampled_queries.erase(uid);
           for (const auto& lg : rem) { rel_kv.push_back(lg.kv_offset / pgs); if (lg.state_slot >= 0) rel_slots.push_back(lg.state_slot); }
@@ -1068,6 +1130,7 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
       }
     }
     st.live_granules = std::move(keep); st.live_granule_cursor = 0;
+    st.prefill_candidates.eligible_granules = -1;
     if (st.compacted_end > cl) {
       st.compacted_end = 0;
       for (const auto& lg : st.live_granules) if (lg.checkpoint_begin >= 0) st.compacted_end = std::max(st.compacted_end, lg.end);
@@ -1113,6 +1176,8 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
   reg(r, "eviction_stats", [core]() -> Result {
     Result out;
     out.Set("eviction_rounds", core->stat_eviction_rounds);
+    out.Set("prefill_chunk_materializations", core->chunk_materializations);
+    out.Set("prefill_chunk_merges", core->chunk_merges);
     out.Set("pressure_dropped_checkpoints", core->stat_pressure_dropped_checkpoints);
     out.Set("pressure_pruned_checkpoints", core->stat_pressure_pruned_checkpoints);
     out.Set("evicted_kv_tokens", core->stat_evicted_kv_tokens);

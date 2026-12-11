@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
@@ -14,15 +15,19 @@ from zoneinfo import ZoneInfo
 
 from datasets import load_replay_history
 from datasets.parser import replay_history_prefix
+from experiment.utils.metrics import _SUMMARY_ENGINE_STYLES
 from logssms.cache.config import LogStateCacheConfig
 
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+_, MARCONI_COLOR, MARCONI_HATCH = _SUMMARY_ENGINE_STYLES["marconi"]
+_, DEFAULT_COLOR, ONLINE_HATCH = _SUMMARY_ENGINE_STYLES["logssms"]
+ONLINE_COLOR = "#0072b2"
 VARIANTS = {
-    "marconi": ("MARCONI", "#d55e00", "-.", 1.8),
-    "default": ("LogState Default", "#66717d", "--", 1.8),
-    "online": ("LogState Online", "#0072b2", "-", 1.9),
+    "marconi": ("MARCONI", MARCONI_COLOR, "-.", 1.8, MARCONI_HATCH),
+    "default": ("LogState Default", DEFAULT_COLOR, "--", 1.8, _SUMMARY_ENGINE_STYLES["vllm"][2]),
+    "online": ("LogState Online", ONLINE_COLOR, "-", 1.9, ONLINE_HATCH),
 }
 DEEP_REVISIT_TOKENS = 1024
 HISTORY_GROUPS = {
@@ -30,6 +35,41 @@ HISTORY_GROUPS = {
     "shallow_revisit": f"Shallow revisit (1–{DEEP_REVISIT_TOKENS - 1:,} tokens)",
     "deep_revisit": f"Deep revisit (≥{DEEP_REVISIT_TOKENS:,} tokens)",
 }
+
+
+def describe_history(requests):
+    by_uid = {record["uid"]: record for record in requests}
+    ends = {
+        uid: len(record["prompt_token_ids"]) + len(record["generated_token_ids"])
+        for uid, record in by_uid.items()
+    }
+    sessions = defaultdict(list)
+    for record in requests:
+        sessions[record["tree_id"]].append(record)
+    for session in sessions.values():
+        session.sort(key=lambda record: ends[record["uid"]], reverse=True)
+
+    records, depths = {}, {}
+    for uid, record in by_uid.items():
+        parent = by_uid.get(record["parent"])
+        shared = replay_history_prefix(record, parent) if parent is not None else 0
+        full = parent is not None and shared == ends[parent["uid"]]
+        records[uid] = shared, record["output_cap"], full
+        if not shared:
+            continue
+
+        deepest = ends[parent["uid"]]
+        for descendant in sessions[record["tree_id"]]:
+            end = ends[descendant["uid"]]
+            if end <= deepest:
+                break
+            if descendant["t"] + descendant["api_time"] > record["t"]:
+                continue
+            if replay_history_prefix(record, descendant) >= shared:
+                deepest = end
+                break
+        depths[uid] = deepest - shared
+    return records, depths
 
 
 def run_variant(out, history, case, variant, heartbeat_seconds):
@@ -126,10 +166,11 @@ def analyze(data, records, case, digest, variant, *, legacy_clock_step=None, exp
     return summary, counts
 
 
-def plot(results, out, requests, history_breakdown):
+def plot(results, out, requests, history_breakdown, history_groups):
     import numpy as np
     from matplotlib import pyplot as plt
     from matplotlib.ticker import FuncFormatter
+    from experiment.ablation_online_analysis.plot_revisits import plot_revisit_breakdown, plot_revisit_density
 
     # Smooth non-uniform x-axis (strong expansion toward the high-pressure tail)
     power = 8.0
@@ -143,13 +184,16 @@ def plot(results, out, requests, history_breakdown):
         arr = np.asarray(u, dtype=float)
         return np.sign(arr) * (np.abs(arr) ** (1.0 / power)) * scale
 
-    fig, (ax, breakdown_ax) = plt.subplots(
-        2, 1, figsize=(7.8, 6.0), layout="constrained",
-        gridspec_kw={"height_ratios": (1.45, 1), "hspace": 0.12},
+    has_revisits = any(kind != "continuation" for kind in history_groups.values())
+    fig = plt.figure(figsize=(9.1, 8.7) if has_revisits else (9.1, 3.5))
+    layout = fig.add_gridspec(
+        3 if has_revisits else 1, 1, height_ratios=(1.12, 0.90, 1.0) if has_revisits else None,
+        left=0.14, right=0.94, top=0.918, bottom=0.078 if has_revisits else 0.18, hspace=0.74,
     )
+    ax = fig.add_subplot(layout[0])
     xs = list(range(requests + 1))
     series = {}
-    for variant, (label, color, style, width) in VARIANTS.items():
+    for variant, (label, color, style, width, _) in VARIANTS.items():
         rows = sorted(results[variant]["requests_detail"], key=lambda row: row["admission_index"])
         cumulative = [0]
         for row in rows:
@@ -163,7 +207,7 @@ def plot(results, out, requests, history_breakdown):
     ymax = max(default_y[-1], online_y[-1], marconi_y[-1], 1)
     ax.fill_between(xs, online_y, default_y, step="post",
                     where=[o <= d for o, d in zip(online_y, default_y)],
-                    color="#0072b2", alpha=0.14, linewidth=0)
+                    color=ONLINE_COLOR, alpha=0.14, linewidth=0)
 
     ax.set_xscale("function", functions=(fwd, inv))
     u_ticks = (0.0, 0.14, 0.28, 0.44, 0.60, 0.76, 0.90, 1.0)
@@ -179,41 +223,41 @@ def plot(results, out, requests, history_breakdown):
     ax.set_xticklabels([str(t) for t in ticks])
 
     u_num = 1.008
-    u_gray = 1.055
-    u_orange = 1.185
+    u_default = 1.055
+    u_marconi = 1.185
     x_num = float(inv(u_num))
-    x_gray = float(inv(u_gray))
-    x_orange = float(inv(u_orange))
+    x_default = float(inv(u_default))
+    x_marconi = float(inv(u_marconi))
 
     def fmt_k(val):
         return f"{val / 1000:.0f}k" if val >= 100_000 else f"{val / 1000:.1f}k"
 
     # Horizontal dashed guide extensions from x=requests out to the vertical comparison arrows
-    ax.hlines(online_y[-1], requests, x_orange, colors="#005a8d", linestyles=":", linewidth=0.9, alpha=0.55)
-    ax.hlines(default_y[-1], requests, x_gray, colors="#66717d", linestyles=":", linewidth=0.9, alpha=0.55)
-    ax.hlines(marconi_y[-1], requests, x_orange, colors="#d55e00", linestyles=":", linewidth=0.9, alpha=0.55)
+    ax.hlines(online_y[-1], requests, x_marconi, colors=ONLINE_COLOR, linestyles=":", linewidth=0.9, alpha=0.55)
+    ax.hlines(default_y[-1], requests, x_default, colors=DEFAULT_COLOR, linestyles=":", linewidth=0.9, alpha=0.55)
+    ax.hlines(marconi_y[-1], requests, x_marconi, colors=MARCONI_COLOR, linestyles=":", linewidth=0.9, alpha=0.55)
 
     y_off = ymax * 0.015
     ax.text(x_num, marconi_y[-1] + y_off, fmt_k(marconi_y[-1]),
-            color="#b24d00", fontsize=8.3, va="bottom", ha="left", fontweight="bold")
+            color=MARCONI_COLOR, fontsize=8.3, va="bottom", ha="left", fontweight="bold")
     ax.text(x_num, default_y[-1] + y_off, fmt_k(default_y[-1]),
-            color="#4a535c", fontsize=8.3, va="bottom", ha="left")
+            color=DEFAULT_COLOR, fontsize=8.3, va="bottom", ha="left")
     ax.text(x_num, online_y[-1] - y_off, fmt_k(online_y[-1]),
-            color="#005a8d", fontsize=8.3, va="top", ha="left", fontweight="bold")
+            color=ONLINE_COLOR, fontsize=8.3, va="top", ha="left", fontweight="bold")
 
     if default_y[-1] > 0 and online_y[-1] < default_y[-1]:
         delta_d = (default_y[-1] - online_y[-1]) / default_y[-1] * 100
-        ax.annotate("", xy=(x_gray, online_y[-1]), xytext=(x_gray, default_y[-1]),
-                    arrowprops=dict(arrowstyle="-|>", color="#66717d", lw=1.3, mutation_scale=10, shrinkA=0, shrinkB=0))
-        ax.text(float(inv(u_gray + 0.010)), (default_y[-1] + online_y[-1]) / 2,
-                f"−{delta_d:.1f}%", color="#4a535c", fontsize=8.3, va="center", ha="left", fontweight="bold")
+        ax.annotate("", xy=(x_default, online_y[-1]), xytext=(x_default, default_y[-1]),
+                    arrowprops=dict(arrowstyle="-|>", color=DEFAULT_COLOR, lw=1.3, mutation_scale=10, shrinkA=0, shrinkB=0))
+        ax.text(float(inv(u_default + 0.010)), (default_y[-1] + online_y[-1]) / 2,
+                f"−{delta_d:.1f}%", color=DEFAULT_COLOR, fontsize=8.3, va="center", ha="left", fontweight="bold")
 
     if marconi_y[-1] > 0 and online_y[-1] < marconi_y[-1]:
         delta_m = (marconi_y[-1] - online_y[-1]) / marconi_y[-1] * 100
-        ax.annotate("", xy=(x_orange, online_y[-1]), xytext=(x_orange, marconi_y[-1]),
-                    arrowprops=dict(arrowstyle="-|>", color="#d55e00", lw=1.3, mutation_scale=10, shrinkA=0, shrinkB=0))
-        ax.text(float(inv(u_orange + 0.010)), (marconi_y[-1] + online_y[-1]) / 2,
-                f"−{delta_m:.1f}%", color="#b24d00", fontsize=8.3, va="center", ha="left", fontweight="bold")
+        ax.annotate("", xy=(x_marconi, online_y[-1]), xytext=(x_marconi, marconi_y[-1]),
+                    arrowprops=dict(arrowstyle="-|>", color=MARCONI_COLOR, lw=1.3, mutation_scale=10, shrinkA=0, shrinkB=0))
+        ax.text(float(inv(u_marconi + 0.010)), (marconi_y[-1] + online_y[-1]) / 2,
+                f"−{delta_m:.1f}%", color=MARCONI_COLOR, fontsize=8.3, va="center", ha="left", fontweight="bold")
 
     ax.set(xlabel="Processed requests",
            ylabel="Historical recomputation (k tokens)",
@@ -223,41 +267,17 @@ def plot(results, out, requests, history_breakdown):
     ax.grid(alpha=0.25)
 
     handles, labels = ax.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="outside upper center", ncols=3, frameon=False)
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.52, 0.992), ncols=3, frameon=False)
 
-    plot_history_breakdown(breakdown_ax, history_breakdown)
-    for suffix in ("pdf", "png"):
-        fig.savefig(out / f"online_analysis.{suffix}", dpi=200)
+    with plt.rc_context({"hatch.linewidth": 0.45}):
+        if has_revisits:
+            rows = {variant: {row["uid"]: row for row in result["requests_detail"]}
+                    for variant, result in results.items()}
+            plot_revisit_breakdown(fig, layout[1], history_breakdown, VARIANTS, DEEP_REVISIT_TOKENS)
+            plot_revisit_density(fig, layout[2], rows, history_groups, VARIANTS)
+        for suffix in ("pdf", "png"):
+            fig.savefig(out / f"online_analysis.{suffix}", dpi=200)
     plt.close(fig)
-
-
-def plot_history_breakdown(ax, history_breakdown):
-    import numpy as np
-    from matplotlib.ticker import FixedLocator, ScalarFormatter
-
-    groups = list(history_breakdown.values())
-    y = np.arange(len(groups))
-    height = 0.22
-    for index, (variant, (_, color, _, _)) in enumerate(VARIANTS.items()):
-        tokens = [group["policies"][variant]["historical_recompute"] / 1000 for group in groups]
-        ax.barh(y + (index - 1) * height, tokens, height=0.20, color=color)
-
-    labels = [
-        f"{label}\n($n$ = {group['requests']:,})"
-        for label, group in zip(("Full continuation", "Shallow revisit", "Deep revisit"), groups)
-    ]
-    ax.set(yticks=y, yticklabels=labels, ylim=(len(groups) - 0.5, -0.5),
-           xlabel="Historical recomputation (k tokens, log scale)")
-    ax.set_title("(b) Recomputation by request type", loc="left")
-    ax.set_xscale("log")
-    ax.set_xlim(left=min(10, ax.get_xlim()[0]))
-    ax.xaxis.set_major_locator(FixedLocator([1, 2, 5, 10, 25, 50, 100, 200, 400, 800, 1600]))
-    ax.xaxis.set_major_formatter(ScalarFormatter())
-    ax.set_axisbelow(True)
-    ax.grid(axis="x", alpha=0.25)
-    ax.tick_params(axis="y", length=0)
-    for side in ("left", "right", "top"):
-        ax.spines[side].set_visible(False)
 
 
 def plot_checkpoint_spacing(results, out):
@@ -317,20 +337,20 @@ def plot_checkpoint_spacing(results, out):
         _, _, _, _, dn, pts_d, pts_o, slope_o, intercept_o = item
         end_k = dn["end"] / 1000
         ax.scatter(pts_d[:, 0] / 1000, pts_d[:, 1] / 1000, s=46, alpha=0.85,
-                   color="#66717d", marker="o", label=f"Default ({len(pts_d)} ckpts)", zorder=3)
+                   color=DEFAULT_COLOR, marker="o", label=f"Default ({len(pts_d)} ckpts)", zorder=3)
         ax.scatter(pts_o[:, 0] / 1000, pts_o[:, 1] / 1000, s=52, alpha=0.90,
-                   color="#0072b2", marker="^", label=f"Online ({len(pts_o)} ckpts)", zorder=4)
+                   color=ONLINE_COLOR, marker="^", label=f"Online ({len(pts_o)} ckpts)", zorder=4)
 
         xs = np.geomspace(pts_o[:, 0].min(), pts_o[:, 0].max(), 100)
         ys = np.exp(intercept_o + slope_o * np.log(xs))
-        ax.plot(xs / 1000, ys / 1000, color="#0072b2", linestyle="-", linewidth=1.8,
+        ax.plot(xs / 1000, ys / 1000, color=ONLINE_COLOR, linestyle="-", linewidth=1.8,
                 label=f"Online fit: $h \\propto a^{{{slope_o:.2f}}}$")
 
         xs_ref = np.geomspace(min(pts_d[:, 0].min(), pts_o[:, 0].min()),
                               max(pts_d[:, 0].max(), pts_o[:, 0].max()), 50)
         # Anchor Default k=2 reference line (slope 1.0) at the geometric mean of Default points.
         c_ref = np.exp(np.mean(np.log(pts_d[:, 1]) - np.log(pts_d[:, 0])))
-        ax.plot(xs_ref / 1000, (c_ref * xs_ref) / 1000, color="#66717d", linestyle="--",
+        ax.plot(xs_ref / 1000, (c_ref * xs_ref) / 1000, color=DEFAULT_COLOR, linestyle="--",
                 linewidth=1.5, label="Default ($k=2$): $h \\propto a^{1.0}$")
 
         ax.set_xscale("log")
@@ -365,7 +385,10 @@ def analyze_history_groups(results, history_groups):
             "history_tokens": sum(rows["default"][uid]["history_tokens"] for uid in uids),
             "policies": {
                 variant: {
-                    metric: sum(rows[variant][uid][metric] for uid in uids)
+                    metric: None if (
+                        variant == "marconi" and metric != "historical_recompute"
+                        and not results[variant].get("marconi_kv_matches_recorded")
+                    ) else sum(rows[variant][uid][metric] for uid in uids)
                     for metric in ("historical_recompute", "historical_kv_gap", "historical_state_gap")
                 }
                 for variant in VARIANTS
@@ -410,9 +433,10 @@ def write_report(out, summary, history_groups):
         "",
         "## Historical prefill recomputation by request type",
         "",
-        "Backtrack depth is the distance from the end of the parent’s prompt and generated output "
-        "to the verified common-prefix endpoint. Requests without reusable history are excluded. "
-        "Each row compares the same request IDs across policies.",
+        "Backtrack depth measures the distance from the verified common-prefix endpoint "
+        "with the recorded parent to the deepest completed descendant of that prefix in the "
+        "same session at the request's trace arrival. The recorded parent is available by "
+        "dependency. Each row compares the same request IDs across policies.",
         "",
         "| Request type | Requests | MARCONI (tokens) | Default (tokens) | Online (tokens) | Online tokens saved vs. Default |",
         "|---|---:|---:|---:|---:|---:|",
@@ -462,28 +486,18 @@ def main():
     if len(sessions) != case["tree_count"]:
         raise RuntimeError(f"Expected {case['tree_count']} sessions, found {len(sessions)}")
     history, digest = trace.path, trace.sha256()
-    by_uid = {record["uid"]: record for record in trace.requests}
-    records = {}
+    records, depths = describe_history(trace.requests)
     history_groups = {}
-    for uid, record in by_uid.items():
-        parent = by_uid.get(record["parent"])
-        shared = 0
-        full = False
-        if parent is not None:
-            shared = replay_history_prefix(record, parent)
-            depth = len(parent["prompt_token_ids"]) + len(parent["generated_token_ids"]) - shared
-            full = depth == 0
-            if shared:
-                if full:
-                    history_groups[uid] = "continuation"
-                elif depth < DEEP_REVISIT_TOKENS:
-                    history_groups[uid] = "shallow_revisit"
-                else:
-                    history_groups[uid] = "deep_revisit"
-        records[uid] = shared, record["output_cap"], full
+    for uid, depth in depths.items():
+        if depth == 0:
+            history_groups[uid] = "continuation"
+        elif depth < DEEP_REVISIT_TOKENS:
+            history_groups[uid] = "shallow_revisit"
+        else:
+            history_groups[uid] = "deep_revisit"
     if not any(record[0] for record in records.values()):
         raise RuntimeError("Selected workload has no reusable historical prefix")
-    del trace, by_uid, record, parent
+    del trace
     print(f"{len(sessions)} sessions, {case['tree_concurrency']} concurrent, {len(records)} requests. Output: {out}",
           flush=True)
     if not args.plot_only:
@@ -501,6 +515,9 @@ def main():
             list(pool.map(lambda v: run_variant(out, history, case, v, args.heartbeat_seconds), variants))
 
     results = {variant: json.loads((out / f"{variant}.json").read_text()) for variant in VARIANTS}
+    if not results["marconi"].get("marconi_kv_matches_recorded"):
+        for row in results["marconi"]["requests_detail"]:
+            row["historical_kv_gap"] = row["historical_state_gap"] = None
     summary = {}
     for variant, data in results.items():
         summary[variant], _ = analyze(
@@ -511,9 +528,10 @@ def main():
     history_breakdown = analyze_history_groups(results, history_groups)
     (out / "summary.json").write_text(json.dumps({
         "case": case, "history_sha256": digest, "session_ids": sessions, "policies": summary,
-        "deep_revisit_threshold_tokens": DEEP_REVISIT_TOKENS, "history_breakdown": history_breakdown,
+        "deep_revisit_threshold_tokens": DEEP_REVISIT_TOKENS,
+        "backtrack_depth_reference": "deepest_completed_descendant", "history_breakdown": history_breakdown,
     }, indent=2) + "\n")
-    plot(results, out, len(records), history_breakdown)
+    plot(results, out, len(records), history_breakdown, history_groups)
     plot_checkpoint_spacing(results, out)
     write_report(out, summary, history_breakdown)
     print(out / "report.md")

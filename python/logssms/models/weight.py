@@ -5,13 +5,16 @@ import json
 import os
 import re
 from collections.abc import Collection
-from typing import Dict, Iterator, Tuple
+from typing import TYPE_CHECKING, Dict, Iterator, Tuple
 
 import safetensors
 import torch
 from logssms.distributed import get_tp_info
 from logssms.utils import div_ceil, load_model_config, resolve_model_path
 from tqdm import tqdm
+
+if TYPE_CHECKING:
+    from .config import ModelConfig
 
 _SPLIT_DIM_0 = [
     ".q_proj", ".k_proj", ".v_proj", ".gate_proj", ".up_proj", ".gate_up_proj",
@@ -192,11 +195,14 @@ def load_weight(
     device       : torch.device,
     *,
     skip_prefixes: tuple[str, ...] = (),
+    model_config : ModelConfig | None = None,
 ) -> Iterator[Tuple[str, torch.Tensor]]:
-    from .register import make_model_config
-
     model_folder = resolve_model_path(model_path)
-    config = make_model_config(load_model_config(model_folder))
+    config = model_config
+    if config is None:
+        from .register import make_model_config
+
+        config = make_model_config(load_model_config(model_folder))
     tp_info = get_tp_info()
 
 
@@ -265,9 +271,12 @@ def load_weight(
 def load_target_weight(
     model_path: str,
     device    : torch.device,
+    *,
+    model_config: ModelConfig | None = None,
 ) -> Iterator[Tuple[str, torch.Tensor]]:
     yield from load_weight(
         model_path,
         device,
         skip_prefixes=("mtp.", "model.mtp."),
+        model_config=model_config,
     )

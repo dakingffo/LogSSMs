@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from transformers import PretrainedConfig
@@ -37,6 +37,7 @@ class EngineConfig:
     num_page_override       : int | None       = None
     cache_type              : str              = "radix"
     cache_config            : BaseCacheConfig | None = None
+    hf_overrides            : dict[str, Any] | None = field(default=None, kw_only=True)
 
     speculative_algorithm        : str | None                  = None
     speculative_draft_model_path : str | None                  = None
@@ -76,7 +77,7 @@ class EngineConfig:
 
     @cached_property
     def pretrained_config(self) -> PretrainedConfig:
-        return load_model_config(self.model_path)
+        return load_model_config(self.model_path, hf_overrides=self.hf_overrides)
 
     @cached_property
     def model_config(self) -> ModelConfig:

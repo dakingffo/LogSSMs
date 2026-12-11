@@ -45,5 +45,5 @@ and Matplotlib, and runs without a GPU.
 To redraw an existing complete run from its request-level reports:
 
 ```bash
-bash scripts/ablation_granularity.sh --plot-only --out experiment/ablation_granularity/results/<run>
+bash scripts/ablation_granularity.sh --plot-only --out experiment/apendix_ablation_granularity/results/<run>
 ```

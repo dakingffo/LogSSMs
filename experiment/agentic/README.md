@@ -4,28 +4,47 @@
 contain their benchmark clients and configurations. Each client saves per-run
 reports and token histories under its own `results/` directory by default.
 
-From the repository root, draw the figures once both datasets have completed
-runs at their two concurrency points.
+Run each matrix on its corresponding GPU platform.
 
 ```bash
-PYTHONPATH=.:python python -m experiment.agentic.plot
+bash scripts/agentic.sh cctraces
+bash scripts/agentic.sh freeinference
 ```
+
+Use `--dry-run` to print the commands. Set `MODEL`, `OUT_DIR`, `ENGINES`, or
+`CONCURRENCIES` to select a run, and `PYTHON`, `VLLM_PYTHON`,
+`FLASHSTATES_PYTHON`, `SGLANG_PYTHON`, and `SGLANG_ROOT` to select the engines'
+environments. Each point starts a fresh server.
+
+From the repository root, draw the main figure once both datasets have
+completed their runs.
+
+```bash
+bash scripts/agentic.sh plot
+```
+
+To draw the Claude Code panels before the FreeInference runs are ready:
+
+```bash
+bash scripts/agentic.sh plot --dataset cctraces
+```
+
+This creates `cctraces_summary`.
 
 Pass `--cctraces-runs` and `--freeinference-runs` to select specific run
 directories. Each group must use the same workload across engines at a given
 concurrency. The plots are saved as PDF and PNG under
 `experiment/agentic/figures/` by default.
 
-- `agentic_summary` is a single-column figure. The upper and middle panels
-  show the trailing 64-request mean hit rate in client submission order at
-  the higher concurrency point. The bottom pair shows TTFT P50, P90, and P99
-  at both concurrency points for each dataset.
-- `appendix_throughput` shows total throughput and goodput in requests/s at
-  both concurrency points.
+The single-column `agentic_summary` figure shows trailing 64-request mean
+hit rates in client submission order at the higher concurrency point. The
+bottom pair shows TTFT SLO sensitivity at the higher concurrency for each dataset.
+Markers at 0.1, 0.25, 1, and 5 seconds show Claude Code at C = 4 and
+FreeInference at C = 8, alongside the full C = 8 and C = 16 curves, respectively.
+Each curve counts requests meeting the TTFT threshold per second, from 0.5
+seconds after the first submission to the final completion of requests
+submitted in that interval.
 
 For the hit-rate curves, requests with reusable prefixes contribute equally
 within each window. A request's hit rate divides cached reusable tokens by
-its verified reusable prefix length. Throughput and goodput use the interval
-from first submission to last completion. Goodput counts requests that meet
-the 250 ms TTFT and 40 ms mean TPOT targets. One-token responses are evaluated
-against TTFT. Use `--slo-ttft-ms` and `--slo-tpot-ms` to set other targets.
+its verified reusable prefix length.

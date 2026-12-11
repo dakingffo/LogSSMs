@@ -1,12 +1,23 @@
 # Multi-turn serving
 
 [OASST2](oassat/README.md) and [ShareGPT](sharegpt/README.md) contain their
-clients, configurations, and run records.
+clients, configurations, and run records. Run each matrix on its corresponding
+GPU platform.
+
+```bash
+bash scripts/multiturn.sh oassat
+bash scripts/multiturn.sh sharegpt
+```
+
+Use `--dry-run` to print the server and client commands. Set `MODEL` for a
+different checkpoint path and `OUT_DIR` for a fresh sweep. `ENGINES` and
+`CONCURRENCIES` select subsets, and `PYTHON`, `VLLM_PYTHON`,
+`FLASHSTATES_PYTHON`, `SGLANG_PYTHON`, and `SGLANG_ROOT` select the environments.
 
 Render the archived runs from the repository root.
 
 ```bash
-PYTHONPATH=.:python python -m experiment.multiturn.plot
+bash scripts/multiturn.sh plot
 ```
 
 The plots are saved as PDF and PNG under `experiment/multiturn/figures/`.
