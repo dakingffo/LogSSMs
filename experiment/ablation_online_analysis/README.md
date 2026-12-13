@@ -28,11 +28,11 @@ with recorded output lengths and EOS ignored. The replay verifies reusable
 prefix lengths and all policies use the same trace and release rules. LogState
 enables hit materialization.
 
-The recomputation figure shows cumulative historical prefill recomputation over
-all processed requests, followed by a breakdown and a density plot for shallow
-and deep revisits. Both revisit panels separate State misses with matching KV
-from misses of both KV and State. The density plot uses the same request order
-across policies, 16 requests per column, and 1,000-token bins. Color intensity
+The main figure (`online_analysis`) shows cumulative historical prefill
+recomputation and a breakdown by revisit depth. The separate heatmap
+(`revisit_density`) aligns requests across policies in Default admission order.
+Both plots distinguish State misses with matching KV from misses of both KV
+and State. Each heatmap column groups up to 16 requests in 1,000-token bins. Color intensity
 shows the number of requests in each bin, and color widths show the share of
 recomputed tokens from each source.
 The report includes overall and historical hit rates, recomputed
@@ -44,8 +44,8 @@ The report pairs historical prefill recomputation by request ID across all
 three policies. Backtrack depth measures the distance from the verified
 common-prefix endpoint with the recorded parent to the deepest completed
 descendant of that prefix in the same session at the request's trace arrival.
-The recorded parent is available by dependency. A depth of zero is a full
-continuation, and a depth of at least 1,024 tokens is a deep revisit.
+The recorded parent is available by dependency. Shallow revisits have a depth below
+1,024 tokens. Deep revisits have a depth of at least 1,024 tokens.
 Requests without reusable history are excluded from this breakdown. The JSON
 summary includes each group's KV and state gaps and the number of requests
 with less, equal, or more recomputation under Online than under Default.

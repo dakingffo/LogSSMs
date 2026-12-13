@@ -1,0 +1,431 @@
+{
+  "flashstates_revision": "3cfd432cd83a54a5e538cad7b090e56c27a870f9",
+  "points": [
+    {
+      "ratio": 0.3,
+      "completed": 1648,
+      "reusable_hit_pct": 92.09372482539901,
+      "frame_pool_gib": 24.008544921875,
+      "historical_recompute_tokens": 13271486,
+      "flashstates_recompute_tokens": 3680153,
+      "flashstates_reusable_hit_pct": 97.80760780649331,
+      "flashstates_preemptions": 13,
+      "flashstates_preemption_replay_tokens": 1586749,
+      "kv_gap_tokens": 13172526,
+      "state_gap_tokens": 98960,
+      "alignment_gap_tokens": 14910,
+      "checkpoint_count": 265
+    },
+    {
+      "ratio": 0.4,
+      "completed": 1648,
+      "reusable_hit_pct": 99.92748368555688,
+      "frame_pool_gib": 33.41357421875,
+      "historical_recompute_tokens": 121726,
+      "flashstates_recompute_tokens": 255657,
+      "flashstates_reusable_hit_pct": 99.8476964378885,
+      "flashstates_preemptions": 0,
+      "flashstates_preemption_replay_tokens": 0,
+      "kv_gap_tokens": 43678,
+      "state_gap_tokens": 78048,
+      "alignment_gap_tokens": 14654,
+      "checkpoint_count": 366
+    },
+    {
+      "ratio": 0.5,
+      "completed": 1648,
+      "reusable_hit_pct": 99.94423095920118,
+      "frame_pool_gib": 42.818359375,
+      "historical_recompute_tokens": 93614,
+      "flashstates_recompute_tokens": 153129,
+      "flashstates_reusable_hit_pct": 99.90877585138458,
+      "flashstates_preemptions": 0,
+      "flashstates_preemption_replay_tokens": 0,
+      "kv_gap_tokens": 14638,
+      "state_gap_tokens": 78976,
+      "alignment_gap_tokens": 14638,
+      "checkpoint_count": 466
+    },
+    {
+      "ratio": 0.6,
+      "completed": 1648,
+      "reusable_hit_pct": 99.95353394103203,
+      "frame_pool_gib": 52.223388671875,
+      "historical_recompute_tokens": 77998,
+      "flashstates_recompute_tokens": 157161,
+      "flashstates_reusable_hit_pct": 99.90637385197742,
+      "flashstates_preemptions": 0,
+      "flashstates_preemption_replay_tokens": 0,
+      "kv_gap_tokens": 14638,
+      "state_gap_tokens": 63360,
+      "alignment_gap_tokens": 14638,
+      "checkpoint_count": 499
+    },
+    {
+      "ratio": 0.7,
+      "completed": 1648,
+      "reusable_hit_pct": 99.97861195865192,
+      "frame_pool_gib": 61.62841796875,
+      "historical_recompute_tokens": 35902,
+      "flashstates_recompute_tokens": 150249,
+      "flashstates_reusable_hit_pct": 99.91049156524683,
+      "flashstates_preemptions": 0,
+      "flashstates_preemption_replay_tokens": 0,
+      "kv_gap_tokens": 14638,
+      "state_gap_tokens": 21264,
+      "alignment_gap_tokens": 14638,
+      "checkpoint_count": 502
+    },
+    {
+      "ratio": 0.8,
+      "completed": 1648,
+      "reusable_hit_pct": 99.97360779322035,
+      "frame_pool_gib": 71.033447265625,
+      "historical_recompute_tokens": 44302,
+      "flashstates_recompute_tokens": 142761,
+      "flashstates_reusable_hit_pct": 99.91495242128869,
+      "flashstates_preemptions": 0,
+      "flashstates_preemption_replay_tokens": 0,
+      "kv_gap_tokens": 14638,
+      "state_gap_tokens": 29664,
+      "alignment_gap_tokens": 14638,
+      "checkpoint_count": 556
+    },
+    {
+      "ratio": 0.9,
+      "completed": 1648,
+      "reusable_hit_pct": 99.97549507846882,
+      "frame_pool_gib": 80.4384765625,
+      "historical_recompute_tokens": 41134,
+      "flashstates_recompute_tokens": 139305,
+      "flashstates_reusable_hit_pct": 99.91701127792338,
+      "flashstates_preemptions": 0,
+      "flashstates_preemption_replay_tokens": 0,
+      "kv_gap_tokens": 14638,
+      "state_gap_tokens": 26496,
+      "alignment_gap_tokens": 14638,
+      "checkpoint_count": 612
+    }
+  ],
+  "prefixes": [
+    {
+      "prefix_sha256": "36fe0c801bd8464cfc378217dc4d3bc4e67857676ee4f145b97a3f150e76bbfd",
+      "node_begin": 0,
+      "node_end": 172400,
+      "online_distinct_checkpoints": 15,
+      "online_observations": [
+        {
+          "ratio": 0.5,
+          "source_ratios": [
+            0.5
+          ],
+          "intervals": [
+            [
+              0,
+              6864
+            ],
+            [
+              6896,
+              8128
+            ],
+            [
+              8240,
+              98240
+            ],
+            [
+              98240,
+              166704
+            ],
+            [
+              166816,
+              167424
+            ],
+            [
+              167424,
+              170240
+            ],
+            [
+              170272,
+              171360
+            ],
+            [
+              171360,
+              172400
+            ]
+          ]
+        },
+        {
+          "ratio": 0.7,
+          "source_ratios": [
+            0.7
+          ],
+          "intervals": [
+            [
+              8240,
+              57232
+            ],
+            [
+              57232,
+              95600
+            ],
+            [
+              95600,
+              166704
+            ]
+          ]
+        },
+        {
+          "ratio": 0.9,
+          "source_ratios": [
+            0.9
+          ],
+          "intervals": [
+            [
+              8240,
+              40864
+            ],
+            [
+              40864,
+              101056
+            ],
+            [
+              101056,
+              166704
+            ],
+            [
+              170272,
+              171328
+            ]
+          ]
+        }
+      ],
+      "scope": "prefix",
+      "fit_slope": 0.6805597183452007,
+      "fit_r2": 0.48594902238221027,
+      "default_0.9_reference": {
+        "checkpoints": 10,
+        "slope": 1.0,
+        "scale": 0.295730802920609
+      },
+      "full_layout_deviation": [
+        {
+          "ratio": 0.5,
+          "checkpoints": 8,
+          "rmse_log2_span": 2.374099945988469,
+          "residual_std_log2_span": 2.247121494809594
+        },
+        {
+          "ratio": 0.7,
+          "checkpoints": 9,
+          "rmse_log2_span": 2.1935996459261786,
+          "residual_std_log2_span": 2.0685562036872573
+        },
+        {
+          "ratio": 0.9,
+          "checkpoints": 9,
+          "rmse_log2_span": 2.208155810026069,
+          "residual_std_log2_span": 2.078149441998331
+        }
+      ]
+    },
+    {
+      "prefix_sha256": "def8f3d2f9103b073e17a484fa6cf49916604fa1b46708e21a49cf4f6f5fc6b2",
+      "node_begin": 0,
+      "node_end": 113568,
+      "online_distinct_checkpoints": 29,
+      "online_observations": [
+        {
+          "ratio": 0.5,
+          "source_ratios": [
+            0.5
+          ],
+          "intervals": [
+            [
+              0,
+              6864
+            ],
+            [
+              6896,
+              8128
+            ],
+            [
+              8240,
+              60336
+            ],
+            [
+              60368,
+              67584
+            ],
+            [
+              67616,
+              84160
+            ],
+            [
+              84272,
+              87088
+            ],
+            [
+              87200,
+              90720
+            ],
+            [
+              90784,
+              93248
+            ],
+            [
+              93280,
+              96800
+            ],
+            [
+              96960,
+              101360
+            ],
+            [
+              101456,
+              105856
+            ],
+            [
+              105984,
+              109152
+            ],
+            [
+              109280,
+              111216
+            ],
+            [
+              111296,
+              112352
+            ],
+            [
+              112464,
+              112992
+            ],
+            [
+              113040,
+              113568
+            ]
+          ]
+        },
+        {
+          "ratio": 0.7,
+          "source_ratios": [
+            0.7
+          ],
+          "intervals": [
+            [
+              8240,
+              67552
+            ],
+            [
+              67616,
+              87152
+            ],
+            [
+              93280,
+              101376
+            ],
+            [
+              111296,
+              113408
+            ]
+          ]
+        },
+        {
+          "ratio": 0.9,
+          "source_ratios": [
+            0.9
+          ],
+          "intervals": [
+            [
+              8240,
+              44496
+            ],
+            [
+              44656,
+              58912
+            ],
+            [
+              58992,
+              61632
+            ],
+            [
+              61776,
+              64944
+            ],
+            [
+              65072,
+              67536
+            ],
+            [
+              101456,
+              103744
+            ],
+            [
+              103904,
+              105136
+            ],
+            [
+              105232,
+              105936
+            ],
+            [
+              112464,
+              113520
+            ]
+          ]
+        }
+      ],
+      "scope": "prefix",
+      "fit_slope": 0.5294708916587298,
+      "fit_r2": 0.47152530020771244,
+      "default_0.9_reference": {
+        "checkpoints": 17,
+        "slope": 1.0,
+        "scale": 0.18488519598792852
+      },
+      "full_layout_deviation": [
+        {
+          "ratio": 0.5,
+          "checkpoints": 16,
+          "rmse_log2_span": 1.1601887129476693,
+          "residual_std_log2_span": 1.1543456638321987
+        },
+        {
+          "ratio": 0.7,
+          "checkpoints": 11,
+          "rmse_log2_span": 1.4824330748400245,
+          "residual_std_log2_span": 1.4671299686744699
+        },
+        {
+          "ratio": 0.9,
+          "checkpoints": 19,
+          "rmse_log2_span": 1.2753395943886814,
+          "residual_std_log2_span": 1.2066273103046137
+        }
+      ]
+    }
+  ],
+  "matched_prefix_spacing": {
+    "prefix_count": 44,
+    "per_ratio": [
+      {
+        "ratio": 0.5,
+        "median_checkpoints": 22.5,
+        "median_rmse_log2_span": 1.5106759517301853,
+        "median_residual_std_log2_span": 1.5102308355846938
+      },
+      {
+        "ratio": 0.7,
+        "median_checkpoints": 24.0,
+        "median_rmse_log2_span": 1.5023576893848407,
+        "median_residual_std_log2_span": 1.5002958932486972
+      },
+      {
+        "ratio": 0.9,
+        "median_checkpoints": 25.0,
+        "median_rmse_log2_span": 1.5590052457883297,
+        "median_residual_std_log2_span": 1.5198071122425172
+      }
+    ]
+  }
+}

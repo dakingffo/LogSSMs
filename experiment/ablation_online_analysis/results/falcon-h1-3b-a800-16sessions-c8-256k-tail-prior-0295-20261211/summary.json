@@ -107,58 +107,31 @@
   "deep_revisit_threshold_tokens": 1024,
   "backtrack_depth_reference": "deepest_completed_descendant",
   "history_breakdown": {
-    "continuation": {
-      "requests": 681,
-      "history_tokens": 68143434,
-      "policies": {
-        "marconi": {
-          "historical_recompute": 43978,
-          "historical_kv_gap": 43978,
-          "historical_state_gap": 0
-        },
-        "default": {
-          "historical_recompute": 67519,
-          "historical_kv_gap": 67519,
-          "historical_state_gap": 0
-        },
-        "online": {
-          "historical_recompute": 22927,
-          "historical_kv_gap": 22927,
-          "historical_state_gap": 0
-        }
-      },
-      "online_vs_default": {
-        "tokens_saved": 44592,
-        "fewer_recompute_requests": 3,
-        "equal_recompute_requests": 676,
-        "more_recompute_requests": 2
-      }
-    },
     "shallow_revisit": {
-      "requests": 154,
-      "history_tokens": 20683008,
+      "requests": 835,
+      "history_tokens": 88826442,
       "policies": {
         "marconi": {
-          "historical_recompute": 445184,
-          "historical_kv_gap": 936,
+          "historical_recompute": 489162,
+          "historical_kv_gap": 44914,
           "historical_state_gap": 444248
         },
         "default": {
-          "historical_recompute": 48624,
-          "historical_kv_gap": 1872,
+          "historical_recompute": 116143,
+          "historical_kv_gap": 69391,
           "historical_state_gap": 46752
         },
         "online": {
-          "historical_recompute": 56288,
-          "historical_kv_gap": 1872,
+          "historical_recompute": 79215,
+          "historical_kv_gap": 24799,
           "historical_state_gap": 54416
         }
       },
       "online_vs_default": {
-        "tokens_saved": -7664,
-        "fewer_recompute_requests": 9,
-        "equal_recompute_requests": 127,
-        "more_recompute_requests": 18
+        "tokens_saved": 36928,
+        "fewer_recompute_requests": 12,
+        "equal_recompute_requests": 803,
+        "more_recompute_requests": 20
       }
     },
     "deep_revisit": {

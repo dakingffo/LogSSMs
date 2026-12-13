@@ -36,3 +36,8 @@ PYTHONPATH=python:. python -m experiment.utils.cpu_replay.replay \
 
 Set the case's context limit and cache capacity to fit the selected sessions.
 `--trace-sessions` selects the first N rows. Without it, all sessions are read.
+
+The [FreeInference memory sweep](../../ablation_memory_sweep/README.md) uses
+the same `ReplayClient` for a separate FlashStates driver. Its
+`--mode flashstates` option belongs to the sweep command and targets
+Qwen3.5-4B TP=2. The driver runs the pinned FlashStates cache code on CPU.

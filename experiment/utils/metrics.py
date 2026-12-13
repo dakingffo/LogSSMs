@@ -274,25 +274,22 @@ def _quantile(sorted_vals: list[float], q: float) -> float:
 
 def _window_output_counts(
     records: list[dict], window_start: float, window_end: float,
-    slo_limits_ms: tuple[tuple[float, float], ...],
+    ttft_limits_ms: tuple[float, ...],
 ) -> tuple[int, list[int]]:
-    """Count windowed tokens under each SLO, waiving TTFT during cold start."""
+    """Count in-window output from post-start requests, grouped by TTFT target."""
     total_tokens = 0
-    slo_tokens = [0] * len(slo_limits_ms)
+    slo_tokens = [0] * len(ttft_limits_ms)
     for record in records:
         tics = record["tics"]
+        if not window_start <= tics[0] <= window_end:
+            continue
         output_tics = tics[1:-2]
-        window_tokens = sum(window_start <= ts <= window_end for ts in output_tics)
+        window_tokens = sum(ts <= window_end for ts in output_tics)
         if not window_tokens:
             continue
         total_tokens += window_tokens
-        cold_start = tics[0] < window_start
         ttft_ms = (output_tics[0] - tics[0]) * 1000.0
-        tpot_ms = (
-            (output_tics[-1] - output_tics[0]) * 1000.0 / (len(output_tics) - 1)
-            if len(output_tics) > 1 else 0.0
-        )
-        for i, (ttft_slo_ms, tpot_slo_ms) in enumerate(slo_limits_ms):
-            if tpot_ms <= tpot_slo_ms and (cold_start or ttft_ms <= ttft_slo_ms):
+        for i, limit_ms in enumerate(ttft_limits_ms):
+            if ttft_ms <= limit_ms:
                 slo_tokens[i] += window_tokens
     return total_tokens, slo_tokens

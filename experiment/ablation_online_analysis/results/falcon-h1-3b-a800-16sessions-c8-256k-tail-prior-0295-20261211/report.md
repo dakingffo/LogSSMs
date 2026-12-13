@@ -18,6 +18,5 @@ Backtrack depth measures the distance from the verified common-prefix endpoint w
 
 | Request type | Requests | MARCONI (tokens) | Default (tokens) | Online (tokens) | Online tokens saved vs. Default |
 |---|---:|---:|---:|---:|---:|
-| Full continuation | 681 | 43,978 | 67,519 | 22,927 | +44,592 |
-| Shallow revisit (1–1,023 tokens) | 154 | 445,184 | 48,624 | 56,288 | -7,664 |
+| Shallow revisit (0–1,023 tokens) | 835 | 489,162 | 116,143 | 79,215 | +36,928 |
 | Deep revisit (≥1,024 tokens) | 41 | 379,904 | 111,936 | 91,824 | +20,112 |

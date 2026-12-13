@@ -27,7 +27,7 @@ _TTFT_SLO_TICKS = (0.1, 0.25, 1, 5)
 _STYLE = {
     "font.family": "DejaVu Sans",
     "font.size": 7,
-    "axes.titlesize": 8,
+    "axes.titlesize": "medium",
     "axes.spines.top": False,
     "axes.spines.right": False,
     "axes.axisbelow": True,
@@ -130,8 +130,9 @@ def _draw_ttft_sensitivity(axis, name, concurrency, points, styles, *, sampled_c
     if has_samples:
         axis.legend(handles=[Line2D([], [], color="#333333", label=f"C = {sampled_concurrency}", **marker_style),
                              Line2D([], [], color="#333333", linewidth=1.25, label=f"C = {concurrency}")],
-                    loc="upper center", bbox_to_anchor=(0.5, -0.36), borderaxespad=0,
-                    ncol=2, handlelength=1.5, columnspacing=0.9)
+                    loc="lower right", ncol=1, handlelength=1.5, handletextpad=0.5,
+                    borderaxespad=0.3, labelspacing=0.35, frameon=True,
+                    facecolor="white", edgecolor="none", framealpha=0.95)
     axis.set(title=name, xlabel="TTFT SLO (s)", ylabel="Goodput (req/s)",
              xscale="log", xlim=(low, high), ylim=(0, None))
     axis.set_xticks(_TTFT_SLO_TICKS, [f"{value:g}" for value in _TTFT_SLO_TICKS])
@@ -184,7 +185,8 @@ def main(argv: list[str] | None = None) -> int:
     with plt.rc_context(_STYLE):
         figure = plt.figure(figsize=(3.4, 3.5 if count == 1 else 4.8), layout="constrained")
         grid = figure.add_gridspec(count + 1, count, height_ratios=[1] * count + [1.15])
-        figure.legend(handles=engine_handles, loc="outside upper center", ncol=3)
+        figure.legend(handles=engine_handles, loc="outside upper center", ncol=len(engine_handles),
+                      fontsize=6, handlelength=1.3, handletextpad=0.4, columnspacing=0.8)
         for index, (name, concurrency, points, sampled_concurrency) in enumerate(datasets):
             _draw_hits(figure.add_subplot(grid[index, :]), name, concurrency, points, styles)
             _draw_ttft_sensitivity(figure.add_subplot(grid[-1, index]), name if count > 1 else "",

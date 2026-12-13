@@ -7,7 +7,7 @@ import numpy as np
 
 
 def plot_revisit_breakdown(fig, cell, history_breakdown, variants, deep_revisit_tokens):
-    layout = cell.subgridspec(1, 2, width_ratios=(4.1, 1.18), wspace=0.08)
+    layout = cell.subgridspec(1, 2, width_ratios=(3.5, 1.55), wspace=0.08)
     ax = fig.add_subplot(layout[0])
     values = fig.add_subplot(layout[1], sharey=ax)
     depth_k, remainder = divmod(deep_revisit_tokens, 1024)
@@ -31,19 +31,21 @@ def plot_revisit_breakdown(fig, cell, history_breakdown, variants, deep_revisit_
                 ax.barh(y, kv / 1000, left=state / 1000, height=0.21,
                         facecolor="white", edgecolor=color, linewidth=0.75)
             ax.annotate(f"{total:.1f}", (total, y), xytext=(4, 0), textcoords="offset points",
-                        va="center", color=color, fontsize=8)
+                        va="center", color=color, fontsize=11)
             for x, count in zip((0.23, 0.78), (state, kv), strict=True):
                 values.text(x, y, f"{count / 1000:.2f}" if count is not None else "—",
                             transform=values.get_yaxis_transform(), ha="center", va="center",
-                            color=color, fontsize=8)
+                            color=color, fontsize=12.5, fontweight="bold")
     for x, label in ((0.23, "■ State only"), (0.78, "□ KV + State")):
-        values.text(x, 1.03, label, transform=values.transAxes, ha="center", va="bottom", fontsize=8)
+        values.text(x, 1.03, label, transform=values.transAxes, ha="center", va="bottom", fontsize=10.5)
     values.set_axis_off()
 
-    ax.set(xlabel="Historical recomputation (k tokens)", xlim=(0, max_total * 1.10),
+    ax.set(xlabel="Historical recomputation (k tokens)", xlim=(0, max_total * 1.15),
            yticks=range(len(groups)), ylim=(len(groups) - 0.53, -0.47),
            yticklabels=[f"{label}\n($n={group['requests']}$)" for label, group in groups])
-    ax.set_title("(b) Recomputation by revisit depth", loc="left", fontsize=11, pad=8)
+    ax.set_title("(b) Recomputation by revisit depth", loc="left", fontsize=13, pad=8)
+    ax.tick_params(labelsize=11)
+    ax.xaxis.label.set_size(12)
     ax.xaxis.set_major_locator(MaxNLocator(5))
     ax.set_axisbelow(True)
     ax.grid(axis="x", alpha=0.25)
@@ -51,22 +53,21 @@ def plot_revisit_breakdown(fig, cell, history_breakdown, variants, deep_revisit_
     for side in ("left", "right", "top"):
         ax.spines[side].set_visible(False)
     legend = [
-        Patch(facecolor=color, edgecolor="#222222", linewidth=0.55, hatch=hatch, label=label)
+        Patch(facecolor=color, edgecolor="#222222", linewidth=0.55, hatch=hatch, label=label.removeprefix("LogState "))
         for label, color, _, _, hatch in variants.values()
     ]
     box = cell.get_position(fig)
-    fig.legend(handles=legend, loc="lower right", bbox_to_anchor=(box.x1, box.y1 + 0.017),
-               ncols=len(legend), fontsize=8, frameon=False)
+    fig.legend(handles=legend, loc="lower center", bbox_to_anchor=((box.x0 + box.x1) / 2, box.y1 + 0.035),
+               ncols=len(legend), fontsize=11, handlelength=1.4, handletextpad=0.5,
+               columnspacing=1.1, frameon=False)
 
 
-def plot_revisit_density(fig, cell, rows, history_groups, variants):
-    uids = sorted((uid for uid, group in history_groups.items() if group != "continuation"),
-                  key=lambda uid: rows["default"][uid]["admission_index"])
-    layout = cell.subgridspec(1, 4, width_ratios=(1, 1, 1, 0.07), wspace=0.18)
+def plot_revisit_density(fig, rows, history_groups, variants):
+    uids = sorted(history_groups, key=lambda uid: rows["default"][uid]["admission_index"])
+    layout = fig.add_gridspec(1, 4, width_ratios=(1, 1, 1, 0.08), wspace=0.15,
+                              left=0.068, right=0.935, bottom=0.14, top=0.84)
     axes = [fig.add_subplot(layout[0])]
     axes.extend(fig.add_subplot(layout[i], sharex=axes[0], sharey=axes[0]) for i in (1, 2))
-    box = cell.get_position(fig)
-    fig.text(box.x0, box.y1 + 0.060, "(c) Historical recomputation density", fontsize=11)
 
     requests_per_column = 16
     max_recompute = max(rows[variant][uid]["historical_recompute"] for variant in variants for uid in uids)
@@ -76,6 +77,7 @@ def plot_revisit_density(fig, cell, rows, history_groups, variants):
     colors = [ListedColormap(colormaps[name](np.linspace(0.33, 0.95, 256)))
               for name in ("Blues", "Oranges", "Greys")]
     has_unknown = False
+    tick_step = 64 * max(1, (len(uids) + 255) // 256)
     for ax, (variant, (label, color, _, _, _)) in zip(axes, variants.items(), strict=True):
         counts = np.zeros((buckets, len(edges) - 1), dtype=np.int32)
         state = np.zeros_like(counts)
@@ -113,11 +115,11 @@ def plot_revisit_density(fig, cell, rows, history_groups, variants):
             ))
             ax.set_yticks(sorted({y for y in (0, 2, 4, 6, 8, 16, 32, 48, 64, buckets) if y <= buckets}))
             ax.axhline(8, color="#8492a1", linewidth=0.7, linestyle="--")
-        inner_ticks = range(64, len(uids) - requests_per_column + 1, 64)
+        inner_ticks = range(tick_step, len(uids) - tick_step // 2 + 1, tick_step)
         ax.set_xticks(sorted({1, len(uids), *inner_ticks}))
         ax.grid(axis="y", alpha=0.20)
         ax.set_axisbelow(True)
-        ax.tick_params(labelsize=8)
+        ax.tick_params(labelsize=10)
         ax.spines[["top", "right"]].set_visible(False)
 
     axes[0].set_ylabel("Historical recomputation (k tokens)")
@@ -129,12 +131,11 @@ def plot_revisit_density(fig, cell, rows, history_groups, variants):
                             cax=fig.add_subplot(color_axes[i]), ticks=[1, 2, 4, 8, 16] if i else [])
         cbar.ax.minorticks_off()
         if i:
-            cbar.ax.set_yticklabels([1, 2, 4, 8, 16], fontsize=8)
-            cbar.set_label("Requests per cell", fontsize=8)
+            cbar.ax.set_yticklabels([1, 2, 4, 8, 16], fontsize=10)
+            cbar.set_label("Requests per cell", fontsize=10)
     legend = [Patch(facecolor=colors[0](0.70), label="State miss (KV hit)"),
               Patch(facecolor=colors[1](0.70), label="KV + State miss")]
     if has_unknown:
         legend.append(Patch(facecolor=colors[2](0.70), label="Breakdown unavailable"))
-    fig.legend(handles=legend, loc="upper left", bbox_to_anchor=(box.x0 - 0.006, box.y1 + 0.051),
-               ncols=len(legend), fontsize=8, frameon=False)
-    fig.text((box.x0 + box.x1) / 2, box.y0 - 0.039, "Revisit requests", ha="center")
+    fig.legend(handles=legend, loc="upper center", ncols=len(legend), fontsize=11, frameon=False)
+    fig.supxlabel("Revisit requests", fontsize=11)

@@ -1,14 +1,10 @@
 from __future__ import annotations
 
-from bisect import bisect_right
-from collections import Counter, deque
 from contextlib import ExitStack, contextmanager, nullcontext
-from math import isfinite
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-
 from logssms.cache import CacheResources
 from logssms.cache.config import LogStateCacheConfig, MarconiCacheConfig
 from logssms.cache.logstate.frame_pool import MHALogStatePool
@@ -27,11 +23,13 @@ from logssms.engine.mixed_graph import MixedGraphRunner
 from logssms.models.config import RotaryConfig
 from logssms.models.falcon_h1 import FalconH1Config
 from logssms.models.qwen3_next import Qwen3_5Config
-from logssms.utils import div_even
 from logssms.scheduler.config import SchedulerConfig
 from logssms.scheduler.scheduler import Scheduler
+from logssms.utils import div_even
 
 from datasets.parser import BlockPrompt
+
+from .client import ReplayClient
 
 
 class CompletedEvent:
@@ -460,60 +458,19 @@ class RecordedEngine(Engine):
         return ForwardOutput(tensor, tensor, CompletedEvent())
 
 
-class ReplayScheduler(Scheduler):
+class ReplayScheduler(ReplayClient, Scheduler):
     """Run the production overlap loop with deterministic token playback and I/O."""
 
     def __init__(self, manager, records, case, batch_size, max_seq_len,
                  observe_admissions, *, tree_concurrency=None, dependencies=False, trace_overlap=False):
-        self.records = records
-        self.finished = set()
-        self._outgoing_completions, self._incoming_completions = [], []
-        self.active_trees = set()
-        self.open_trees = set()
-        self.peak_tree_concurrency = 0
+        ReplayClient.__init__(self, records, case["max_running_requests"], batch_size,
+                              tree_concurrency, dependencies, trace_overlap)
         self.returned_tokens = {}
-        self.dependencies = dependencies
-        self.trace_overlap = trace_overlap
-        self.arrival_batch_size = batch_size
         self.output_cap = case["output_cap"]
         self.observe_admissions = observe_admissions
         self.prefill_steps = []
         self.arrival_iterations = {}
         self.iteration = 0
-
-        sessions = {}
-        indices = {record["uid"]: i for i, record in enumerate(records)}
-        self.children = [[] for _ in records]
-        for uid, record in enumerate(records):
-            sessions.setdefault(record["tree_id"], []).append(uid)
-            if record["parent"] is not None:
-                self.children[indices[record["parent"]]].append(uid)
-        self.remaining = Counter(record["tree_id"] for record in records)
-        self.unopened = deque(sessions.items())
-        self.ready = []
-        self.peak_session_inflight = 0
-        if trace_overlap:
-            self.session_inflight = Counter()
-            self.trace_end_order = {}
-            self.trace_completed_prefix = dict.fromkeys(sessions, 0)
-            self.trace_required_prefix = [0] * len(records)
-            for tree_id, uids in sessions.items():
-                ends = []
-                for uid in uids:
-                    start = records[uid].get("t")
-                    duration = records[uid].get("api_time")
-                    if (start is None or duration is None or not isfinite(start)
-                            or not isfinite(duration) or duration <= 0):
-                        raise ValueError("Trace overlap requires finite arrival times and positive API durations")
-                    ends.append((start + duration, uid))
-                ends.sort()
-                end_times, order = zip(*ends)
-                self.trace_end_order[tree_id] = order
-                for uid in uids:
-                    self.trace_required_prefix[uid] = bisect_right(end_times, records[uid]["t"])
-        self.tree_concurrency = tree_concurrency or (
-            len(sessions) if dependencies else case["max_running_requests"]
-        )
 
         cache_cfg = (manager.config.cache_config if isinstance(manager, MarconiCacheManager)
                      else LogStateCacheConfig(granularity=manager.granularity))
@@ -537,13 +494,6 @@ class ReplayScheduler(Scheduler):
         self.engine_stream_ctx = nullcontext()
         self._init_scheduling(config, case["eos_token_id"])
 
-    def _open_sessions(self):
-        while self.unopened and len(self.open_trees) < self.tree_concurrency:
-            tree_id, uids = self.unopened.popleft()
-            self.open_trees.add(tree_id)
-            self.ready.extend(uid for uid in uids if self.records[uid]["parent"] is None)
-        self.peak_tree_concurrency = max(self.peak_tree_concurrency, len(self.open_trees))
-
     def _make_message(self, uid):
         from logssms.message import UserMsg
 
@@ -558,66 +508,8 @@ class ReplayScheduler(Scheduler):
             cache_session_id=str(record["tree_id"]),
         )
 
-    @property
-    def client_has_pending_completions(self):
-        return bool(self._outgoing_completions or self._incoming_completions)
-
     def receive_msg(self, *, blocking):
-        # Model one receive interval for detokenization, streaming, and
-        # client submission before the response can trigger a new request.
-        visible, self._incoming_completions = (
-            self._incoming_completions, self._outgoing_completions,
-        )
-        self._outgoing_completions = []
-        release_changed = bool(visible) or (
-            bool(self.unopened) and len(self.open_trees) < self.tree_concurrency
-        )
-        for uid in visible:
-            tree_id = self.records[uid]["tree_id"]
-            self.active_trees.discard(tree_id)
-            if self.trace_overlap:
-                self.session_inflight[tree_id] -= 1
-                order = self.trace_end_order[tree_id]
-                prefix = self.trace_completed_prefix[tree_id]
-                while prefix < len(order) and order[prefix] in self.finished:
-                    prefix += 1
-                self.trace_completed_prefix[tree_id] = prefix
-            self.remaining[tree_id] -= 1
-            if self.remaining[tree_id] == 0:
-                self.open_trees.remove(tree_id)
-            self.ready.extend(self.children[uid])
-        self._open_sessions()
-        if self.trace_overlap:
-            if not release_changed:
-                return
-            ready, self.ready = self.ready, []
-            ready.sort(key=lambda uid: (self.records[uid]["t"], self.records[uid]["dispatch_index"]))
-            for uid in ready:
-                tree_id = self.records[uid]["tree_id"]
-                if self.trace_required_prefix[uid] > self.trace_completed_prefix[tree_id]:
-                    self.ready.append(uid)
-                    continue
-                self.session_inflight[tree_id] += 1
-                self.peak_session_inflight = max(self.peak_session_inflight, self.session_inflight[tree_id])
-                yield self._make_message(uid)
-            return
-        if self.dependencies:
-            ready, self.ready = self.ready, []
-            ready.sort(key=lambda uid: (self.records[uid].get("t", 0), self.records[uid]["dispatch_index"]))
-            yield from map(self._make_message, ready)
-            return
-
-        blocked = []
-        sent = 0
-        for uid in sorted(self.ready, key=lambda uid: self.records[uid]["dispatch_index"]):
-            tree_id = self.records[uid]["tree_id"]
-            if tree_id in self.active_trees or sent == self.arrival_batch_size:
-                blocked.append(uid)
-                continue
-            self.active_trees.add(tree_id)
-            sent += 1
-            yield self._make_message(uid)
-        self.ready = blocked
+        yield from map(self._make_message, self.ready_requests())
 
     def send_result(self, replies):
         for reply in replies:
@@ -627,5 +519,4 @@ class ReplayScheduler(Scheduler):
             output.append(reply.next_token)
             if reply.finished:
                 assert output == record["generated_token_ids"]
-                self.finished.add(reply.uid)
-                self._outgoing_completions.append(reply.uid)
+                self.complete(reply.uid)

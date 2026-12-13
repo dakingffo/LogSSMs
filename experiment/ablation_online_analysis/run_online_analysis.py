@@ -31,8 +31,7 @@ VARIANTS = {
 }
 DEEP_REVISIT_TOKENS = 1024
 HISTORY_GROUPS = {
-    "continuation": "Full continuation",
-    "shallow_revisit": f"Shallow revisit (1–{DEEP_REVISIT_TOKENS - 1:,} tokens)",
+    "shallow_revisit": f"Shallow revisit (0–{DEEP_REVISIT_TOKENS - 1:,} tokens)",
     "deep_revisit": f"Deep revisit (≥{DEEP_REVISIT_TOKENS:,} tokens)",
 }
 
@@ -184,11 +183,12 @@ def plot(results, out, requests, history_breakdown, history_groups):
         arr = np.asarray(u, dtype=float)
         return np.sign(arr) * (np.abs(arr) ** (1.0 / power)) * scale
 
-    has_revisits = any(kind != "continuation" for kind in history_groups.values())
-    fig = plt.figure(figsize=(9.1, 8.7) if has_revisits else (9.1, 3.5))
+    has_revisits = bool(history_groups)
+    fig = plt.figure(figsize=(9.1, 5.95 if has_revisits else 3.6))
     layout = fig.add_gridspec(
-        3 if has_revisits else 1, 1, height_ratios=(1.12, 0.90, 1.0) if has_revisits else None,
-        left=0.14, right=0.94, top=0.918, bottom=0.078 if has_revisits else 0.18, hspace=0.74,
+        2 if has_revisits else 1, 1, height_ratios=(1.1, 1) if has_revisits else None,
+        left=0.155, right=0.98, top=0.86 if has_revisits else 0.78,
+        bottom=0.105 if has_revisits else 0.18, hspace=0.70,
     )
     ax = fig.add_subplot(layout[0])
     xs = list(range(requests + 1))
@@ -224,7 +224,7 @@ def plot(results, out, requests, history_breakdown, history_groups):
 
     u_num = 1.008
     u_default = 1.055
-    u_marconi = 1.185
+    u_marconi = 1.215
     x_num = float(inv(u_num))
     x_default = float(inv(u_default))
     x_marconi = float(inv(u_marconi))
@@ -239,133 +239,55 @@ def plot(results, out, requests, history_breakdown, history_groups):
 
     y_off = ymax * 0.015
     ax.text(x_num, marconi_y[-1] + y_off, fmt_k(marconi_y[-1]),
-            color=MARCONI_COLOR, fontsize=8.3, va="bottom", ha="left", fontweight="bold")
+            color=MARCONI_COLOR, fontsize=11.5, va="bottom", ha="left", fontweight="bold")
     ax.text(x_num, default_y[-1] + y_off, fmt_k(default_y[-1]),
-            color=DEFAULT_COLOR, fontsize=8.3, va="bottom", ha="left")
+            color=DEFAULT_COLOR, fontsize=11.5, va="bottom", ha="left")
     ax.text(x_num, online_y[-1] - y_off, fmt_k(online_y[-1]),
-            color=ONLINE_COLOR, fontsize=8.3, va="top", ha="left", fontweight="bold")
+            color=ONLINE_COLOR, fontsize=11.5, va="top", ha="left", fontweight="bold")
 
     if default_y[-1] > 0 and online_y[-1] < default_y[-1]:
         delta_d = (default_y[-1] - online_y[-1]) / default_y[-1] * 100
         ax.annotate("", xy=(x_default, online_y[-1]), xytext=(x_default, default_y[-1]),
                     arrowprops=dict(arrowstyle="-|>", color=DEFAULT_COLOR, lw=1.3, mutation_scale=10, shrinkA=0, shrinkB=0))
         ax.text(float(inv(u_default + 0.010)), (default_y[-1] + online_y[-1]) / 2,
-                f"−{delta_d:.1f}%", color=DEFAULT_COLOR, fontsize=8.3, va="center", ha="left", fontweight="bold")
+                f"−{delta_d:.1f}%", color=DEFAULT_COLOR, fontsize=11.5, va="center", ha="left", fontweight="bold")
 
     if marconi_y[-1] > 0 and online_y[-1] < marconi_y[-1]:
         delta_m = (marconi_y[-1] - online_y[-1]) / marconi_y[-1] * 100
         ax.annotate("", xy=(x_marconi, online_y[-1]), xytext=(x_marconi, marconi_y[-1]),
                     arrowprops=dict(arrowstyle="-|>", color=MARCONI_COLOR, lw=1.3, mutation_scale=10, shrinkA=0, shrinkB=0))
         ax.text(float(inv(u_marconi + 0.010)), (marconi_y[-1] + online_y[-1]) / 2,
-                f"−{delta_m:.1f}%", color=MARCONI_COLOR, fontsize=8.3, va="center", ha="left", fontweight="bold")
+                f"−{delta_m:.1f}%", color=MARCONI_COLOR, fontsize=11.5, va="center", ha="left", fontweight="bold")
 
     ax.set(xlabel="Processed requests",
-           ylabel="Historical recomputation (k tokens)",
-           xlim=(0, float(inv(1.31))), ylim=(0, ymax * 1.10))
-    ax.set_title("(a) Cumulative recomputation", loc="left")
+           ylabel="Recomputed tokens (k)",
+           xlim=(0, float(inv(1.39))), ylim=(0, ymax * 1.18))
+    ax.set_title("(a) Cumulative recomputation", loc="left", fontsize=13)
+    ax.tick_params(labelsize=11)
+    ax.xaxis.label.set_size(12)
+    ax.yaxis.label.set_size(12)
     ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y / 1000:g}"))
     ax.grid(alpha=0.25)
 
     handles, labels = ax.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.52, 0.992), ncols=3, frameon=False)
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.55, 1), ncols=3, fontsize=12, frameon=False)
+
+    def save_figure(figure, name):
+        for suffix in ("pdf", "png"):
+            figure.savefig(out / f"{name}.{suffix}", dpi=200)
+        plt.close(figure)
 
     with plt.rc_context({"hatch.linewidth": 0.45}):
         if has_revisits:
-            rows = {variant: {row["uid"]: row for row in result["requests_detail"]}
-                    for variant, result in results.items()}
             plot_revisit_breakdown(fig, layout[1], history_breakdown, VARIANTS, DEEP_REVISIT_TOKENS)
-            plot_revisit_density(fig, layout[2], rows, history_groups, VARIANTS)
-        for suffix in ("pdf", "png"):
-            fig.savefig(out / f"online_analysis.{suffix}", dpi=200)
-    plt.close(fig)
+        save_figure(fig, "online_analysis")
 
-
-def plot_checkpoint_spacing(results, out):
-    import numpy as np
-    from matplotlib import pyplot as plt
-
-    def node_points(node):
-        ckpts = [e for e in node["entries"] if e["kind"] == "checkpoint"]
-        if len(ckpts) < 3:
-            return np.empty((0, 2), dtype=float)
-        spans = [e["end"] - e["begin"] for e in ckpts]
-        if max(spans) < 1024:
-            return np.empty((0, 2), dtype=float)
-        end = node["end"]
-        pts = []
-        for e in ckpts:
-            h = e["end"] - e["begin"]
-            a = end - 0.5 * (e["begin"] + e["end"])
-            if a > 0 and h > 0:
-                pts.append((a, h))
-        return np.asarray(pts, dtype=float) if pts else np.empty((0, 2), dtype=float)
-
-    def fit_loglog(pts):
-        x, y = np.log(pts[:, 0]), np.log(pts[:, 1])
-        slope, intercept = np.polyfit(x, y, 1)
-        pred = intercept + slope * x
-        ss_res = float(np.sum((y - pred) ** 2))
-        ss_tot = float(np.sum((y - np.mean(y)) ** 2))
-        r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
-        return float(slope), float(intercept), r2
-
-    d_by_sha = {n["prefix_sha256"]: n for n in results["default"].get("final_layout", [])}
-    o_by_sha = {n["prefix_sha256"]: n for n in results["online"].get("final_layout", [])}
-    candidates = []
-    for sha in set(d_by_sha) & set(o_by_sha):
-        dn, on = d_by_sha[sha], o_by_sha[sha]
-        pts_d, pts_o = node_points(dn), node_points(on)
-        if len(pts_d) < 3 or len(pts_o) < 3:
-            continue
-        slope_o, intercept_o, r2_o = fit_loglog(pts_o)
-        if slope_o <= 0 or r2_o < 0.5:
-            continue
-        span = dn["end"] - dn["begin"]
-        candidates.append((len(pts_o) > len(pts_d), r2_o, span, sha, dn, pts_d, pts_o, slope_o, intercept_o))
-    if not candidates:
-        return
-    # Prefer matched prefixes where Online retains more checkpoints, with clean power-law fit and longest span.
-    candidates.sort(key=lambda item: (item[0], item[1] > 0.6, item[2]), reverse=True)
-    selected = candidates[:2]
-
-    ncols = len(selected)
-    fig, axes = plt.subplots(1, ncols, figsize=(3.9 * ncols, 3.3), layout="constrained", sharey=True)
-    if ncols == 1:
-        axes = [axes]
-
-    for idx, (ax, item) in enumerate(zip(axes, selected, strict=True)):
-        _, _, _, _, dn, pts_d, pts_o, slope_o, intercept_o = item
-        end_k = dn["end"] / 1000
-        ax.scatter(pts_d[:, 0] / 1000, pts_d[:, 1] / 1000, s=46, alpha=0.85,
-                   color=DEFAULT_COLOR, marker="o", label=f"Default ({len(pts_d)} ckpts)", zorder=3)
-        ax.scatter(pts_o[:, 0] / 1000, pts_o[:, 1] / 1000, s=52, alpha=0.90,
-                   color=ONLINE_COLOR, marker="^", label=f"Online ({len(pts_o)} ckpts)", zorder=4)
-
-        xs = np.geomspace(pts_o[:, 0].min(), pts_o[:, 0].max(), 100)
-        ys = np.exp(intercept_o + slope_o * np.log(xs))
-        ax.plot(xs / 1000, ys / 1000, color=ONLINE_COLOR, linestyle="-", linewidth=1.8,
-                label=f"Online fit: $h \\propto a^{{{slope_o:.2f}}}$")
-
-        xs_ref = np.geomspace(min(pts_d[:, 0].min(), pts_o[:, 0].min()),
-                              max(pts_d[:, 0].max(), pts_o[:, 0].max()), 50)
-        # Anchor Default k=2 reference line (slope 1.0) at the geometric mean of Default points.
-        c_ref = np.exp(np.mean(np.log(pts_d[:, 1]) - np.log(pts_d[:, 0])))
-        ax.plot(xs_ref / 1000, (c_ref * xs_ref) / 1000, color=DEFAULT_COLOR, linestyle="--",
-                linewidth=1.5, label="Default ($k=2$): $h \\propto a^{1.0}$")
-
-        ax.set_xscale("log")
-        ax.set_yscale("log")
-        tag = chr(ord("A") + idx)
-        ax.set_title(f"Session {tag} (prefix {end_k:.0f}K tokens)", fontsize=9.5)
-        ax.set_xlabel("Distance from prefix tail $a$ (k tokens)")
-        if idx == 0:
-            ax.set_ylabel("Checkpoint spacing $h$ (k tokens)")
-        ax.grid(True, which="major", alpha=0.25)
-        ax.legend(fontsize=7.6, frameon=True, framealpha=0.92, loc="upper left")
-
-    for suffix in ("pdf", "png"):
-        fig.savefig(out / f"checkpoint_spacing.{suffix}", dpi=200)
-    plt.close(fig)
+    if has_revisits:
+        rows = {variant: {row["uid"]: row for row in result["requests_detail"]}
+                for variant, result in results.items()}
+        density = plt.figure(figsize=(10.5, 4.45))
+        plot_revisit_density(density, rows, history_groups, VARIANTS)
+        save_figure(density, "revisit_density")
 
 
 def analyze_history_groups(results, history_groups):
@@ -487,14 +409,10 @@ def main():
         raise RuntimeError(f"Expected {case['tree_count']} sessions, found {len(sessions)}")
     history, digest = trace.path, trace.sha256()
     records, depths = describe_history(trace.requests)
-    history_groups = {}
-    for uid, depth in depths.items():
-        if depth == 0:
-            history_groups[uid] = "continuation"
-        elif depth < DEEP_REVISIT_TOKENS:
-            history_groups[uid] = "shallow_revisit"
-        else:
-            history_groups[uid] = "deep_revisit"
+    history_groups = {
+        uid: "shallow_revisit" if depth < DEEP_REVISIT_TOKENS else "deep_revisit"
+        for uid, depth in depths.items()
+    }
     if not any(record[0] for record in records.values()):
         raise RuntimeError("Selected workload has no reusable historical prefix")
     del trace
@@ -532,7 +450,6 @@ def main():
         "backtrack_depth_reference": "deepest_completed_descendant", "history_breakdown": history_breakdown,
     }, indent=2) + "\n")
     plot(results, out, len(records), history_breakdown, history_groups)
-    plot_checkpoint_spacing(results, out)
     write_report(out, summary, history_breakdown)
     print(out / "report.md")
 

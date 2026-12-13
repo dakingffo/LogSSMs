@@ -111,13 +111,15 @@ def plot_kernel(axis, results: list[dict]) -> None:
             [value - bottom for value in heights], width * 0.9, bottom=bottom, color=color,
             label=label,
         )
-        axis.bar_label(bars, labels=[number(value) for value in heights], padding=3, fontsize=8)
+        axis.bar_label(bars, labels=[number(value) for value in heights], padding=2, fontsize=8)
     axis.set(yscale="log", ylim=(bottom, max(values) * 2.1), ylabel="P50 latency (ms)", xlabel="Context length")
     axis.set_xticks(range(len(results)), [context_label(row["context_length"]) for row in results])
-    axis.legend(ncols=len(SERIES), loc="lower center", bbox_to_anchor=(0.5, 1))
+    axis.legend(ncols=len(SERIES), loc="lower center", bbox_to_anchor=(0.5, 1), borderpad=0, borderaxespad=0.15)
 
 
 def plot_stage_times(axis, samples: dict, labels: dict, color: str) -> None:
+    from matplotlib.transforms import offset_copy
+
     rows = [(label, samples[key]) for key, label in labels.items() if key in samples]
     if not rows:
         axis.text(0.5, 0.5, "No matching profile samples", ha="center", va="center",
@@ -133,7 +135,9 @@ def plot_stage_times(axis, samples: dict, labels: dict, color: str) -> None:
     axis.set_yticks(positions, labels)
     axis.invert_yaxis()
     axis.legend((median_bar, p95_marker, p99_marker), ("P50", "P95", "P99"),
-                ncols=3, loc="lower center", bbox_to_anchor=(0.5, -0.45))
+                ncols=3, loc="upper center", bbox_to_anchor=(0.5, 0),
+                bbox_transform=offset_copy(axis.transAxes, fig=axis.figure, y=-33, units="points"),
+                borderaxespad=0, borderpad=0, columnspacing=1.1, handlelength=1.6, handletextpad=0.4)
 
 
 def plot_serving(decode_axis, cpu_axis, overhead: dict) -> None:
@@ -161,11 +165,12 @@ def render(out_dir: Path, kernel: dict, overhead: dict | None) -> None:
         "axes.spines.top": False, "axes.spines.right": False, "axes.axisbelow": True,
         "grid.color": "#dce2e8", "grid.linewidth": 0.65, "pdf.fonttype": 42,
     }):
-        figure = plt.figure(figsize=(6.4, 2.8 if overhead is None else 5.4), layout="constrained")
+        figure = plt.figure(figsize=(6.4, 2.8 if overhead is None else 3.7), layout="constrained")
         if overhead is None:
             axis = figure.subplots()
         else:
-            grid = figure.add_gridspec(2, 2, height_ratios=(1.1, 1))
+            figure.get_layout_engine().set(h_pad=0.03, hspace=0.02)
+            grid = figure.add_gridspec(2, 2, height_ratios=(1.25, 1))
             axis = figure.add_subplot(grid[0, :])
             decode_axis = figure.add_subplot(grid[1, 0])
             cpu_axis = figure.add_subplot(grid[1, 1])

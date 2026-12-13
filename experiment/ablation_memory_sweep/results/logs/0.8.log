@@ -1,0 +1,42 @@
+Starting 0.8 with 290,953 frames, 71.03 GiB per rank
+50/1648 completed, 65 admitted, hit=71.6441%, historical=99.9939%, prefill=1,673,760, historical_recompute=260
+100/1648 completed, 115 admitted, hit=83.0385%, historical=99.9912%, prefill=1,861,920, historical_recompute=800
+150/1648 completed, 165 admitted, hit=87.8683%, historical=99.9911%, prefill=1,965,008, historical_recompute=1,270
+Heartbeat {"iteration": 5724, "completed": 182, "total": 1648, "pending": 0, "running": 16, "head": null, "active_operation": null}
+200/1648 completed, 215 admitted, hit=90.2541%, historical=99.9912%, prefill=2,068,384, historical_recompute=1,681
+250/1648 completed, 264 admitted, hit=91.3861%, historical=99.9905%, prefill=2,118,080, historical_recompute=2,125
+300/1648 completed, 315 admitted, hit=91.9858%, historical=99.9903%, prefill=2,344,544, historical_recompute=2,610
+350/1648 completed, 365 admitted, hit=91.7862%, historical=99.9890%, prefill=2,675,568, historical_recompute=3,303
+400/1648 completed, 415 admitted, hit=91.9995%, historical=99.9885%, prefill=2,791,088, historical_recompute=3,700
+450/1648 completed, 465 admitted, hit=92.3068%, historical=99.9879%, prefill=2,843,392, historical_recompute=4,128
+Heartbeat {"iteration": 14108, "completed": 489, "total": 1648, "pending": 1, "running": 13, "head": {"uid": 483, "tag": "0c54a60c5326c0e47ecb2e0fec90dc56:32", "input_tokens": 125536, "output_cap": 1024}, "active_operation": {"call": 15143, "iteration": 14108, "operation": "eviction_plan", "batch_size": 1, "elapsed_ms": 30.7}}
+500/1648 completed, 512 admitted, hit=92.1429%, historical=99.9876%, prefill=3,113,968, historical_recompute=4,512
+550/1648 completed, 560 admitted, hit=92.6035%, historical=99.9876%, prefill=3,148,048, historical_recompute=4,895
+600/1648 completed, 610 admitted, hit=93.0256%, historical=99.9875%, prefill=3,202,288, historical_recompute=5,351
+650/1648 completed, 659 admitted, hit=93.3851%, historical=99.9846%, prefill=3,278,960, historical_recompute=7,118
+700/1648 completed, 709 admitted, hit=93.7426%, historical=99.9634%, prefill=3,333,792, historical_recompute=18,291
+750/1648 completed, 757 admitted, hit=94.1003%, historical=99.9652%, prefill=3,388,224, historical_recompute=18,822
+Heartbeat {"iteration": 27691, "completed": 759, "total": 1648, "pending": 0, "running": 8, "head": null, "active_operation": null}
+800/1648 completed, 807 admitted, hit=94.4662%, historical=99.9673%, prefill=3,441,008, historical_recompute=19,243
+850/1648 completed, 857 admitted, hit=94.8560%, historical=99.9691%, prefill=3,458,400, historical_recompute=19,703
+900/1648 completed, 906 admitted, hit=95.0006%, historical=99.9708%, prefill=3,625,328, historical_recompute=20,116
+950/1648 completed, 955 admitted, hit=95.2919%, historical=99.9723%, prefill=3,665,008, historical_recompute=20,584
+Heartbeat {"iteration": 42426, "completed": 985, "total": 1648, "pending": 0, "running": 6, "head": null, "active_operation": null}
+1000/1648 completed, 1004 admitted, hit=95.5775%, historical=99.9736%, prefill=3,698,960, historical_recompute=21,110
+1050/1648 completed, 1054 admitted, hit=95.8669%, historical=99.9750%, prefill=3,719,552, historical_recompute=21,546
+1100/1648 completed, 1103 admitted, hit=96.1294%, historical=99.9763%, prefill=3,742,144, historical_recompute=22,028
+1150/1648 completed, 1153 admitted, hit=96.3037%, historical=99.9692%, prefill=3,821,728, historical_recompute=30,716
+Heartbeat {"iteration": 66823, "completed": 1187, "total": 1648, "pending": 0, "running": 2, "head": null, "active_operation": null}
+1200/1648 completed, 1201 admitted, hit=96.4582%, historical=99.9703%, prefill=3,863,600, historical_recompute=31,214
+1250/1648 completed, 1250 admitted, hit=96.5130%, historical=99.9706%, prefill=3,995,136, historical_recompute=32,557
+Heartbeat {"iteration": 114667, "completed": 1284, "total": 1648, "pending": 0, "running": 0, "head": null, "active_operation": {"call": 116565, "iteration": 114667, "operation": "eviction_plan", "batch_size": 1, "elapsed_ms": 0.6}}
+1300/1648 completed, 1300 admitted, hit=96.5915%, historical=99.9663%, prefill=4,175,376, historical_recompute=39,875
+1350/1648 completed, 1350 admitted, hit=96.8290%, historical=99.9685%, prefill=4,197,408, historical_recompute=40,402
+1400/1648 completed, 1400 admitted, hit=96.9710%, historical=99.9689%, prefill=4,231,424, historical_recompute=42,165
+Heartbeat {"iteration": 167920, "completed": 1424, "total": 1648, "pending": 0, "running": 1, "head": null, "active_operation": null}
+1450/1648 completed, 1450 admitted, hit=97.0292%, historical=99.9693%, prefill=4,253,056, historical_recompute=42,675
+1500/1648 completed, 1500 admitted, hit=97.1285%, historical=99.9701%, prefill=4,263,248, historical_recompute=43,090
+1550/1648 completed, 1550 admitted, hit=97.2443%, historical=99.9711%, prefill=4,270,896, historical_recompute=43,530
+Heartbeat {"iteration": 221454, "completed": 1560, "total": 1648, "pending": 0, "running": 1, "head": null, "active_operation": null}
+1600/1648 completed, 1600 admitted, hit=97.3700%, historical=99.9723%, prefill=4,280,048, historical_recompute=43,900
+{"ratio": 0.8, "requests": 1648, "totals": {"verified_parent_prefixes": 1481, "historical_kv_gap": 14638, "historical_state_gap": 29664, "historical_cacheable_kv_gap": 0, "historical_alignment_gap": 14638, "rebuilt_state_tokens_on_existing_kv": 29664, "input_tokens": 172123504, "recoverable_tokens": 167815856, "historical_recompute_tokens": 44302, "prefill_tokens": 4307648, "history_tokens": 167860158, "history_hit_tokens": 167815856}, "historical_hit_rate": 0.9997360779322035, "evictions": {"eviction_rounds": 37071, "pressure_dropped_checkpoints": 14949, "pressure_pruned_checkpoints": 341, "evicted_kv_tokens": 1752432, "released_state_slots_from_eviction": 16266, "prefill_chunk_materializations": 12590, "prefill_chunk_merges": 11149}}

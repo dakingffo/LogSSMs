@@ -26,17 +26,17 @@ from matplotlib.ticker import PercentFormatter, StrMethodFormatter
 
 _ROOT = Path(__file__).resolve().parent
 _CONCURRENCY_MARKERS = {16: "o", 32: "s", 48: "^", 64: "D"}
-_SLO_SCALES = tuple(step / 20 for step in range(10, 41))
+_TTFT_SCALES = tuple(step / 20 for step in range(10, 41))
 
 
 def _load_points(
-    parser: ArgumentParser, directories: list[Path], args: Namespace, tpot_slo_ms: float,
+    parser: ArgumentParser, directories: list[Path], args: Namespace,
     *, sensitivity: bool = False,
 ) -> tuple[list[int], dict[str, dict[int, dict]]]:
     points: dict[str, dict[int, dict]] = {}
     fingerprints: dict[int, str] = {}
-    scales = _SLO_SCALES if sensitivity else (1.0,)
-    slo_limits = tuple((args.slo_ttft_ms * scale, tpot_slo_ms * scale) for scale in scales)
+    scales = _TTFT_SCALES if sensitivity else (1.0,)
+    ttft_limits = tuple(args.slo_ttft_ms * scale for scale in scales)
     for directory in directories:
         report_path = directory / "report.json"
         history_path = directory / "history.json"
@@ -67,9 +67,9 @@ def _load_points(
         if not steady_ttfts:
             parser.error(f"No TTFT samples after {args.cold_start_s}s: {history_path}")
         total_tokens, slo_tokens = _window_output_counts(
-            reqs, window_start, window_end, slo_limits,
+            reqs, window_start, window_end, ttft_limits,
         )
-        goodput = {scale: tokens / duration for scale, tokens in zip(scales, slo_tokens, strict=True)}
+        goodput = {limit: tokens / duration for limit, tokens in zip(ttft_limits, slo_tokens, strict=True)}
 
         conts = [r for r in reqs if r["expected_reusable_len"] > 0]
         req_hit_rate = (
@@ -97,7 +97,7 @@ def _load_points(
         print(f"{_SUMMARY_ENGINE_STYLES.get(engine_key, (engine_key,))[0]}, concurrency {concurrency}")
         print_cache_stats(stats)
         print(f"Steady-window throughput {total_tokens / duration:,.1f} tok/s, "
-              f"SLO goodput {goodput[1.0]:,.1f} tok/s")
+              f"Goodput (TTFT <= {args.slo_ttft_ms:g} ms) {goodput[args.slo_ttft_ms]:,.1f} tok/s")
 
     return sorted(fingerprints), points
 
@@ -231,7 +231,7 @@ def _draw_throughput(ax_tput, counts, points, styles, args):
     c_tput = args.throughput_concurrency if args.throughput_concurrency in counts else counts[-1]
     tput_engines = [e for e in styles if c_tput in points.get(e, {})]
     tput_vals = [points[e][c_tput]["throughput"] for e in tput_engines]
-    gput_vals = [points[e][c_tput]["goodput"][1.0] for e in tput_engines]
+    gput_vals = [points[e][c_tput]["goodput"][args.slo_ttft_ms] for e in tput_engines]
     tput_colors = [styles[e][1] for e in tput_engines]
     tput_hatches = [styles[e][2] for e in tput_engines]
     tput_labels = [styles[e][0] for e in tput_engines]
@@ -252,17 +252,17 @@ def _draw_throughput(ax_tput, counts, points, styles, args):
                 edgecolor="#222222", linewidth=0.55, hatch=hat, zorder=3,
             )
         weight = "bold" if e == "logssms" else "normal"
-        goodput_share = gval / tval if tval else 0.0
         ax_tput.text(
             x_i,
             tval + max(tput_vals) * 0.02,
-            f"{tval:,.0f}\n({goodput_share:.1%})",
+            f"{tval:,.0f}\n({gval:,.0f})",
             ha="center", va="bottom", fontsize=7.2, fontweight=weight, color="#111111",
             linespacing=1.08,
         )
     tput_shade_handles = [
-        Patch(facecolor="#3a424e", edgecolor="#222222", linewidth=0.55, label="Goodput (% of total)"),
         Patch(facecolor="#d1d6de", edgecolor="#222222", linewidth=0.55, label="Total"),
+        Patch(facecolor="#3a424e", edgecolor="#222222", linewidth=0.55,
+              label=f"Goodput (≤{args.slo_ttft_ms:g} ms)"),
     ]
     ax_tput.legend(
         handles=tput_shade_handles, loc="upper right", ncol=2, fontsize=7.3,
@@ -281,22 +281,21 @@ def _draw_throughput(ax_tput, counts, points, styles, args):
 
 def _draw_slo_sensitivity(ax, counts, points, styles, args):
     concurrency = args.throughput_concurrency if args.throughput_concurrency in counts else counts[-1]
+    target = args.slo_ttft_ms
     for engine, (_, color, _) in styles.items():
         if concurrency not in points.get(engine, {}):
             continue
         goodput = points[engine][concurrency]["goodput"]
-        ax.step(_SLO_SCALES, [goodput[scale] for scale in _SLO_SCALES],
-                where="post", color=color, linewidth=1.5)
-        ax.scatter(1.0, goodput[1.0], color=color, s=16, zorder=3)
-    ax.axvline(1.0, color="#aab3bf", linewidth=0.9, linestyle="--")
+        ax.step(list(goodput), list(goodput.values()), where="post", color=color, linewidth=1.5)
+        ax.scatter(target, goodput[target], color=color, s=16, zorder=3)
+    ax.axvline(target, color="#aab3bf", linewidth=0.9, linestyle="--")
     ax.set(
-        xlabel=f"SLO scale (1× = {args.slo_ttft_ms:g} ms TTFT / {args.sharegpt_slo_tpot_ms:g} ms TPOT)",
+        xlabel="TTFT SLO (ms)",
         ylabel="Goodput (tok/s)",
         ylim=(0, None),
-        xlim=(_SLO_SCALES[0], _SLO_SCALES[-1]),
-        xticks=(0.5, 1.0, 1.5, 2.0),
+        xlim=(target * _TTFT_SCALES[0], target * _TTFT_SCALES[-1]),
+        xticks=[target * scale for scale in (0.5, 1.0, 1.5, 2.0)],
     )
-    ax.xaxis.set_major_formatter(StrMethodFormatter("{x:g}×"))
     ax.yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
     ax.set_title(f"ShareGPT SLO Sensitivity (C = {concurrency})", pad=5)
 
@@ -370,13 +369,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sharegpt-runs", nargs="+", type=Path)
     parser.add_argument("--out-dir", type=Path, default=_ROOT / "figures")
     parser.add_argument("--cold-start-s", type=float, default=0.5,
-                        help="Initial period exempt from the goodput TTFT target (seconds)")
+                        help="Exclude requests submitted in this initial period from TTFT and output rates (seconds)")
     parser.add_argument("--ttft-ymax", type=float, default=900.0,
                         help="TTFT plot cap (ms) before annotating the measured value")
     parser.add_argument("--throughput-concurrency", type=int, default=64)
     parser.add_argument("--slo-ttft-ms", type=float, default=250.0)
-    parser.add_argument("--oassat-slo-tpot-ms", type=float, default=40.0)
-    parser.add_argument("--sharegpt-slo-tpot-ms", type=float, default=50.0)
     args = parser.parse_args(argv)
 
     if args.oassat_runs is None and args.sharegpt_runs is None:
@@ -389,16 +386,16 @@ def main(argv: list[str] | None = None) -> int:
             if run.is_dir()
         )
     datasets = {}
-    for name, title, directories, tpot_slo_ms in (
-        ("oasst2", "OASST2", args.oassat_runs, args.oassat_slo_tpot_ms),
-        ("sharegpt", "ShareGPT", args.sharegpt_runs, args.sharegpt_slo_tpot_ms),
+    for name, title, directories in (
+        ("oasst2", "OASST2", args.oassat_runs),
+        ("sharegpt", "ShareGPT", args.sharegpt_runs),
     ):
         if directories is None:
             continue
         if not directories:
             parser.error(f"No {title} run directories found. Supply the run paths explicitly.")
         counts, points = _load_points(
-            parser, directories, args, tpot_slo_ms, sensitivity=name == "sharegpt",
+            parser, directories, args, sensitivity=name == "sharegpt",
         )
         datasets[name] = title, counts, points
 
