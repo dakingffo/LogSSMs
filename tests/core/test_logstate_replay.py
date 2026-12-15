@@ -69,7 +69,7 @@ def test_replay_recovers_an_existing_kv_prefix(tmp_path, mode, repeat, hit_mater
         assert all(a["end"] <= b["begin"] for a, b in zip(entries, entries[1:]))
 
 
-@pytest.mark.parametrize("mode", ["default", "online"])
+@pytest.mark.parametrize("mode", ["default", "online", "online_fixed_k"])
 def test_replay_uses_production_lifecycle_under_pressure(tmp_path, monkeypatch, mode):
     from collections import Counter
     from logssms.cache.logstate.manager import LogStateCacheManager
@@ -118,6 +118,8 @@ def test_replay_uses_production_lifecycle_under_pressure(tmp_path, monkeypatch, 
     assert result["forward_batches"]["mixed"] > 0
     assert result["forward_batches"]["decode"] > 0
     assert result["evictions"]["eviction_rounds"] > 0
+    assert result["eviction_stats"]["reclaim_calls"] > 0
+    assert result["enable_exponent_fitting"] == (mode != "online_fixed_k")
     assert result["totals"]["verified_parent_prefixes"] == 10
     assert result["hit_rate"] > 0
     assert calls["init_with_handle"] == 15

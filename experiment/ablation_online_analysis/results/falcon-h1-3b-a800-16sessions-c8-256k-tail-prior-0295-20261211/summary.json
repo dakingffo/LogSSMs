@@ -58,16 +58,18 @@
       "final_checkpoint_gib": 18.095703125,
       "hit_rate": 0.9506081212356713,
       "historical_hit_rate": 0.9907416263411132,
+      "historical_hit_tokens": 92999040,
       "historical_recompute_tokens": 869066,
       "model_prefill_tokens": 4881024,
-      "exponent_fits": 0,
+      "exponent_fits": null,
       "reclamation_rounds": 630,
       "evicted_kv_tokens": 0,
       "min_free_frames": 0,
       "peak_session_inflight": 5,
       "marconi_alpha": 0.0,
       "historical_recompute_p95": 3584,
-      "historical_recompute_p99": 23104
+      "historical_recompute_p99": 23104,
+      "reduction_vs_default_pct": -281.03727217323825
     },
     "default": {
       "peak_state_gib": 56.135986328125,
@@ -75,16 +77,44 @@
       "final_checkpoint_gib": 9.80712890625,
       "hit_rate": 0.9612855385013924,
       "historical_hit_rate": 0.9975702183657568,
+      "historical_hit_tokens": 93640027,
       "historical_recompute_tokens": 228079,
       "model_prefill_tokens": 3825856,
-      "exponent_fits": 0,
+      "exponent_fits": null,
       "reclamation_rounds": 24816,
       "evicted_kv_tokens": 1476352,
       "min_free_frames": 0,
       "peak_session_inflight": 5,
       "marconi_alpha": null,
       "historical_recompute_p95": 1465,
-      "historical_recompute_p99": 5120
+      "historical_recompute_p99": 5120,
+      "reduction_vs_default_pct": 0.0
+    },
+    "online_fixed_k": {
+      "peak_state_gib": 56.14501953125,
+      "final_log_gib": 4.932861328125,
+      "final_checkpoint_gib": 12.09228515625,
+      "hit_rate": 0.9617719059646396,
+      "historical_hit_rate": 0.9979266333551036,
+      "historical_hit_tokens": 93673483,
+      "historical_recompute_tokens": 194623,
+      "model_prefill_tokens": 3777792,
+      "exponent_fits": null,
+      "reclamation_rounds": 24510,
+      "evicted_kv_tokens": 1613664,
+      "min_free_frames": 0,
+      "peak_session_inflight": 5,
+      "marconi_alpha": null,
+      "enable_exponent_fitting": false,
+      "eviction_stats": {
+        "reclaim_calls": 9058,
+        "materializations": 17479,
+        "leaf_evictions": 447,
+        "materialized_then_evicted_same_reclaim": 64
+      },
+      "historical_recompute_p95": 1344,
+      "historical_recompute_p99": 3584,
+      "reduction_vs_default_pct": 14.668601668720049
     },
     "online": {
       "peak_state_gib": 56.119873046875,
@@ -92,18 +122,31 @@
       "final_checkpoint_gib": 11.3623046875,
       "hit_rate": 0.9619313839777216,
       "historical_hit_rate": 0.9981778795025437,
+      "historical_hit_tokens": 93697067,
       "historical_recompute_tokens": 171039,
       "model_prefill_tokens": 3762032,
-      "exponent_fits": 0,
+      "exponent_fits": null,
       "reclamation_rounds": 24683,
       "evicted_kv_tokens": 1631120,
       "min_free_frames": 0,
       "peak_session_inflight": 5,
       "marconi_alpha": null,
+      "enable_exponent_fitting": true,
+      "eviction_stats": {
+        "reclaim_calls": 9238,
+        "materializations": 17386,
+        "leaf_evictions": 486,
+        "materialized_then_evicted_same_reclaim": 37
+      },
       "historical_recompute_p95": 1280,
-      "historical_recompute_p99": 3520
+      "historical_recompute_p99": 3520,
+      "reduction_vs_default_pct": 25.008878502624093
     }
   },
+  "requests": 962,
+  "requests_with_history": 876,
+  "verified_parent_prefixes": 681,
+  "history_tokens": 93868106,
   "deep_revisit_threshold_tokens": 1024,
   "backtrack_depth_reference": "deepest_completed_descendant",
   "history_breakdown": {
@@ -120,6 +163,11 @@
           "historical_recompute": 116143,
           "historical_kv_gap": 69391,
           "historical_state_gap": 46752
+        },
+        "online_fixed_k": {
+          "historical_recompute": 74959,
+          "historical_kv_gap": 22559,
+          "historical_state_gap": 52400
         },
         "online": {
           "historical_recompute": 79215,
@@ -147,6 +195,11 @@
           "historical_recompute": 111936,
           "historical_kv_gap": 480,
           "historical_state_gap": 111456
+        },
+        "online_fixed_k": {
+          "historical_recompute": 119664,
+          "historical_kv_gap": 480,
+          "historical_state_gap": 119184
         },
         "online": {
           "historical_recompute": 91824,

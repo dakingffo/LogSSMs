@@ -14,6 +14,7 @@ from experiment.utils.metrics import (
     _SUMMARY_ENGINE_ORDER,
     _SUMMARY_ENGINE_STYLES,
     _agentic_hit_curve,
+    _request_tpot_ms,
 )
 
 matplotlib.use("Agg")
@@ -40,7 +41,7 @@ _STYLE = {
 }
 
 
-def _load_runs(parser, name, directories):
+def _load_runs(parser, name, directories, *, slo_tpot_ms: float | None = 50.0):
     if not directories:
         parser.error(f"No completed runs found for {name}. Supply its run directories.")
     points, fingerprints = {}, {}
@@ -69,10 +70,18 @@ def _load_runs(parser, name, directories):
             parser.error(f"Duplicate {name} {engine} run at concurrency {concurrency}: {report_path}")
         start = min(record["dispatched_at"] for record in records) + 0.5
         measured = [record for record in records if record["dispatched_at"] >= start]
-        ttft = sorted(record["tics"][1] - record["tics"][0] for record in measured if len(record["tics"]) > 3)
+        ttft = sorted(
+            record["tics"][1] - record["tics"][0]
+            for record in measured
+            if len(record["tics"]) > 3
+            and (slo_tpot_ms is None or _request_tpot_ms(record["tics"]) <= slo_tpot_ms)
+        )
         duration = max((record["tics"][-1] for record in measured), default=start) - start
         if not ttft or not 0 < duration < float("inf"):
             parser.error(f"No TTFT samples at least 0.5 seconds after first submission: {history_path}")
+        gp250 = bisect_right(ttft, 0.25) / duration
+        gp1000 = bisect_right(ttft, 1.0) / duration
+        print(f"{name} {engine} C={concurrency}: Goodput@0.25s={gp250:.4f} req/s, Goodput@1.0s={gp1000:.4f} req/s")
         group[concurrency] = {
             "hit_curve": _agentic_hit_curve(records),
             "ttft_seconds": ttft,
@@ -154,7 +163,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cctraces-runs", nargs="+", type=Path, help="Completed Claude Code runs")
     parser.add_argument("--freeinference-runs", nargs="+", type=Path, help="Completed FreeInference runs")
     parser.add_argument("--out-dir", type=Path, default=_ROOT / "figures")
+    parser.add_argument("--slo-tpot-ms", type=float, default=50.0)
     args = parser.parse_args(argv)
+    slo_tpot_ms = args.slo_tpot_ms if args.slo_tpot_ms and args.slo_tpot_ms > 0 else None
 
     datasets = []
     for name, dataset, directories, sampled_concurrency in (
@@ -165,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if directories is None:
             directories = sorted(path.parent for path in (_ROOT / dataset / "results").glob("*/report.json"))
-        concurrency, points = _load_runs(parser, name, directories)
+        concurrency, points = _load_runs(parser, name, directories, slo_tpot_ms=slo_tpot_ms)
         datasets.append((name, concurrency, points, sampled_concurrency))
 
     rank = {engine: index for index, engine in enumerate(_SUMMARY_ENGINE_ORDER)}

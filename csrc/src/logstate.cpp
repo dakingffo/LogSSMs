@@ -184,13 +184,19 @@ class OnlineAnalysisScheduler {
   int64_t chunk_materializations = 0, chunk_merges = 0;
   int64_t stat_eviction_rounds = 0, stat_pressure_dropped_checkpoints = 0;
   int64_t stat_pressure_pruned_checkpoints = 0, stat_evicted_kv_tokens = 0, stat_released_slots_eviction = 0;
+  int64_t reclaim_calls = 0, materializations = 0, leaf_evictions = 0;
+  int64_t materialized_then_evicted_same_reclaim = 0;
+  bool reclaim_in_progress = false;
+  std::unordered_set<int64_t> reclaim_materialized_nodes;
 
   OnlineAnalysisScheduler(std::shared_ptr<AllocatorCore> alloc_, int32_t g, int32_t ps,
                bool enable_merge_adj, int32_t min_sampling_len, double max_exp,
-               int32_t half_life, bool enable_hit_mat)
+               int32_t half_life, bool enable_hit_mat, bool enable_exponent_fitting,
+               double prior_exposure, double prior_tail_alpha)
       : alloc(std::move(alloc_)),
         tree(g, ps, alloc->materialize_log_count, alloc.get()),
-        reuse(g, min_sampling_len, half_life, max_exp, enable_merge_adj),
+        reuse(g, min_sampling_len, half_life, max_exp, enable_merge_adj, enable_exponent_fitting,
+              prior_exposure, prior_tail_alpha),
         planner(tree, *alloc, reuse),
         enable_hit_materialization(enable_hit_mat) {
     if (enable_merge_adj) {
@@ -384,12 +390,13 @@ Result make_allocator_ffi(Int num_frames, Int frame_bytes, Int payload_bytes,
   return r;
 }
 
-Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min_sampling_len,
-                     double max_exp, Int half_life, bool enable_hit_mat) {
+Result make_core_with_reuse_priors_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min_sampling_len,
+                                      double max_exp, Int half_life, bool enable_hit_mat,
+                                      bool enable_exponent_fitting, double prior_exposure, double prior_tail_alpha) {
   auto core = std::make_shared<OnlineAnalysisScheduler>(
       alloc_registry().get(alloc_id), static_cast<int32_t>(g), static_cast<int32_t>(ps),
       enable_merge_adj, static_cast<int32_t>(min_sampling_len), max_exp,
-      static_cast<int32_t>(half_life), enable_hit_mat);
+      static_cast<int32_t>(half_life), enable_hit_mat, enable_exponent_fitting, prior_exposure, prior_tail_alpha);
   Result r;
 
   reg(r, "set_virtual_clock", [core](bool en, Int ns) { core->tree.set_virtual_clock(en, ns); });
@@ -666,8 +673,18 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
         return out;
       });
 
+  reg(r, "begin_reclaim", [core]() {
+    check(!core->reclaim_in_progress, "Reclaim already in progress");
+    core->reclaim_in_progress = true;
+    ++core->reclaim_calls;
+  });
+  reg(r, "end_reclaim", [core]() {
+    core->reclaim_materialized_nodes.clear();
+    core->reclaim_in_progress = false;
+  });
   reg(r, "plan_and_apply_eviction",
       [core](Int np, Int ns, Int nw, const List& dr_l, const List& dc_l, const List& dcan_l) -> Result {
+        if (!core->reclaim_in_progress) ++core->reclaim_calls;
         auto dr = from_list(dr_l), dc = from_list(dc_l);
         std::vector<int32_t> active_rows;
         for (size_t i = 0; i < dr.size(); ++i) {
@@ -697,7 +714,10 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
           const auto& n = core->tree.node(nid);
           ev_toks += n.length;
           pr_ckpts += static_cast<int64_t>(n.checkpoint_slots.size());
+          const int64_t uuid = n.uuid;
           core->tree.prune_leaf(nid);
+          ++core->leaf_evictions;
+          core->materialized_then_evicted_same_reclaim += core->reclaim_materialized_nodes.erase(uuid);
         }
         core->release_cached_kv(plan.kv_releases);
         ++core->stat_eviction_rounds;
@@ -770,12 +790,15 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
     StateEntry cp{static_cast<int32_t>(dest), EntryKind::kCheckpoint, static_cast<int32_t>(b),
                   static_cast<int32_t>(e), static_cast<int32_t>((e - b) / core->tree.granularity), 0};
     core->tree.attach_entry(static_cast<int32_t>(onid), cp, ots);
+    ++core->materializations;
+    if (core->reclaim_in_progress) core->reclaim_materialized_nodes.insert(core->tree.node(onid).uuid);
   };
   reg(r, "finish_pressure_materialization", finish_pressure_materialization);
   reg(r, "finish_pressure_materializations", [finish_pressure_materialization](const Rows& items) {
     for (const auto& item : items)
       finish_pressure_materialization(item[0], item[1], item[2], item[3], item[4]);
   });
+  reg(r, "finish_active_materializations", [core](Int count) { core->materializations += count; });
 
   reg(r, "prepare_decode_replay_counts", [core](const List& rows, const List& clens, Int pad_sz, Int rw) -> List {
     std::vector<Int> counts;
@@ -1175,6 +1198,10 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
 
   reg(r, "eviction_stats", [core]() -> Result {
     Result out;
+    out.Set("reclaim_calls", core->reclaim_calls);
+    out.Set("materializations", core->materializations);
+    out.Set("leaf_evictions", core->leaf_evictions);
+    out.Set("materialized_then_evicted_same_reclaim", core->materialized_then_evicted_same_reclaim);
     out.Set("eviction_rounds", core->stat_eviction_rounds);
     out.Set("prefill_chunk_materializations", core->chunk_materializations);
     out.Set("prefill_chunk_merges", core->chunk_merges);
@@ -1257,8 +1284,24 @@ Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min
   return r;
 }
 
+Result make_core_with_exponent_fitting_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min_sampling_len,
+                                          double max_exp, Int half_life, bool enable_hit_mat,
+                                          bool enable_exponent_fitting) {
+  return make_core_with_reuse_priors_ffi(
+      alloc_id, g, ps, enable_merge_adj, min_sampling_len, max_exp, half_life, enable_hit_mat,
+      enable_exponent_fitting, kPriorExposure, kPriorTailAlpha);
+}
+
+Result make_core_ffi(Int alloc_id, Int g, Int ps, bool enable_merge_adj, Int min_sampling_len,
+                     double max_exp, Int half_life, bool enable_hit_mat) {
+  return make_core_with_exponent_fitting_ffi(
+      alloc_id, g, ps, enable_merge_adj, min_sampling_len, max_exp, half_life, enable_hit_mat, true);
+}
+
 }  // namespace
 }  // namespace logssms
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(make_allocator, logssms::make_allocator_ffi);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(make_core, logssms::make_core_ffi);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(make_core_with_exponent_fitting, logssms::make_core_with_exponent_fitting_ffi);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(make_core_with_reuse_priors, logssms::make_core_with_reuse_priors_ffi);

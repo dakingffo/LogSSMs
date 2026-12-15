@@ -65,7 +65,7 @@ def test_existing_launch_parameters(arch):
     assert tuning.prefill_state_config(1, 16, fp32_gdn=True, chunks=2, arch=arch) == dict(
         BV=32, num_warps=4, num_stages=2
     )
-    assert tuning.gdn_generic_decode_config(1, 128, eager=True, arch=arch) == (16, 1, 3)
+    assert tuning.gdn_generic_decode_config(1, 128, eager=True, arch=arch) == (32, 1, 3)
     assert tuning.gdn_slotted_decode_config(slotted=True, arch=arch) == (32, 1, 3)
     for heads, replay, eager in [
         (191, (64, 16, 4, 2), (128, 16, 1, 1)), (192, (32, 64, 2, 1), (64, 32, 1, 1)),

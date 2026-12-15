@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 
 from logssms.cache.logstate.layout import LOG_STATE_GRANULARITY
 
@@ -60,6 +61,9 @@ class LogStateCacheConfig(BaseCacheConfig):
     max_density_exponent     : float = 16.0
     hit_half_life            : int = 1024
     enable_hit_materialization: bool = True
+    enable_exponent_fitting  : bool = True
+    prior_exposure           : float = 32.0
+    prior_tail_alpha         : float = 0.944
 
     def __post_init__(self) -> None:
         if self.granularity not in LOG_STATE_GRANULARITIES:
@@ -71,6 +75,10 @@ class LogStateCacheConfig(BaseCacheConfig):
             raise ValueError("Minimum sampling length must be positive.")
         if self.max_density_exponent <= 0 or self.hit_half_life <= 0:
             raise ValueError("Density exponent limit and hit half-life must be positive.")
+        if not isfinite(self.prior_exposure) or self.prior_exposure <= 0:
+            raise ValueError("Prior exposure must be finite and positive.")
+        if not 0 < self.prior_tail_alpha < 1:
+            raise ValueError("Prior tail alpha must be between 0 and 1.")
 
     @property
     def prefill_alignment(self) -> int:

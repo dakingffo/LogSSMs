@@ -272,11 +272,17 @@ def _quantile(sorted_vals: list[float], q: float) -> float:
     return sorted_vals[min(len(sorted_vals) - 1, int(len(sorted_vals) * q))]
 
 
+def _request_tpot_ms(tics: list[float]) -> float:
+    count = len(tics) - 3
+    return (tics[-1] - tics[1]) * 1000.0 / (count - 1) if count > 1 else 0.0
+
+
 def _window_output_counts(
     records: list[dict], window_start: float, window_end: float,
     ttft_limits_ms: tuple[float, ...],
+    tpot_limit_ms: float | None = None,
 ) -> tuple[int, list[int]]:
-    """Count in-window output from post-start requests, grouped by TTFT target."""
+    """Count in-window output from post-start requests, grouped by TTFT/TPOT target."""
     total_tokens = 0
     slo_tokens = [0] * len(ttft_limits_ms)
     for record in records:
@@ -288,6 +294,8 @@ def _window_output_counts(
         if not window_tokens:
             continue
         total_tokens += window_tokens
+        if tpot_limit_ms is not None and _request_tpot_ms(tics) > tpot_limit_ms:
+            continue
         ttft_ms = (output_tics[0] - tics[0]) * 1000.0
         for i, limit_ms in enumerate(ttft_limits_ms):
             if ttft_ms <= limit_ms:

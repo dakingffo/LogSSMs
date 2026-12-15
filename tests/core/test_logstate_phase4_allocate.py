@@ -178,13 +178,17 @@ def test_decode_allocates_subset_and_evicts_with_full_batch():
         _sync_clock=Mock(), page_size=32, page_table=torch.zeros(2, 128, dtype=torch.int32),
         state_table=torch.full((2, 128), -1, dtype=torch.int32), _execute_eviction_gpu_cmds=Mock(),
         logstate_pool=SimpleNamespace(segmented_kv=False, write_descriptors_packed=Mock()),
-        _core={"try_allocate_batch": allocate, "plan_and_apply_eviction": evict},
+        _core={"try_allocate_batch": allocate, "plan_and_apply_eviction": evict,
+               "begin_reclaim": Mock(), "end_reclaim": Mock()},
     )
+    manager._reclaim = lambda: LogStateCacheManager._reclaim(manager)
     LogStateCacheManager.allocate(manager, reqs, phase="decode")
     assert len(allocate.call_args_list) == 2
     for attempt in allocate.call_args_list:
         assert attempt.args == ([0], [33], [128], [32], 128)
     evict.assert_called_once_with(1, 1, 0, [0, 1], [31, 27], [1, 1])
+    manager._core["begin_reclaim"].assert_called_once_with()
+    manager._core["end_reclaim"].assert_called_once_with()
     manager._execute_eviction_gpu_cmds.assert_called_once_with(ev)
     assert manager._decode_state == {0: [32, 64, 16, 0, 128], 1: [0, 32, 16, 0, 128]}
     assert manager.page_table[0, 32:64].tolist() == list(range(64, 96))

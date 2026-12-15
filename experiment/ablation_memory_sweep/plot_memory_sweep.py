@@ -232,8 +232,9 @@ def plot_memory_sweep(results, cache_dir, *, extrapolate=False):
     fig = plt.figure(figsize=(7.15, 6.2), layout="constrained")
     layout = fig.add_gridspec(3, 2, height_ratios=(1.13, 0.13, 1))
     ax = fig.add_subplot(layout[0, :])
-    displayed = [row for row in summary if row["ratio"] >= 0.4]
-    xs = np.array([row["ratio"] for row in displayed])
+    displayed = list(summary)
+    gib_by_ratio = {row["ratio"]: row["frame_pool_gib"] for row in displayed}
+    xs = np.array([row["frame_pool_gib"] for row in displayed])
     total = np.array([row["historical_recompute_tokens"] for row in displayed]) / 1000
     kv = np.array([row["kv_gap_tokens"] for row in displayed]) / 1000
     alignment = np.array([row["alignment_gap_tokens"] for row in displayed]) / 1000
@@ -245,11 +246,18 @@ def plot_memory_sweep(results, cache_dir, *, extrapolate=False):
     state = ax.fill_between(xs, kv, total, color="#CFE3F0", label="State-only misses")
     kv_loss = ax.fill_between(xs, alignment, kv, color="#F0DBDF", label="Additional KV misses")
     baseline, = ax.plot(xs, alignment, "--", color="#A16472", lw=1.2, label="KV alignment loss")
-    ax.set(xlabel="Memory ratio", ylabel="Historical recomputation\n(K tokens)",
-           yscale="log", ylim=(min(alignment) * 0.72, max(max(total), max(flash)) * 1.95))
+    step = float(xs[1] - xs[0])
+    split_x = float(0.5 * (xs[0] + xs[1]))
+    x_left = float(xs[0] - 0.35 * step)
+    x_right = float(xs[-1] + 0.35 * step)
+    ax.axvspan(x_left, split_x, color="#f2f4f7", zorder=0)
+    ax.axvline(split_x, color="#b8c2cc", linestyle=":", linewidth=0.9, zorder=1)
+    ax.set(xlabel="Cache capacity per rank (GiB)", ylabel="Historical recomputation\n(tokens)",
+           yscale="log", xlim=(x_left, x_right),
+           ylim=(min(alignment) * 0.72, max(max(total), max(flash)) * 2.8))
     ax.set_xticks(xs, [f"{x:.1f}" for x in xs])
-    ax.yaxis.set_major_locator(FixedLocator([15, 30, 60, 100, 150, 300]))
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:g}"))
+    ax.yaxis.set_major_locator(FixedLocator([15, 50, 150, 500, 2000, 10000]))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x / 1000:g}M" if x >= 1000 else f"{x:g}K"))
     ax.yaxis.set_minor_formatter(NullFormatter())
     ax.set_title("(a) FreeInference C = 16", loc="left", pad=8)
     ax.legend(handles=(total_line, flash_line, state, kv_loss, baseline), ncols=2, frameon=False,
@@ -259,12 +267,14 @@ def plot_memory_sweep(results, cache_dir, *, extrapolate=False):
     legend = fig.add_subplot(layout[1, :])
     legend.axis("off")
     handles = [
-        Line2D([], [], color=color, marker=marker, linestyle="none", ms=5, label=f"{ratio:.1f} Online")
+        Line2D([], [], color=color, marker=marker, linestyle="none", ms=5,
+               label=f"{gib_by_ratio[ratio]:.1f} GiB Online")
         for ratio, (color, marker) in online_styles.items()
     ]
-    handles.append(Line2D([], [], color=default_color, marker="o", linestyle="none", ms=5, label="0.9 Default"))
+    handles.append(Line2D([], [], color=default_color, marker="o", linestyle="none", ms=5,
+                          label=f"{gib_by_ratio[0.9]:.1f} GiB Default"))
     legend.legend(handles=handles, loc="center", frameon=False, ncols=4,
-                  columnspacing=1.6, handletextpad=0.35, fontsize=8.5)
+                  columnspacing=1.1, handletextpad=0.35, fontsize=8.5)
 
     default_points = {key: interval_points(key[2], samples[key]["default"]) for key in selected}
     all_points = np.vstack([points for key in selected for points in (point_clouds[key], default_points[key])])
@@ -288,7 +298,7 @@ def plot_memory_sweep(results, cache_dir, *, extrapolate=False):
         default_scale = np.exp(np.mean(np.log(baseline_spans / baseline_distances)))
         baseline_x = np.geomspace(baseline_distances.min(), baseline_distances.max(), 100)
         ax.plot(baseline_x, default_scale * baseline_x, color=default_color, linewidth=1.4,
-                linestyle="--", label=r"0.9 Default ($k=2$) $h \propto a^{1.0}$")
+                linestyle="--", label=rf"{gib_by_ratio[0.9]:.1f} GiB Default ($k=2$) $h \propto a^{{1.0}}$")
         ax.legend(loc="upper left", frameon=False, fontsize=8.5)
         ax.set(xscale="log", yscale="log",
                xlabel="Distance from prefix tail (K tokens)")

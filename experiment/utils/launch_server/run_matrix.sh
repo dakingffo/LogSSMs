@@ -104,7 +104,7 @@ read -r -a engines <<< "${ENGINES:-$default_engines}"
 read -r -a concurrencies <<< "${CONCURRENCIES:-$default_concurrencies}"
 
 for engine in "${engines[@]}"; do
-    if [[ " $default_engines " != *" $engine "* ]]; then
+    if [[ " $default_engines " != *" $engine "* && !( "$engine" == logstate-eager && " $default_engines " == *" logstate "* ) ]]; then
         echo "Unsupported engine for $dataset: $engine" >&2
         exit 2
     fi
@@ -135,16 +135,23 @@ make_commands() {
     local engine=$1 concurrency=$2 run_name=$3 api label
     local -a address=(--host 127.0.0.1 --port "$port")
     case "$engine" in
-        logstate|marconi)
+        logstate|logstate-eager|marconi)
             api=logssms
+            local cache_type=$engine
+            if [[ "$engine" == logstate-eager ]]; then
+                cache_type=logstate
+            fi
             server=("$python_bin" -m logssms --model-path "$model" --tensor-parallel-size "$tp"
                 --dtype bfloat16 --state-cache-dtype "$state_dtype" --max-seq-len-override "$context_limit"
                 --memory-ratio "$memory" --max-running-requests "$max_running" --max-prefill-tokens 8192
                 --scheduling-policy mixed --mixed-prefill-tokens 128 --prefill-graph-mode hybrid
-                --cuda-graph-max-bs "$max_running" --cache-type "$engine" "${model_overrides[@]}")
+                --cuda-graph-max-bs "$max_running" --cache-type "$cache_type" "${model_overrides[@]}")
             if [[ "$engine" == logstate ]]; then
                 label=LogState
                 server+=(--granularity 16 --merge-adjustment true --hit-materialization true --eager-state false)
+            elif [[ "$engine" == logstate-eager ]]; then
+                label=LogState-Eager
+                server+=(--granularity 16 --merge-adjustment true --hit-materialization true --eager-state true)
             else
                 label=MARCONI
                 server+=(--block-size 128 --marconi-bootstrap-multiplier 5)

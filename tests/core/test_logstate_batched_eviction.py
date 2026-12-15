@@ -52,6 +52,7 @@ def test_batch_active_rows_and_release_once():
                 build.assert_not_called()
         assert pool.allocator.free_frames - before == (2 if expected_logs else 10)
 
+    assert manager.eviction_stats()["materializations"] == 4
     for req in reqs:
         req.cached_len = req.device_len
         manager.cache_req(req, finished=True)

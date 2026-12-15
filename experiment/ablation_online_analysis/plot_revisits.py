@@ -6,6 +6,84 @@ from matplotlib.ticker import MaxNLocator
 import numpy as np
 
 
+def plot_online_decomposition(out, summary, history_breakdown, variants, deep_revisit_tokens):
+    from matplotlib import pyplot as plt
+
+    fig, (totals_ax, depth_ax) = plt.subplots(
+        1, 2, figsize=(11.8, 4.15), gridspec_kw={"width_ratios": (1, 1.2)},
+    )
+    fig.subplots_adjust(left=0.125, right=0.98, bottom=0.14, top=0.79, wspace=0.44)
+    variants = list(variants.items())
+    depth_k, remainder = divmod(deep_revisit_tokens, 1024)
+    threshold = f"{deep_revisit_tokens:,}" if remainder else f"{depth_k}k"
+    groups = [(f"<{threshold}", history_breakdown["shallow_revisit"]),
+              (f"≥{threshold}", history_breakdown["deep_revisit"])]
+    totals = [summary[variant]["historical_recompute_tokens"] for variant, _ in variants]
+    max_total = max(1, *totals) / 1000
+    max_depth_total = max(
+        1, *(group["policies"][variant]["historical_recompute"]
+             for _, group in groups for variant, _ in variants),
+    ) / 1000
+    policy_handles = []
+    additions = {2: r"Adaptive $A_c, p_{\mathrm{tail}}$", 3: r"Adaptive $k_t$"}
+
+    with plt.rc_context({"hatch.linewidth": 0.45, "pdf.fonttype": 42}):
+        for i, (variant, (label, color, _, _, hatch)) in enumerate(variants):
+            style = dict(color=color, edgecolor="#222222", linewidth=0.55, hatch=hatch)
+            total = totals[i] / 1000
+            bar = totals_ax.barh(i, total, height=0.56, label=label, **style)
+            policy_handles.append(bar)
+            totals_ax.annotate(f"{total:.1f}", (total, i), xytext=(5, 0),
+                               textcoords="offset points", va="center", fontsize=11)
+            if i in additions:
+                delta = (totals[i] - totals[i - 1]) / 1000
+                change = f"{delta:+.1f}".replace("-", "−")
+                totals_ax.text(max_total * 0.49, i, f"{additions[i]}  {change}k",
+                               va="center", fontsize=10, color="#1B4F72", fontweight="bold")
+
+            for center, (_, group) in enumerate(groups):
+                y = center + (i - 1.5) * 0.19
+                data = group["policies"][variant]
+                state, kv = data["historical_state_gap"], data["historical_kv_gap"]
+                total = data["historical_recompute"] / 1000
+                if state is None:
+                    depth_ax.barh(y, total, height=0.16, color="none", edgecolor=color, linestyle="--")
+                else:
+                    depth_ax.barh(y, state / 1000, height=0.16, **style)
+                    depth_ax.barh(y, kv / 1000, left=state / 1000, height=0.16,
+                                  facecolor="white", edgecolor=color, linewidth=0.8)
+                depth_ax.annotate(f"{total:.1f}", (total, y), xytext=(5, 0),
+                                   textcoords="offset points", va="center", fontsize=10)
+
+        totals_ax.set(yticks=range(len(variants)), yticklabels=[style[0] for _, style in variants],
+                      ylim=(len(variants) - 0.48, -0.52), xlim=(0, max_total * 1.14))
+        depth_ax.set(yticks=range(len(groups)), ylim=(1.45, -0.45), xlim=(0, max_depth_total * 1.13),
+                     yticklabels=[f"{label}\n($n={group['requests']}$)" for label, group in groups])
+        totals_ax.set_title("(a) Cumulative historical recomputation", loc="left", fontsize=13, pad=10)
+        depth_ax.set_title("(b) Recomputation by revisit depth", loc="left", fontsize=13, pad=10)
+        for ax in (totals_ax, depth_ax):
+            ax.set_xlabel("Historical recomputation (k tokens)", fontsize=12)
+            ax.tick_params(labelsize=11)
+            ax.tick_params(axis="y", length=0)
+            ax.xaxis.set_major_locator(MaxNLocator(5))
+            ax.set_axisbelow(True)
+            ax.grid(axis="x", alpha=0.25)
+            for side in ("left", "right", "top"):
+                ax.spines[side].set_visible(False)
+
+        fig.legend(handles=policy_handles, loc="upper center", bbox_to_anchor=(0.34, 0.993),
+                   ncols=4, frameon=False, fontsize=11, handlelength=1.4, columnspacing=1.3)
+        fig.legend(handles=[
+            Patch(facecolor="#555555", edgecolor="#222222", label="State only"),
+            Patch(facecolor="white", edgecolor="#555555", label="KV + State"),
+        ], loc="upper center", bbox_to_anchor=(0.785, 0.993),
+            ncols=2, frameon=False, fontsize=11, handlelength=1.4, columnspacing=1.3)
+
+        for suffix in ("pdf", "png"):
+            fig.savefig(out / f"appendix_online_decomposition.{suffix}", dpi=300)
+    plt.close(fig)
+
+
 def plot_revisit_breakdown(fig, cell, history_breakdown, variants, deep_revisit_tokens):
     layout = cell.subgridspec(1, 2, width_ratios=(3.5, 1.55), wspace=0.08)
     ax = fig.add_subplot(layout[0])

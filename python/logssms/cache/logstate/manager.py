@@ -88,6 +88,7 @@ class LogStateCacheManager(BaseCacheManager):
         enable_merge_adjustment: bool = True, min_sampling_len: int = 8192,
         max_density_exponent: float = 16.0, hit_half_life: int = 1024,
         enable_hit_materialization: bool = False, max_prefill_tokens: int | None = None,
+        *, enable_exponent_fitting: bool = True, prior_exposure: float = 32.0, prior_tail_alpha: float = 0.944,
     ) -> None:
         pool, state_table, work_state_table = resources.linear_state, resources.state_table, resources.work_state_table
         assert isinstance(pool, MHALogStatePool), "LogStateCacheManager requires MHALogStatePool."
@@ -98,12 +99,14 @@ class LogStateCacheManager(BaseCacheManager):
         self._submitted_chunks: dict[int, tuple[Request, torch.cuda.Event | None]] = {}
         self.granularity = granularity
         self.enable_merge_adjustment = enable_merge_adjustment
+        self.enable_exponent_fitting = enable_exponent_fitting
         self.enable_hit_materialization = enable_hit_materialization
         self.logstate_pool, self._allocator = pool, pool.allocator
         self._construction = LogStateConstruction(pool)
-        self._core = dict(load_logstate_core().make_core(
+        self._core = dict(load_logstate_core().make_core_with_reuse_priors(
             pool.allocator.core_id, granularity, page_size, enable_merge_adjustment,
             min_sampling_len, float(max_density_exponent), hit_half_life, enable_hit_materialization,
+            enable_exponent_fitting, float(prior_exposure), float(prior_tail_alpha),
         ))
         self._clock_overridden = False
         self._group_ids: dict[object, int] = {}
@@ -254,15 +257,26 @@ class LogStateCacheManager(BaseCacheManager):
             1 if handle.cached_len == 0 else 0, handle.request_end,
         ]
 
+    @contextmanager
+    def _reclaim(self):
+        # A single allocation can need several plans with checkpoint creation between them.
+        self._core["begin_reclaim"]()
+        try:
+            yield
+        finally:
+            self._core["end_reclaim"]()
+
     def _allocate_work(self) -> int:
         pool = self.logstate_pool
         reserved = pool.reserve(works=1)
-        while reserved is None:
-            ev = self._core["plan_and_apply_eviction"](0, 0, 1, [], [], [])
-            if not ev["ok"]:
-                raise LogStateCapacityError(f"Insufficient evictable LogState capacity for work slot: free={self._allocator.free_frames}.")
-            self._execute_eviction_gpu_cmds(ev)
-            reserved = pool.reserve(works=1)
+        if reserved is None:
+            with self._reclaim():
+                while reserved is None:
+                    ev = self._core["plan_and_apply_eviction"](0, 0, 1, [], [], [])
+                    if not ev["ok"]:
+                        raise LogStateCapacityError(f"Insufficient evictable LogState capacity for work slot: free={self._allocator.free_frames}.")
+                    self._execute_eviction_gpu_cmds(ev)
+                    reserved = pool.reserve(works=1)
         return int(reserved[2][0])
 
     def submit_prefill_chunks(self, chunks: list[Request], done: torch.cuda.Event) -> None:
@@ -314,6 +328,8 @@ class LogStateCacheManager(BaseCacheManager):
             pool.construct_checkpoints_batch(tasks, self._pressure_work_slots)
         for row, begin, end in active_ranges:
             self.state_table[row, begin:end].fill_(-1)
+        if active_ranges:
+            self._core["finish_active_materializations"](len(active_ranges))
         if attachments:
             self._core["finish_pressure_materializations"](attachments)
         if releases:
@@ -355,14 +371,15 @@ class LogStateCacheManager(BaseCacheManager):
             dec_rows = [r.table_idx for r in reqs] if is_decode else []
             dec_conf = [r.confirmed_decode_prefix_len for r in reqs] if is_decode else []
             dec_can = [int(r.can_decode and r.extend_len == 1) for r in reqs] if is_decode else []
-            while not res["ok"]:
-                ev = self._core["plan_and_apply_eviction"](needed, needed, 0, dec_rows, dec_conf, dec_can)
-                if not ev["ok"]:
-                    raise LogStateCapacityError(
-                        f"Insufficient evictable LogState capacity: need={needed}, free={self._allocator.free_frames}."
-                    )
-                self._execute_eviction_gpu_cmds(ev)
-                res = self._core["try_allocate_batch"](rows, dev_lens, max_lens, cached_lens, pt_width)
+            with self._reclaim():
+                while not res["ok"]:
+                    ev = self._core["plan_and_apply_eviction"](needed, needed, 0, dec_rows, dec_conf, dec_can)
+                    if not ev["ok"]:
+                        raise LogStateCapacityError(
+                            f"Insufficient evictable LogState capacity: need={needed}, free={self._allocator.free_frames}."
+                        )
+                    self._execute_eviction_gpu_cmds(ev)
+                    res = self._core["try_allocate_batch"](rows, dev_lens, max_lens, cached_lens, pt_width)
 
         if pool.segmented_kv:
             pool.write_kv_descriptors(torch.from_dlpack(res["kv_pages"]), torch.from_dlpack(res["kv_payload"]))
@@ -554,6 +571,7 @@ class LogStateCacheManager(BaseCacheManager):
             "eviction_rounds", "pressure_dropped_checkpoints", "pressure_pruned_checkpoints",
             "evicted_kv_tokens", "released_state_slots_from_eviction",
             "prefill_chunk_materializations", "prefill_chunk_merges",
+            "reclaim_calls", "materializations", "leaf_evictions", "materialized_then_evicted_same_reclaim",
         )}
 
     def layout_snapshot(self) -> dict:
@@ -682,6 +700,8 @@ class LogStateCacheFactory(BaseCacheFactory):
             cc.granularity, cc.enable_merge_adjustment, cc.min_sampling_len,
             cc.max_density_exponent, cc.hit_half_life, cc.enable_hit_materialization,
             getattr(config, "max_prefill_tokens", plan.max_seq_len),
+            enable_exponent_fitting=cc.enable_exponent_fitting,
+            prior_exposure=cc.prior_exposure, prior_tail_alpha=cc.prior_tail_alpha,
         )
         if manager.device.type == "cuda":
             from logssms.kernel.linear_attention.logstate import warmup_construction

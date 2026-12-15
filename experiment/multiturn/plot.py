@@ -66,8 +66,9 @@ def _load_points(
         steady_ttfts = sorted((r["tics"][1] - r["tics"][0]) * 1000.0 for r in steady_reqs)
         if not steady_ttfts:
             parser.error(f"No TTFT samples after {args.cold_start_s}s: {history_path}")
+        tpot_limit_ms = args.slo_tpot_ms if args.slo_tpot_ms and args.slo_tpot_ms > 0 else None
         total_tokens, slo_tokens = _window_output_counts(
-            reqs, window_start, window_end, ttft_limits,
+            reqs, window_start, window_end, ttft_limits, tpot_limit_ms=tpot_limit_ms,
         )
         goodput = {limit: tokens / duration for limit, tokens in zip(ttft_limits, slo_tokens, strict=True)}
 
@@ -96,8 +97,13 @@ def _load_points(
         }
         print(f"{_SUMMARY_ENGINE_STYLES.get(engine_key, (engine_key,))[0]}, concurrency {concurrency}")
         print_cache_stats(stats)
+        slo_desc = (
+            f"TTFT <= {args.slo_ttft_ms:g} ms, TPOT <= {args.slo_tpot_ms:g} ms"
+            if tpot_limit_ms is not None
+            else f"TTFT <= {args.slo_ttft_ms:g} ms"
+        )
         print(f"Steady-window throughput {total_tokens / duration:,.1f} tok/s, "
-              f"Goodput (TTFT <= {args.slo_ttft_ms:g} ms) {goodput[args.slo_ttft_ms]:,.1f} tok/s")
+              f"Goodput ({slo_desc}) {goodput[args.slo_ttft_ms]:,.1f} tok/s")
 
     return sorted(fingerprints), points
 
@@ -259,10 +265,15 @@ def _draw_throughput(ax_tput, counts, points, styles, args):
             ha="center", va="bottom", fontsize=7.2, fontweight=weight, color="#111111",
             linespacing=1.08,
         )
+    goodput_label = (
+        f"Goodput (≤{args.slo_ttft_ms:g}/{args.slo_tpot_ms:g} ms)"
+        if args.slo_tpot_ms and args.slo_tpot_ms > 0
+        else f"Goodput (≤{args.slo_ttft_ms:g} ms)"
+    )
     tput_shade_handles = [
         Patch(facecolor="#d1d6de", edgecolor="#222222", linewidth=0.55, label="Total"),
         Patch(facecolor="#3a424e", edgecolor="#222222", linewidth=0.55,
-              label=f"Goodput (≤{args.slo_ttft_ms:g} ms)"),
+              label=goodput_label),
     ]
     ax_tput.legend(
         handles=tput_shade_handles, loc="upper right", ncol=2, fontsize=7.3,
@@ -338,18 +349,16 @@ def _save(figure, out_dir: Path, name: str) -> None:
 
 
 def _draw_appendix(name, counts, points, styles, out_dir: Path) -> None:
-    figure, axes = plt.subplots(1, 3, figsize=(8.8, 2.9), layout="constrained")
-    axes[0].set_ylabel("P99 TPOT (ms)")
-    axes[1].set_ylabel("P99 stream ITL (ms)")
-    axes[2].set_ylabel("Reusable prefix hit rate")
-    axes[2].yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+    figure, axes = plt.subplots(1, 2, figsize=(6.8, 2.75), layout="constrained")
+    axes[0].set_ylabel("P99 stream ITL (ms)")
+    axes[1].set_ylabel("Reusable prefix hit rate")
+    axes[1].yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
     for engine, (label, color, _) in styles.items():
         if engine not in points:
             continue
         group = points[engine]
         series = sorted(group)
         values = (
-            [group[c]["stats"]["tpot_ms"][3] for c in series],
             [group[c]["stats"]["itl_ms"][3] for c in series],
             [group[c]["historical_hit_rate"] for c in series],
         )
@@ -374,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="TTFT plot cap (ms) before annotating the measured value")
     parser.add_argument("--throughput-concurrency", type=int, default=64)
     parser.add_argument("--slo-ttft-ms", type=float, default=250.0)
+    parser.add_argument("--slo-tpot-ms", type=float, default=50.0)
     args = parser.parse_args(argv)
 
     if args.oassat_runs is None and args.sharegpt_runs is None:

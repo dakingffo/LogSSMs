@@ -1,7 +1,7 @@
 # Online analysis ablation
 
-Compare MARCONI and LogState's Default and Online eviction policies on recorded
-workloads using the production scheduler and allocator on CPU.
+Compare MARCONI and LogState's Default, Online with fixed $k=2$, and full Online
+eviction policies on recorded workloads using the production scheduler and allocator on CPU.
 
 ```bash
 bash scripts/ablation_online_analysis.sh
@@ -28,7 +28,8 @@ with recorded output lengths and EOS ignored. The replay verifies reusable
 prefix lengths and all policies use the same trace and release rules. LogState
 enables hit materialization.
 
-The main figure (`online_analysis`) shows cumulative historical prefill
+The main figure (`online_analysis`) keeps the MARCONI, Default, and Online comparison
+and shows cumulative historical prefill
 recomputation and a breakdown by revisit depth. The separate heatmap
 (`revisit_density`) aligns requests across policies in Default admission order.
 Both plots distinguish State misses with matching KV from misses of both KV
@@ -40,8 +41,16 @@ historical tokens, P95 and P99 recomputation, total prefill tokens, and
 reclamation rounds. The summary also records the peak requests in flight in a
 single session, including requests queued for admission.
 
-The report pairs historical prefill recomputation by request ID across all
-three policies. Backtrack depth measures the distance from the verified
+The appendix figure (`appendix_online_decomposition`) adds Online ($k=2$).
+This policy learns the per-chain amplitude $A_c$ and tail probability
+$p_{\mathrm{tail}}$ with the exponent fixed at 2. Full Online also fits $k_t$.
+Replay JSON files record the number of capacity reclaim calls, executed tree
+and active log materializations, leaf evictions, and leaves materialized and
+then evicted during the same allocation retry sequence. Hit-triggered
+materialization and checkpoint-only merges are outside these reclaim counters.
+
+The summary pairs historical prefill recomputation by request ID across
+policies. Backtrack depth measures the distance from the verified
 common-prefix endpoint with the recorded parent to the deepest completed
 descendant of that prefix in the same session at the request's trace arrival.
 The recorded parent is available by dependency. Shallow revisits have a depth below
@@ -67,4 +76,24 @@ missing policies. Use `--plot-only` to plot completed historical runs.
 ```bash
 bash scripts/ablation_online_analysis.sh --resume --out experiment/ablation_online_analysis/results/<run>
 bash scripts/ablation_online_analysis.sh --plot-only --out experiment/ablation_online_analysis/results/<run>
+bash scripts/ablation_online_analysis.sh --plot-only --appendix-only --out experiment/ablation_online_analysis/results/<run>
 ```
+
+## Online hyperparameter sensitivity
+
+The one-at-a-time sweep changes the hit half-life, sampling window, exponent cap,
+prior exposure, or tail-hit pseudo-count around the saved Online configuration.
+It reuses the verified Online, Default, and fixed-exponent anchors and checks
+every point against the same session IDs, trace digest, and token-level history.
+The runner saves individual replay JSONs and a summary with shallow and deep
+revisit totals under `hyperparam_sweep/`. The figure
+`appendix_online_hyperparams.{pdf,png}` is saved next to the anchors.
+
+```bash
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=python:. python -m experiment.ablation_online_analysis.run_hyperparam_sweep --workers 4
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=python:. python -m experiment.ablation_online_analysis.run_hyperparam_sweep --plot-only
+```
+
+Use `--result-dir` to point to another verified run. The runner reuses existing
+point JSONs after checking their settings and workload. Plot-only mode requires
+all points to be present.

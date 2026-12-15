@@ -305,7 +305,9 @@ def logstate_replay_layout(case, max_seq_len):
 
 
 def make_manager(case, mode, max_seq_len, window, half_life, *, enable_hit_materialization=False,
-                 block_size=128, bootstrap_multiplier=5):
+                 block_size=128, bootstrap_multiplier=5,
+                 max_density_exponent=LogStateCacheConfig.max_density_exponent,
+                 prior_exposure=LogStateCacheConfig.prior_exposure, prior_tail_alpha=LogStateCacheConfig.prior_tail_alpha):
     if mode == "marconi":
         assert case["tp_size"] == case["gpu_count"]
         return _make_marconi_manager(
@@ -338,9 +340,11 @@ def make_manager(case, mode, max_seq_len, window, half_life, *, enable_hit_mater
         manager = LogStateCacheManager(
             num_pages=pool.allocator.kv_page_capacity - 1, num_states=pool.allocator.descriptor_slots,
             num_work_states=rows, page_size=g, resources=resources, granularity=g,
-            enable_merge_adjustment=mode == "online",
+            enable_merge_adjustment=mode in ("online", "online_fixed_k"),
+            enable_exponent_fitting=mode != "online_fixed_k",
             enable_hit_materialization=enable_hit_materialization,
             min_sampling_len=window, hit_half_life=half_life, max_prefill_tokens=case.get("max_prefill_tokens", 8192),
+            max_density_exponent=max_density_exponent, prior_exposure=prior_exposure, prior_tail_alpha=prior_tail_alpha,
         )
     # Only the CPU planner's instrumentation is enabled; no CUDA timing events.
     manager._profile_enabled = False

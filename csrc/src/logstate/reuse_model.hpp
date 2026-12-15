@@ -15,7 +15,6 @@
 namespace logssms::logstate {
 
 constexpr double kPriorTailAlpha = 0.944;
-constexpr double kPriorInternalAlpha = 1.0 - kPriorTailAlpha;
 constexpr double kPriorExposure = 32.0;
 
 struct HitChain {
@@ -25,8 +24,10 @@ struct HitChain {
   uint32_t hit_mask = 0, exposure_mask = 0;
   double tail_hits = 0.0, tail_exposure = 0.0, exponent = 2.0;
   double log_amplitude = std::numeric_limits<double>::quiet_NaN();
-  double tail_probability = kPriorTailAlpha / kPriorExposure;
+  double tail_probability;
   bool published = false, alive = true;
+
+  explicit HitChain(double prior_tail_probability) : tail_probability(prior_tail_probability) {}
 };
 
 struct DensityModel {
@@ -74,20 +75,28 @@ class ReuseModelCore {
   int32_t g = 16, window = 8192, half_life = 1024;
   double max_exponent = 16.0;
   bool enabled = true;
+  bool enable_exponent_fitting = true;
+  const double prior_exposure, prior_tail_alpha;
   int64_t query_count = 0, model_version = 0;
 
   ReuseModelCore(int32_t granularity, int32_t min_sampling_len, int32_t hit_half_life,
-                 double max_density_exponent, bool enable_merge_adjustment)
+                 double max_density_exponent, bool enable_merge_adjustment,
+                 bool enable_exponent_fitting_ = true,
+                 double prior_exposure_ = kPriorExposure, double prior_tail_alpha_ = kPriorTailAlpha)
       : g(granularity), window(min_sampling_len), half_life(hit_half_life),
-        max_exponent(max_density_exponent), enabled(enable_merge_adjustment) {
+        max_exponent(max_density_exponent), enabled(enable_merge_adjustment),
+        enable_exponent_fitting(enable_exponent_fitting_),
+        prior_exposure(prior_exposure_), prior_tail_alpha(prior_tail_alpha_) {
     check(g > 0 && window > 0 && half_life > 0 && max_exponent > 0.0, "Invalid ReuseModelCore config");
-    chains_.emplace_back();
+    check(std::isfinite(prior_exposure) && prior_exposure > 0.0, "Prior exposure must be finite and positive");
+    check(prior_tail_alpha > 0.0 && prior_tail_alpha < 1.0, "Prior tail alpha must be between 0 and 1");
+    chains_.emplace_back(prior_tail_alpha / prior_exposure);
     prior_mass_prefix_.push_back(0.0);
     log_dist_table_.push_back(0.0);
   }
 
   void reset() {
-    chains_.assign(1, HitChain{});
+    chains_.assign(1, HitChain(prior_tail_alpha / prior_exposure));
     query_count = 0;
     geometry_topology_rev_ = fit_epoch_ = -1;
     descendants_.clear();
@@ -126,7 +135,7 @@ class ReuseModelCore {
   int32_t new_chain(int32_t origin, int64_t group_id = -1) {
     fit_epoch_ = -1;
     int32_t id = static_cast<int32_t>(chains_.size());
-    HitChain c;
+    HitChain c(prior_tail_alpha / prior_exposure);
     c.id = id;
     c.group_id = (group_id < 0) ? static_cast<int64_t>(id) : group_id;
     c.origin = c.tail = origin;
@@ -205,7 +214,7 @@ class ReuseModelCore {
       groups[c.group_id].push_back(cid);
     }
     for (const auto& [_, cids] : groups) {
-      double k = fit_(cids);
+      double k = (enabled && !enable_exponent_fitting) ? std::min(2.0, max_exponent) : fit_(cids);
       for (int32_t cid : cids) estimate_(chains_[cid], k);
     }
     fit_epoch_ = query_count;
@@ -246,9 +255,10 @@ class ReuseModelCore {
   const DensityModel& default_density_(int32_t tail) {
     int64_t key = -static_cast<int64_t>(tail) - 1;
     if (auto it = density_cache_.find(key); it != density_cache_.end()) return it->second;
-    double log_amp = std::log((kPriorInternalAlpha / kPriorExposure) / prior_mass(std::max(1, tail / g), 2.0));
+    double log_amp = std::log(((1.0 - prior_tail_alpha) / prior_exposure) /
+                              prior_mass(std::max(1, tail / g), 2.0));
     return density_cache_.emplace(
-        key, build_density_(key, 0, tail, 2.0, log_amp, kPriorTailAlpha / kPriorExposure)).first->second;
+        key, build_density_(key, 0, tail, 2.0, log_amp, prior_tail_alpha / prior_exposure)).first->second;
   }
   const DensityModel& cached_chain_density_(int32_t cid, const HitChain& c, int32_t tail) {
     int64_t key = (static_cast<int64_t>(cid) << 32) | static_cast<uint32_t>(tail);
@@ -410,8 +420,8 @@ class ReuseModelCore {
     }
     for (uint32_t hm = c.hit_mask; hm; hm &= hm - 1) internal_hits += c.hit_counts[std::countr_zero(hm)];
     c.exponent = exponent;
-    c.log_amplitude = std::log((internal_hits + kPriorInternalAlpha) / (exp_total + kPriorExposure * pm));
-    c.tail_probability = (c.tail_hits + kPriorTailAlpha) / (c.tail_exposure + kPriorExposure);
+    c.log_amplitude = std::log((internal_hits + (1.0 - prior_tail_alpha)) / (exp_total + prior_exposure * pm));
+    c.tail_probability = (c.tail_hits + prior_tail_alpha) / (c.tail_exposure + prior_exposure);
   }
 
   DensityModel build_density_(int64_t id, int32_t origin, int32_t tail, double exponent,

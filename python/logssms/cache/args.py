@@ -94,6 +94,14 @@ class LogStateCacheArgumentParser(CacheArgumentParserBase):
             help="Use online hit density for unified LogState eviction (default: true). Set false for Log-first, binary Checkpoint thinning.",
         )
         parser.add_argument(
+            "--exponent-fitting",
+            type=parse_bool,
+            dest="enable_exponent_fitting",
+            default=LogStateCacheConfig.enable_exponent_fitting,
+            metavar="{true,false}",
+            help="Fit the online hit-density exponent. Set false to use k=2, subject to the maximum exponent.",
+        )
+        parser.add_argument(
             "--eager-state",
             type=parse_bool,
             dest="enable_eager_state",
@@ -125,6 +133,14 @@ class LogStateCacheArgumentParser(CacheArgumentParserBase):
             default=LogStateCacheConfig.hit_half_life,
             help="Hit-statistics half-life in admitted requests.",
         )
+        parser.add_argument(
+            "--prior-exposure", type=float, default=LogStateCacheConfig.prior_exposure,
+            help="Prior exposure for the reuse density and tail probability.",
+        )
+        parser.add_argument(
+            "--prior-tail-alpha", type=float, default=LogStateCacheConfig.prior_tail_alpha,
+            help="Tail-hit pseudo-count. The internal pseudo-count is one minus this value.",
+        )
 
     @staticmethod
     def make_config(kwargs: dict) -> LogStateCacheConfig:
@@ -136,6 +152,9 @@ class LogStateCacheArgumentParser(CacheArgumentParserBase):
             max_density_exponent=kwargs.pop("max_density_exponent"),
             hit_half_life=kwargs.pop("hit_half_life"),
             enable_hit_materialization=kwargs.pop("enable_hit_materialization"),
+            enable_exponent_fitting=kwargs.pop("enable_exponent_fitting", LogStateCacheConfig.enable_exponent_fitting),
+            prior_exposure=kwargs.pop("prior_exposure", LogStateCacheConfig.prior_exposure),
+            prior_tail_alpha=kwargs.pop("prior_tail_alpha", LogStateCacheConfig.prior_tail_alpha),
         )
 
 

@@ -120,8 +120,11 @@ def layout_snapshot(tree):
                 checkpoint_spans=dict(spans), log_run_spans=dict(runs))
 
 
-def replay(case, history, mode, batch_size=8, window=8192, half_life=LogStateCacheConfig.hit_half_life, *, enable_hit_materialization=False,
+def replay(case, history, mode, batch_size=8, window=LogStateCacheConfig.min_sampling_len,
+           half_life=LogStateCacheConfig.hit_half_life, *, enable_hit_materialization=False,
            block_size=128, bootstrap_multiplier=5,
+           max_density_exponent=LogStateCacheConfig.max_density_exponent,
+           prior_exposure=LogStateCacheConfig.prior_exposure, prior_tail_alpha=LogStateCacheConfig.prior_tail_alpha,
            tree_concurrency=None, record_layout=True, record_state_usage=False,
            trace_mode="eager", trace_sessions=None, trace_max_context=None,
            progress_every=0, heartbeat_seconds=0., timing_path=None):
@@ -132,7 +135,7 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=LogStateCac
     trace = load_replay_history(history, session_limit=trace_sessions, max_context=trace_max_context,
                                 session_ids=case.get("session_ids"))
     requests = trace.requests
-    if not requests or mode not in ("default", "online", "marconi") or batch_size < 1:
+    if not requests or mode not in ("default", "online", "online_fixed_k", "marconi") or batch_size < 1:
         raise ValueError("Replay requires requests, a valid policy and positive arrival batch size")
     tree_count = len({record["tree_id"] for record in requests})
     max_tree_concurrency = tree_count if dependencies else min(tree_count, case["max_running_requests"])
@@ -188,6 +191,7 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=LogStateCac
             case, mode, max_seq_len, window, half_life,
             enable_hit_materialization=enable_hit_materialization,
             block_size=block_size, bootstrap_multiplier=bootstrap_multiplier,
+            max_density_exponent=max_density_exponent, prior_exposure=prior_exposure, prior_tail_alpha=prior_tail_alpha,
         )
         pool = getattr(manager, "logstate_pool", getattr(manager, "pool", None))
         allocator = getattr(manager, "_allocator", pool.allocator)
@@ -377,6 +381,11 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=LogStateCac
                                 else dict(manager._profile_stats))
             extra_fields = dict(
                 enable_hit_materialization=enable_hit_materialization,
+                enable_exponent_fitting=manager.enable_exponent_fitting,
+                min_sampling_len=window,
+                max_density_exponent=max_density_exponent,
+                prior_exposure=prior_exposure,
+                prior_tail_alpha=prior_tail_alpha,
                 checkpoint_frames=allocator.payload_frames + allocator.conv_frames,
                 log_frames=allocator.log_payload_frames + allocator.num_granules * allocator.conv_frames,
                 decay_records_per_frame=allocator.decay_records_per_frame,
@@ -408,6 +417,7 @@ def replay(case, history, mode, batch_size=8, window=8192, half_life=LogStateCac
             batches=batches, requests_detail=[samples[i] for i in range(len(requests))],
             analysis=(manager.analyzer.profile_result() if hasattr(manager, "analyzer") else None),
             evictions=eviction_summary,
+            eviction_stats=eviction_summary,
             eviction_events=manager._profile_lifecycle_events,
             final_layout=(manager.final_layout_snapshot() if hasattr(manager, "final_layout_snapshot")
                           else _marconi_final_layout(tree) if mode == "marconi"
@@ -424,11 +434,14 @@ def main(*, extra_report=None):
     parser.add_argument("--case", required=True, type=Path)
     parser.add_argument("--history", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--mode", choices=("default", "online", "marconi"), required=True)
+    parser.add_argument("--mode", choices=("default", "online", "online_fixed_k", "marconi"), required=True)
     parser.add_argument("--batch-size", type=int, default=8,
                         help="Maximum new arrivals per poll in eager mode")
-    parser.add_argument("--min-sampling-len", type=int, default=8192)
+    parser.add_argument("--min-sampling-len", type=int, default=LogStateCacheConfig.min_sampling_len)
     parser.add_argument("--hit-half-life", type=int, default=LogStateCacheConfig.hit_half_life)
+    parser.add_argument("--max-density-exponent", type=float, default=LogStateCacheConfig.max_density_exponent)
+    parser.add_argument("--prior-exposure", type=float, default=LogStateCacheConfig.prior_exposure)
+    parser.add_argument("--prior-tail-alpha", type=float, default=LogStateCacheConfig.prior_tail_alpha)
     parser.add_argument("--block-size", type=int, default=128)
     parser.add_argument("--bootstrap-multiplier", type=int, default=5)
     parser.add_argument("--tree-concurrency", type=int)
@@ -466,6 +479,9 @@ def main(*, extra_report=None):
         enable_hit_materialization=args.hit_materialization,
         block_size=args.block_size,
         bootstrap_multiplier=args.bootstrap_multiplier,
+        max_density_exponent=args.max_density_exponent,
+        prior_exposure=args.prior_exposure,
+        prior_tail_alpha=args.prior_tail_alpha,
     )
     if extra_report is not None:
         result.update(extra_report)

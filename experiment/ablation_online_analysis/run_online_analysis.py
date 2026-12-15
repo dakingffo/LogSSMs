@@ -1,4 +1,4 @@
-"""Compare MARCONI, Default, and Online eviction on a recorded workload."""
+"""Compare MARCONI, Default, and two Online eviction policies on a recorded workload."""
 
 from __future__ import annotations
 
@@ -29,6 +29,15 @@ VARIANTS = {
     "default": ("LogState Default", DEFAULT_COLOR, "--", 1.8, _SUMMARY_ENGINE_STYLES["vllm"][2]),
     "online": ("LogState Online", ONLINE_COLOR, "-", 1.9, ONLINE_HATCH),
 }
+APPENDIX_VARIANTS = {
+    "marconi": VARIANTS["marconi"],
+    "default": ("Default", *VARIANTS["default"][1:]),
+    "online_fixed_k": (r"Online ($k=2$)", "#56B4E9", ":", 1.9, "..."),
+    "online": ("Online", *VARIANTS["online"][1:]),
+}
+EVICTION_COUNTERS = (
+    "reclaim_calls", "materializations", "leaf_evictions", "materialized_then_evicted_same_reclaim",
+)
 DEEP_REVISIT_TOKENS = 1024
 HISTORY_GROUPS = {
     "shallow_revisit": f"Shallow revisit (0–{DEEP_REVISIT_TOKENS - 1:,} tokens)",
@@ -127,7 +136,9 @@ def analyze(data, records, case, digest, variant, *, legacy_clock_step=None, exp
             or {row["uid"] for row in rows} != records.keys() or len(rows) != len(records)
             or any((row["history_tokens"], row["output_cap"]) != records[row["uid"]][:2] for row in rows)
             or data["enable_hit_materialization"] != expected_hit_mat
-            or (variant == "online" and "hit_half_life" in data and data["hit_half_life"] != case["hit_half_life"])
+            or (variant in ("online", "online_fixed_k") and data.get("hit_half_life", case["hit_half_life"]) != case["hit_half_life"])
+            or (variant == "online_fixed_k" and data.get("enable_exponent_fitting") is not False)
+            or (variant == "online" and not data.get("enable_exponent_fitting", True))
             or data["granularity"] != expected_gran
             or data["frame_bytes"] != frame_bytes or data["num_frames"] != num_frames):
         raise RuntimeError(f"Workload or cache configuration mismatch for {variant}")
@@ -151,15 +162,20 @@ def analyze(data, records, case, digest, variant, *, legacy_clock_step=None, exp
         "final_checkpoint_gib": usage[-1]["checkpoint_frames"] * frame_gib,
         "hit_rate": data["hit_rate"],
         "historical_hit_rate": data["historical_hit_rate"],
+        "historical_hit_tokens": stats["history_hit_tokens"],
         "historical_recompute_tokens": sum(counts),
         "model_prefill_tokens": stats["prefill_tokens"],
-        "exponent_fits": (data["analysis"] or {}).get("aggregate", {}).get("exponent_fits", 0),
+        "exponent_fits": (data["analysis"] or {}).get("aggregate", {}).get("exponent_fits"),
         "reclamation_rounds": evictions.get("eviction_rounds", 0),
         "evicted_kv_tokens": evicted_kv_tokens,
         "min_free_frames": data["min_free_frames"],
         "peak_session_inflight": data.get("peak_session_inflight"),
         "marconi_alpha": data.get("marconi_alpha"),
     }
+    if "enable_exponent_fitting" in data:
+        summary["enable_exponent_fitting"] = data["enable_exponent_fitting"]
+    if "eviction_stats" in data and variant != "marconi":
+        summary["eviction_stats"] = {key: data["eviction_stats"][key] for key in EVICTION_COUNTERS}
     for quantile in (95, 99):
         summary[f"historical_recompute_p{quantile}"] = counts[math.ceil(len(counts) * quantile / 100) - 1]
     return summary, counts
@@ -293,7 +309,7 @@ def plot(results, out, requests, history_breakdown, history_groups):
 def analyze_history_groups(results, history_groups):
     rows = {
         variant: {row["uid"]: row for row in results[variant]["requests_detail"]}
-        for variant in VARIANTS
+        for variant in results
     }
     groups = {}
     for group in HISTORY_GROUPS:
@@ -313,7 +329,7 @@ def analyze_history_groups(results, history_groups):
                     ) else sum(rows[variant][uid][metric] for uid in uids)
                     for metric in ("historical_recompute", "historical_kv_gap", "historical_state_gap")
                 }
-                for variant in VARIANTS
+                for variant in results
             },
             "online_vs_default": {
                 "tokens_saved": sum(saved),
@@ -382,6 +398,7 @@ def main():
     parser.add_argument("--case", type=Path, default=HERE / "case.json")
     parser.add_argument("--plot-only", action="store_true", help="Regenerate figures and summaries from --out")
     parser.add_argument("--resume", action="store_true", help="Reuse completed policies and run missing ones")
+    parser.add_argument("--appendix-only", action="store_true", help="Generate the summary and appendix figure only")
     parser.add_argument("--heartbeat-seconds", type=float, default=30.)
     args = parser.parse_args()
     if args.workers < 1:
@@ -421,7 +438,7 @@ def main():
     if not args.plot_only:
         out.mkdir(parents=True, exist_ok=True)
         variants = []
-        for variant in VARIANTS:
+        for variant in APPENDIX_VARIANTS:
             existing = out / f"{variant}.json"
             if args.resume and existing.is_file():
                 analyze(json.loads(existing.read_text()), records, case, digest, variant)
@@ -432,7 +449,10 @@ def main():
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             list(pool.map(lambda v: run_variant(out, history, case, v, args.heartbeat_seconds), variants))
 
-    results = {variant: json.loads((out / f"{variant}.json").read_text()) for variant in VARIANTS}
+    policies = APPENDIX_VARIANTS if (out / "online_fixed_k.json").is_file() else VARIANTS
+    if args.appendix_only and "online_fixed_k" not in policies:
+        parser.error("--appendix-only requires results for online_fixed_k")
+    results = {variant: json.loads((out / f"{variant}.json").read_text()) for variant in policies}
     if not results["marconi"].get("marconi_kv_matches_recorded"):
         for row in results["marconi"]["requests_detail"]:
             row["historical_kv_gap"] = row["historical_state_gap"] = None
@@ -443,15 +463,29 @@ def main():
             legacy_clock_step=legacy_clock_step if args.plot_only else None,
             expected_arrival_batch_size=legacy_arrival_batch_size if args.plot_only else None,
         )
+    baseline = summary["default"]["historical_recompute_tokens"]
+    for stats in summary.values():
+        stats["reduction_vs_default_pct"] = (
+            (baseline - stats["historical_recompute_tokens"]) / baseline * 100 if baseline else None
+        )
     history_breakdown = analyze_history_groups(results, history_groups)
     (out / "summary.json").write_text(json.dumps({
         "case": case, "history_sha256": digest, "session_ids": sessions, "policies": summary,
+        "requests": len(records),
+        "requests_with_history": len(depths),
+        "verified_parent_prefixes": sum(record[2] for record in records.values()),
+        "history_tokens": sum(record[0] for record in records.values()),
         "deep_revisit_threshold_tokens": DEEP_REVISIT_TOKENS,
         "backtrack_depth_reference": "deepest_completed_descendant", "history_breakdown": history_breakdown,
     }, indent=2) + "\n")
-    plot(results, out, len(records), history_breakdown, history_groups)
-    write_report(out, summary, history_breakdown)
-    print(out / "report.md")
+    if "online_fixed_k" in results:
+        from experiment.ablation_online_analysis.plot_revisits import plot_online_decomposition
+
+        plot_online_decomposition(out, summary, history_breakdown, APPENDIX_VARIANTS, DEEP_REVISIT_TOKENS)
+    if not args.appendix_only:
+        plot(results, out, len(records), history_breakdown, history_groups)
+        write_report(out, summary, history_breakdown)
+        print(out / "report.md")
 
 
 if __name__ == "__main__":

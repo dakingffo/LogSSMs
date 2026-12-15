@@ -41528,7 +41528,24 @@
     "evicted_kv_tokens": 1631120,
     "released_state_slots_from_eviction": 12796,
     "prefill_chunk_materializations": 6268,
-    "prefill_chunk_merges": 5334
+    "prefill_chunk_merges": 5334,
+    "reclaim_calls": 9238,
+    "materializations": 17386,
+    "leaf_evictions": 486,
+    "materialized_then_evicted_same_reclaim": 37
+  },
+  "eviction_stats": {
+    "eviction_rounds": 24683,
+    "pressure_dropped_checkpoints": 10695,
+    "pressure_pruned_checkpoints": 443,
+    "evicted_kv_tokens": 1631120,
+    "released_state_slots_from_eviction": 12796,
+    "prefill_chunk_materializations": 6268,
+    "prefill_chunk_merges": 5334,
+    "reclaim_calls": 9238,
+    "materializations": 17386,
+    "leaf_evictions": 486,
+    "materialized_then_evicted_same_reclaim": 37
   },
   "eviction_events": [],
   "final_layout": [
@@ -55833,6 +55850,7 @@
     }
   ],
   "enable_hit_materialization": true,
+  "enable_exponent_fitting": true,
   "checkpoint_frames": 130,
   "log_frames": 11,
   "decay_records_per_frame": 8,

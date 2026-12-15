@@ -123,10 +123,10 @@ def gdn_fp32_decode_config(batch_size: int, *, device=None, arch=None) -> tuple[
 
 
 def gdn_generic_decode_config(batch_size, head_dim, *, eager, device=None, arch=None):
-    # (small head threshold, small head BV, single-row BV, multi-row BV, eager/replay warps, stages)
-    base = (128, 8, 16, 32, (1, 4), 3)
-    threshold, small, single, multi, warps, stages = (base, base)[is_sm90_or_newer(device, arch=arch)]
-    bv = small if head_dim < threshold else (single if batch_size == 1 else multi)
+    # (small head threshold, small head BV, default BV, eager/replay warps, stages)
+    base = (128, 8, 32, (1, 4), 3)
+    threshold, small, default_bv, warps, stages = (base, base)[is_sm90_or_newer(device, arch=arch)]
+    bv = small if head_dim < threshold else default_bv
     return bv, warps[not eager], stages
 
 

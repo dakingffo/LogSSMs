@@ -3,10 +3,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from logssms.cache.logstate.layout import LOG_STATE_REPLAY_WINDOW
 from ....layout import decay_pointer, log_pointer, state_pointer, state_tile_pointer
 from ....replay import reconstruct_tile
-from ....tuning import mamba2_decode_config
 
 
 @triton.jit(
@@ -18,7 +16,7 @@ def _mamba2_replay_kernel(
     WorkSlots, LogSlots, Positions, Counts, Output,
     H: tl.constexpr, G: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
     X_ROW_STRIDE: tl.constexpr, DS0: tl.constexpr, DS1: tl.constexpr,
-    LAYERS: tl.constexpr, LAYER, EAGER: tl.constexpr,
+    LAYERS: tl.constexpr, LAYER,
     FRAME_BYTES: tl.constexpr, PAYLOAD_FRAMES: tl.constexpr, HEAD_BYTES: tl.constexpr,
     DECAY_BYTES: tl.constexpr, PAGE: tl.constexpr, WINDOW: tl.constexpr,
     BK: tl.constexpr, BV: tl.constexpr,
@@ -38,31 +36,30 @@ def _mamba2_replay_kernel(
     )
     log_slot = tl.load(LogSlots + req)
     position = tl.load(Positions + req)
-    do_flush = EAGER or ((position + 1) % WINDOW == 0)
+    do_flush = (position + 1) % WINDOW == 0
 
-    if not EAGER:
-        count = tl.load(Counts + req)
-        t = tl.arange(0, WINDOW)
-        previous = position - count + t
-        valid = t < count
-        key_rows = log_pointer(
-            payload, Payload, log_slot, LAYER, head, previous, 0,
-            LAYERS, H, K, V, GRANULARITY, PAGE, HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES,
-            False, G, position - count, position,
-        )
-        value_rows = log_pointer(
-            payload, Payload, log_slot, LAYER, head, previous, 0,
-            LAYERS, H, K, V, GRANULARITY, PAGE, HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES,
-            True, G, position - count, position,
-        )
-        decays = tl.load(decay_pointer(Storage, DecayFrames, log_slot, (LAYER * PAGE + previous) * H + head,
-                                      valid if DECAY_BYTES > FRAME_BYTES else True, FRAME_BYTES, DECAY_BYTES), valid, other=0)
-        total = tl.sum(decays)
-        total_decay = tl.exp(total)
-        suffix = tl.exp(total - tl.cumsum(decays))
-        values = tl.load(value_rows[:, None] + v[None, :],
-                         valid[:, None] & (v[None, :] < V), other=0)
-        scaled = (values.to(tl.float32) * suffix[:, None]).to(XBC.dtype.element_ty)
+    count = tl.load(Counts + req)
+    t = tl.arange(0, WINDOW)
+    previous = position - count + t
+    valid = t < count
+    key_rows = log_pointer(
+        payload, Payload, log_slot, LAYER, head, previous, 0,
+        LAYERS, H, K, V, GRANULARITY, PAGE, HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES,
+        False, G, position - count, position,
+    )
+    value_rows = log_pointer(
+        payload, Payload, log_slot, LAYER, head, previous, 0,
+        LAYERS, H, K, V, GRANULARITY, PAGE, HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES,
+        True, G, position - count, position,
+    )
+    decays = tl.load(decay_pointer(Storage, DecayFrames, log_slot, (LAYER * PAGE + previous) * H + head,
+                                  valid if DECAY_BYTES > FRAME_BYTES else True, FRAME_BYTES, DECAY_BYTES), valid, other=0)
+    total = tl.sum(decays)
+    total_decay = tl.exp(total)
+    suffix = tl.exp(total - tl.cumsum(decays))
+    values = tl.load(value_rows[:, None] + v[None, :],
+                     valid[:, None] & (v[None, :] < V), other=0)
+    scaled = (values.to(tl.float32) * suffix[:, None]).to(XBC.dtype.element_ty)
 
     dt = tl.load(DT + req * DS0 + head * DS1)
     if DT_SCALE != 1.:
@@ -82,10 +79,7 @@ def _mamba2_replay_kernel(
         mask = (k[:, None] < K) & (v[None, :] < V)
         tile = state_tile_pointer(State, Payload, state_head, read, LAYER, head, k, v, H,
                                   HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES, V)
-        if not EAGER:
-            state = reconstruct_tile(tile, key_rows, scaled, valid, k, v, total_decay, K, V)
-        else:
-            state = tl.load(tile, mask, other=0).to(tl.float32)
+        state = reconstruct_tile(tile, key_rows, scaled, valid, k, v, total_decay, K, V)
         key = tl.load(key_head + k, k < K, other=0).to(tl.float32)
         query = tl.load(query_head + k, k < K, other=0).to(tl.float32)
         state_q += tl.sum(state * query[:, None], 0)
@@ -111,28 +105,3 @@ def _mamba2_replay_kernel(
         payload, Payload, log_slot, LAYER, head, position, v,
         LAYERS, H, K, V, GRANULARITY, PAGE, HEAD_BYTES, FRAME_BYTES, PAYLOAD_FRAMES, True, G,
     ), update, v < V)
-
-
-def mamba2_decode_to_logstate(
-    xbc, dt, A_log, dt_bias, D, config, pool, work_slots, log_slots, token_offsets,
-    replay_counts, *, eager=False, out=None,
-):
-    output = xbc.new_empty((len(xbc), config.num_heads, config.head_dim)) if out is None else out
-    bk, bv, warps, stages = mamba2_decode_config(
-        len(xbc), config.num_heads, config.state_dim, config.head_dim, replay=not eager, device=xbc.device,
-    )
-    bk = min(bk, triton.next_power_of_2(config.state_dim))
-    bv = min(bv, triton.next_power_of_2(config.head_dim))
-    _mamba2_replay_kernel[(triton.cdiv(config.head_dim, bv), len(xbc) * config.num_heads)](
-        xbc, dt, A_log, dt_bias, D, pool.storage.view(pool.state_dtype), pool.storage,
-        pool.payload_frame_table, pool.decay_frame_table,
-        work_slots, log_slots, token_offsets, replay_counts, output,
-        config.num_heads, config.num_groups, config.state_dim, config.head_dim,
-        xbc.stride(0), dt.stride(0), dt.stride(1),
-        pool.layout.num_linear_layers, config.layer_idx, eager,
-        pool.frame_bytes, pool.payload_frame_table.shape[1], pool.head_payload_bytes,
-        pool.layout.log_decay_bytes, pool.page_size, LOG_STATE_REPLAY_WINDOW,
-        bk, bv, num_warps=warps, num_stages=stages,
-        GRANULARITY=pool.layout.granularity, DT_SCALE=config.dt_scale,
-    )
-    return output

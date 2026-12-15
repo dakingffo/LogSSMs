@@ -69,7 +69,7 @@ def test_logstate_decode_selects_launch_config(monkeypatch, batch_size, eager, d
         assert grid == (V // expected[1], batch_size * 6)
         return
     assert config["BLOCK_K"] == ((32 if batch_size < 8 else 64) if tiled else K)
-    expected_v = 64 if tiled else (8 if V < 128 else (16 if batch_size == 1 else 32))
+    expected_v = 64 if tiled else (8 if V < 128 else 32)
     if not eager:
         expected_v = max(expected_v, 16)
     assert config["BLOCK_V"] == expected_v
