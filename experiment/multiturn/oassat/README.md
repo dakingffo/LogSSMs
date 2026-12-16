@@ -65,6 +65,19 @@ MODEL=/root/autodl-fs/models/Qwen3.6-27B \
   OUT_DIR=runs/oasst2-hybrid-mixed bash experiment/multiturn/oassat/run_all.sh
 ```
 
+## Repeated peak-concurrency runs and 95% CI
+
+Set `REPEATS=3` at peak concurrency (`C=64`) to collect three independent runs
+(`-c64`, `-c64-r2`, `-c64-r3`) per engine, then summarize run-to-run `Mean ± Std`
+and session-level Bootstrap 95% confidence intervals:
+
+```bash
+MODEL=/root/autodl-fs/models/Qwen3.6-27B CONCURRENCIES="64" REPEATS=3 \
+  bash scripts/multiturn.sh oassat
+bash scripts/multiturn.sh ci \
+  --results-dir experiment/multiturn/oassat/results/qwen36-27b-a800
+```
+
 ## Optional LogSSMs scheduler profile
 
 For a separate profiling run, set these variables before launching LogSSMs.

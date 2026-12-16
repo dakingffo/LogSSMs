@@ -1281,6 +1281,32 @@ Result make_core_with_reuse_priors_ffi(Int alloc_id, Int g, Int ps, bool enable_
     return ins.node_id;
   });
   reg(r, "tree_reset", [core]() { core->tree.reset(); core->reuse.reset(); });
+  reg(r, "reuse_stats", [core]() -> Result {
+    Result out;
+    out.Set("query_count", core->reuse.query_count);
+    out.Set("model_version", core->reuse.model_version);
+    out.Set("flush_count", core->reuse.flush_count);
+    out.Set("auto_flush_count", core->reuse.auto_flush_count);
+    out.Set("refit_count", core->reuse.refit_count);
+    std::vector<int64_t> gids;
+    std::vector<double> exps;
+    std::unordered_set<int64_t> seen_groups;
+    for (int32_t id = 1; id < core->tree.num_nodes_capacity(); ++id) {
+      const auto& n = core->tree.node(id);
+      if (!n.alive || n.analysis_owner <= 0) continue;
+      const auto& c = core->reuse.chain(n.analysis_owner);
+      if (!c.alive || !seen_groups.insert(c.group_id).second) continue;
+      gids.push_back(c.group_id);
+      exps.push_back(c.exponent);
+    }
+    List gid_list;
+    tvm::ffi::Array<double> exp_list;
+    for (int64_t g : gids) gid_list.push_back(g);
+    for (double e : exps) exp_list.push_back(e);
+    out.Set("group_ids", gid_list);
+    out.Set("group_exponents", exp_list);
+    return out;
+  });
   return r;
 }
 

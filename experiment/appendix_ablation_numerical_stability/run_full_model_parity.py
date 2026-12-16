@@ -4,6 +4,12 @@ Compares Cold Direct Prefill vs. LogState production serving path under repeated
 prefix hit -> Log-chain state recovery (ParallelConstructionKernel) -> hit-time
 Log-to-Checkpoint materialization across 8 chained turns (r = 1..8) on the full
 24-layer Qwen3.5-2B (FP32 state) and Falcon-H1-1.5B-Instruct (BF16 state) models.
+
+Each turn r-1 prefills 256 new tokens and runs 320 teacher-forced decode steps
+(256 main-branch tokens + 64 diverging tail tokens). Turn r then branches at
+512*r strictly inside turn r-1's decode-generated output, so every 512-token
+Log recovery chain spans 256 prefill-written Logs followed by 256 decode-written
+Logs at the default storage granularity g = 16.
 """
 from __future__ import annotations
 
@@ -39,10 +45,12 @@ MODELS: dict[str, dict[str, Any]] = {
 }
 
 TURN_STEP = 512
-TAIL_PAD = 128
+PREFILL_SUFFIX = 256
+DECODE_MAIN = TURN_STEP - PREFILL_SUFFIX  # 256 decode-written tokens on main branch
+TAIL_PAD = 64  # diverging decode tail past 512*r so 512*r is strictly interior to decode output
 EVAL_TOKENS = 64
 NUM_TURNS = 8  # r = 1..8 recoveries (plus turn 0 warm-up)
-GRANULARITY = 32
+GRANULARITY = 16
 
 
 def load_corpus_text(min_chars: int = 200_000) -> str:
@@ -59,7 +67,8 @@ def load_corpus_text(min_chars: int = 200_000) -> str:
 
 def build_turn_sequences(model_path: str) -> list[dict[str, Any]]:
     """Build deterministic multi-turn branching sequences so turn r matches
-    exactly 512 * r tokens of turn r-1 and branches at an interior Log boundary.
+    exactly 512 * r tokens of turn r-1, splitting strictly inside turn r-1's
+    decode-generated output (256 prefill-written Logs + 256 decode-written Logs).
     """
     tok = AutoTokenizer.from_pretrained(model_path)
     corpus = load_corpus_text()
@@ -68,24 +77,29 @@ def build_turn_sequences(model_path: str) -> list[dict[str, Any]]:
     while len(ids) < needed:
         ids = ids + ids
 
-    main_len = (NUM_TURNS + 1) * TURN_STEP
+    main_len = (NUM_TURNS + 1) * TURN_STEP + PREFILL_SUFFIX
     main_ids = ids[:main_len]
     aux_offset = main_len + 1024
 
     turns: list[dict[str, Any]] = []
     for r in range(NUM_TURNS + 1):
-        base_end = (r + 1) * TURN_STEP
-        pad_start = aux_offset + r * (TAIL_PAD + EVAL_TOKENS + 64)
-        tail_pad = ids[pad_start : pad_start + TAIL_PAD]
-        if base_end < len(main_ids) and tail_pad[0] == main_ids[base_end]:
-            tail_pad = [ids[pad_start + TAIL_PAD + EVAL_TOKENS + 1]] + tail_pad[1:]
-        eval_ids = ids[pad_start + TAIL_PAD : pad_start + TAIL_PAD + EVAL_TOKENS]
-        prompt_ids = main_ids[:base_end] + tail_pad
+        match_len = r * TURN_STEP
+        prompt_end = match_len + PREFILL_SUFFIX
+        branch_end = (r + 1) * TURN_STEP
+        pad_start = aux_offset + r * (TAIL_PAD + 64)
+        tail_pad = list(ids[pad_start : pad_start + TAIL_PAD])
+        if branch_end < len(main_ids) and tail_pad[0] == main_ids[branch_end]:
+            tail_pad[0] = ids[pad_start + TAIL_PAD + 1]
+        prompt_ids = list(main_ids[:prompt_end])
+        decode_ids = list(main_ids[prompt_end:branch_end]) + tail_pad
+        assert len(decode_ids) == DECODE_MAIN + TAIL_PAD
+        assert len(decode_ids) >= EVAL_TOKENS
         turns.append({
             "recovery_idx": r,
-            "expected_match_len": r * TURN_STEP,
+            "expected_match_len": match_len,
             "prompt_ids": prompt_ids,
-            "eval_ids": eval_ids,
+            "decode_ids": decode_ids,
+            "eval_ids": decode_ids[:EVAL_TOKENS],
         })
     return turns
 
@@ -130,7 +144,7 @@ def run_model_worker(model_key: str, out_json: Path) -> None:
     spec = MODELS[model_key]
     state_dtype = torch.float32 if spec["state_dtype"] == "fp32" else torch.bfloat16
     turns = build_turn_sequences(spec["path"])
-    max_seq = max(len(t["prompt_ids"]) + len(t["eval_ids"]) + 64 for t in turns)
+    max_seq = max(len(t["prompt_ids"]) + len(t["decode_ids"]) + 64 for t in turns)
 
     cfg = SchedulerConfig(
         model_path=spec["path"],
@@ -189,14 +203,16 @@ def run_model_worker(model_key: str, out_json: Path) -> None:
                     continue
 
                 prompt_t = torch.tensor(turn["prompt_ids"], dtype=torch.int32, device="cpu")
+                decode_ids: list[int] = turn["decode_ids"]
                 eval_ids: list[int] = turn["eval_ids"]
+                run_decode_steps = (len(eval_ids) - 1) if mode == "cold" else len(decode_ids)
                 uid = uid_base + idx + 1
 
                 before = dict(counters)
                 pending = PendingRequest(
                     uid=uid,
                     input_ids=prompt_t,
-                    sampling_params=SamplingParams(temperature=0.0, max_tokens=len(eval_ids) + 1),
+                    sampling_params=SamplingParams(temperature=0.0, max_tokens=run_decode_steps + 1),
                     cache_session_id="parity-session",
                 )
                 admission = cache_manager.begin_prefill_admission((), ())
@@ -227,11 +243,11 @@ def run_model_worker(model_key: str, out_json: Path) -> None:
                     input_ids=prompt_t,
                     table_idx=alloc.table_idx,
                     cached_len=matched_len,
-                    output_len=len(eval_ids) + 1,
+                    output_len=run_decode_steps + 1,
                     uid=uid,
                     sampling_params=pending.sampling_params,
                     cache_handle=handle,
-                    max_device_len=len(turn["prompt_ids"]) + len(eval_ids) + 1,
+                    max_device_len=len(turn["prompt_ids"]) + run_decode_steps + 1,
                 )
                 table_manager.token_pool[req.table_idx][matched_len : req.device_len].copy_(
                     prompt_t[matched_len : req.device_len].pin_memory(), non_blocking=True
@@ -247,10 +263,12 @@ def run_model_worker(model_key: str, out_json: Path) -> None:
 
                 turn_logits = [prefill_logits[0].float().cpu()]
 
-                # Teacher-forced decode steps -> predicts eval_ids[1..EVAL_TOKENS-1]
+                # Teacher-forced decode steps:
+                # - first EVAL_TOKENS-1 steps record logits predicting eval_ids[1..EVAL_TOKENS-1]
+                # - remaining steps (logstate mode) write decode Logs through 512*(r+1) + TAIL_PAD
                 req.complete_n(1)
-                for step in range(len(eval_ids) - 1):
-                    tok_id = eval_ids[step]
+                for step in range(run_decode_steps):
+                    tok_id = decode_ids[step]
                     req.append_host(torch.tensor([tok_id], dtype=torch.int32))
                     table_manager.token_pool[req.table_idx, req.cached_len] = tok_id
                     decode_batch = Batch(reqs=[req], phase="decode")
@@ -259,7 +277,8 @@ def run_model_worker(model_key: str, out_json: Path) -> None:
                     with engine.ctx.forward_batch(decode_batch):
                         step_logits = engine.model.forward()
                     cache_manager.after_forward(decode_batch)
-                    turn_logits.append(step_logits[0].float().cpu())
+                    if step < len(eval_ids) - 1:
+                        turn_logits.append(step_logits[0].float().cpu())
                     req.complete_n(1)
 
                 torch.cuda.synchronize()
@@ -348,6 +367,8 @@ def main() -> None:
     all_results: dict[str, Any] = {
         "config": {
             "turn_step": TURN_STEP,
+            "prefill_suffix": PREFILL_SUFFIX,
+            "decode_main": DECODE_MAIN,
             "tail_pad": TAIL_PAD,
             "eval_tokens": EVAL_TOKENS,
             "num_turns": NUM_TURNS,

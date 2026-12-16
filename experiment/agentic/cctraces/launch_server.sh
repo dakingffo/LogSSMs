@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if (( $# < 2 || $# > 3 )); then
-    echo "Usage: bash $0 {logstate|marconi|vllm} MODEL [PORT]" >&2
+    echo "Usage: bash $0 {logstate|marconi|vllm|sglang} MODEL [PORT]" >&2
     exit 2
 fi
 
@@ -23,6 +23,19 @@ case "$engine" in
             --gpu-memory-utilization 0.9 --enable-chunked-prefill --max-num-batched-tokens 8192 \
             --mamba-ssm-cache-dtype bfloat16 --mamba-cache-mode align \
             --enable-prefix-caching --enable-prompt-tokens-details
+        ;;
+    sglang)
+        : "${SGLANG_PYTHON:=/root/autodl-tmp/sglang-venv/bin/python}"
+        : "${SGLANG_ROOT:=/root/autodl-tmp/sglang-falcon-mixed}"
+        exec python "$launchers/launch_sglang.py" --sglang-python "$SGLANG_PYTHON" \
+            --sglang-root "$SGLANG_ROOT" --model-path "$model" --host 127.0.0.1 --port "$port" \
+            --tp-size 2 --dtype bfloat16 --mamba-ssm-dtype bfloat16 --context-length "$context_len" \
+            --json-model-override-args "{\"max_position_embeddings\":$context_len}" \
+            --max-running-requests 64 --mem-fraction-static 0.9 --chunked-prefill-size 8192 \
+            --max-prefill-tokens 16384 --page-size 1 --enable-mixed-chunk \
+            --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 2048 \
+            --mamba-radix-cache-strategy extra_buffer --mamba-track-interval 256 \
+            --mamba-full-memory-ratio 0.9
         ;;
     logstate)
         cache_args=(--granularity 16 --merge-adjustment true --hit-materialization true --eager-state false)

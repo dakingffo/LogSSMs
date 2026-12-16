@@ -1,49 +1,26 @@
 # Granularity ablation
 
-Compare LogState granularity 16, 32, and 64 at 16, 32, 48, and 64 concurrent
-trees using CPU replay.
+Compare LogState storage granularities $g \in \{16, 32, 64\}$ across concurrencies
+$C \in \{16, 32, 48, 64\}$ on the exact Platform A (\texttt{Qwen3.6-27B}, 2×A800-SXM4-80GB,
+TP=2, FP32 state, 44.27 GiB/rank unified frame pool) OASST2 workloads from Section 5.2.
 
 ```bash
-bash scripts/ablation_granularity.sh
+bash scripts/ablation_granularity.sh --out experiment/apendix_ablation_granularity/results/qwen36-27b-a800-c16-64
 ```
 
-All points replay the same 64 OASST2 trees from `data/history.json`. The
-history contains the actual prompt and output token IDs recorded on
-Qwen3.6-27B with a 1,024-token output cap and EOS enabled. Replay verifies
-each continuation against its parent's exact prompt and generated tokens.
-Admission uses the original 1,024-token budget, and decoding stops at the
-recorded EOS token or at the budget.
-One request per tree can be in flight. A tree retains its client slot until
-the client observes its last response, then another tree takes the slot.
-A finished response passes through one receive interval before it becomes
-visible to the simulated client. This models the frontend round trip while
-the scheduler retains its production deferred-release behavior. The
-client-side history does not record exact server-side receive iterations.
+Each concurrency $C \in \{16, 32, 48, 64\}$ replays the recorded Section 5.2 OASST2
+history from `experiment/multiturn/oassat/results/qwen36-27b-a800/logstate-c{C}/history.json`
+($16, 32, 48, 64$ trees; $156, 305, 460, 614$ requests) under identical per-rank cache
+capacity (`47,533,522,944` bytes = `44.27 GiB/rank`, corresponding to `90,663` 512 KiB frames
+at $g=16$, `45,331` 1 MiB frames at $g=32$, and `22,665` 2 MiB frames at $g=64$), with
+`state_cache_dtype=float32`, online analysis, and hit-time materialization enabled.
 
-The production scheduler and LogState allocator run with TP=2 metadata and
-the same cache byte budget per rank at every point. The number of frames
-depends on granularity. The server-side limit stays at 64 requests. Online
-analysis and hit materialization are enabled.
-
-The horizontal axis shows the unweighted mean of individual continuation
-request hit fractions. The vertical axis shows the token-weighted historical
-prefix hit rate. Both use the recoverable cache length at admission, capped
-at the parent's prompt and output length. Roots have no parent history and
-are excluded. Marker shapes identify the concurrent tree cap and colors
-identify the granularity in tokens. Gray solid lines connect points at the
-same concurrency.
-
-Dashed curves connect points with the same granularity and extend to the plot
-edges along their endpoint slopes.
-
-The runner writes replay reports, `summary.json`, `granularity.pdf`, and
-`granularity.png` to `results/<run>/`. Use `--out` to select another directory,
-`--granularity` and `--concurrency` to run selected points, and `PYTHON` to
-select the interpreter. The replay requires the LogSSMs Python dependencies
-and Matplotlib, and runs without a GPU.
+The two-panel figure plots (a) request-level prefix hit rate (unweighted mean over
+continuations) and (b) historical prefix hit rate (token-weighted over continuations)
+against concurrency $C$.
 
 To redraw an existing complete run from its request-level reports:
 
 ```bash
-bash scripts/ablation_granularity.sh --plot-only --out experiment/apendix_ablation_granularity/results/<run>
+bash scripts/ablation_granularity.sh --plot-only --out experiment/apendix_ablation_granularity/results/qwen36-27b-a800-c16-64
 ```

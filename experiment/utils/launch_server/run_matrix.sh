@@ -10,11 +10,16 @@ dataset=${1:---help}
 
 usage() {
     case "$suite" in
-        multiturn) echo 'Usage: scripts/multiturn.sh {oassat|sharegpt} [--dry-run]' ;;
-        agentic)   echo 'Usage: scripts/agentic.sh {cctraces|freeinference} [--dry-run]' ;;
+        multiturn)
+            echo 'Usage: scripts/multiturn.sh {oassat|sharegpt} [--dry-run]'
+            echo '       scripts/multiturn.sh {plot|ci} [arguments...]'
+            ;;
+        agentic)
+            echo 'Usage: scripts/agentic.sh {cctraces|freeinference} [--dry-run]'
+            echo '       scripts/agentic.sh plot [plot arguments...]'
+            ;;
     esac
-    echo "       scripts/$suite.sh plot [plot arguments...]"
-    echo 'Set MODEL, OUT_DIR, ENGINES, CONCURRENCIES, or PORT to select a run.'
+    echo 'Set MODEL, OUT_DIR, ENGINES, CONCURRENCIES, REPEATS, or PORT to select a run.'
     echo 'Set PYTHON (or LOGSSMS_PYTHON), VLLM_PYTHON, FLASHSTATES_PYTHON, SGLANG_PYTHON, and SGLANG_ROOT as needed.'
 }
 
@@ -33,6 +38,9 @@ export MPLBACKEND=Agg PYTHONUNBUFFERED=1
 
 if [[ "$dataset" == plot ]]; then
     exec "$python_bin" -m "experiment.$suite.plot" "$@"
+fi
+if [[ "$suite" == multiturn && "$dataset" == ci ]]; then
+    exec "$python_bin" -m "experiment.multiturn.summarize_ci" "$@"
 fi
 
 state_dtype=auto
@@ -57,7 +65,7 @@ case "$suite/$dataset" in
     agentic/cctraces)
         model_name=Falcon-H1-3B-Instruct
         result_dir=
-        default_engines='logstate marconi vllm'
+        default_engines='logstate marconi vllm sglang'
         default_concurrencies='4 8'
         context_limit=262144
         state_dtype=bfloat16
@@ -66,7 +74,7 @@ case "$suite/$dataset" in
     agentic/freeinference)
         model_name=Qwen3.5-4B
         result_dir=
-        default_engines='flashstates sglang logstate'
+        default_engines='flashstates sglang logstate marconi vllm'
         default_concurrencies='8 16'
         context_limit=262144
         sglang_source=/root/autodl-tmp/sglang
@@ -90,12 +98,20 @@ url="http://127.0.0.1:$port"
 tp=${TP_SIZE:-2}
 memory=${MEMORY_RATIO:-0.9}
 context_limit=${MAX_SEQ_LEN:-$context_limit}
+sglang_overrides=()
 if [[ "$dataset" == cctraces ]]; then
     model_overrides=(--hf-overrides "{\"max_position_embeddings\":$context_limit}")
+    sglang_overrides=(--json-model-override-args "{\"max_position_embeddings\":$context_limit}")
 fi
 max_running=${MAX_RUNNING:-64}
 output_len=${OUTPUT_LEN:-1024}
 seed=${SEED:-0}
+repeats=${REPEATS:-1}
+run_suffix=${RUN_SUFFIX:-}
+if [[ ! "$repeats" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Expected a positive REPEATS count, got $repeats" >&2
+    exit 2
+fi
 request_timeout=${REQUEST_TIMEOUT:-600}
 startup_timeout=${SERVER_STARTUP_TIMEOUT:-1200}
 out_dir=${OUT_DIR:-$repo_root/experiment/$suite/$dataset/results${result_dir:+/$result_dir}}
@@ -193,7 +209,8 @@ make_commands() {
                 --max-running-requests "$max_running" --mem-fraction-static "$memory" --chunked-prefill-size 8192
                 --max-prefill-tokens 16384 --page-size 1 --enable-mixed-chunk --cuda-graph-backend-prefill breakable
                 --cuda-graph-max-bs-prefill 2048 --mamba-radix-cache-strategy extra_buffer
-                --mamba-track-interval 256 --mamba-full-memory-ratio 0.9 --random-seed "$seed")
+                --mamba-track-interval 256 --mamba-full-memory-ratio 0.9 --random-seed "$seed"
+                "${sglang_overrides[@]}")
             ;;
     esac
     server+=("${address[@]}")
@@ -259,60 +276,67 @@ is_complete() {
         "$python_bin" -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("status") != "complete")' "$1/report.json" 2>/dev/null
 }
 
-for engine in "${engines[@]}"; do
-    for concurrency in "${concurrencies[@]}"; do
-        run_name="$engine-c$concurrency"
-        make_commands "$engine" "$concurrency" "$run_name"
-        if (( dry_run )); then
-            printf '[%s] Server ' "$run_name"
-            printf '%q ' "${server[@]}"
-            printf '\n'
-            printf '[%s] Client ' "$run_name"
-            printf '%q ' "${client[@]}"
-            printf '\n'
-            continue
-        fi
-        run_dir="$out_dir/$run_name"
-        if is_complete "$run_dir"; then
-            echo "Skipping completed run $run_dir"
-            continue
-        fi
-        if curl --noproxy 127.0.0.1 -sS --max-time 1 -o /dev/null "$url/" 2>/dev/null; then
-            echo "Port $port is already serving." >&2
-            exit 1
-        fi
-        mkdir -p "$out_dir" "$log_dir"
-        server_log="$log_dir/$run_name.server.log"
-        client_log="$log_dir/$run_name.client.log"
-        launch_record="$log_dir/$run_name.command"
-        if [[ -e "$run_dir" || -e "$server_log" || -e "$client_log" || -e "$launch_record" ]]; then
-            mkdir -p "$out_dir/attempts"
-            attempt=$(mktemp -d "$out_dir/attempts/$run_name.XXXXXX")
-            for item in "$run_dir" "$server_log" "$client_log" "$launch_record"; do
-                [[ ! -e "$item" ]] || mv -- "$item" "$attempt/"
-            done
-        fi
-        printf '%q ' "${server[@]}" >"$launch_record"
-        printf '\n' >>"$launch_record"
-        printf '[%s] Starting %s\n' "$(date -Is)" "$run_name"
-        setsid "${server[@]}" >"$server_log" 2>&1 </dev/null &
-        server_pid=$!
-        wait_for_server "$server_log"
-        setsid "${client[@]}" > >(tee "$client_log") 2>&1 &
-        client_pid=$!
-        wait "$client_pid"
-        client_pid=
-        if ! is_complete "$run_dir"; then
-            echo "Missing completed report or request history in $run_dir" >&2
-            exit 1
-        fi
-        stop_server
+for ((rep = 1; rep <= repeats; rep++)); do
+    rep_suffix="$run_suffix"
+    if (( rep > 1 )); then
+        rep_suffix="${run_suffix}-r${rep}"
+    fi
+    for engine in "${engines[@]}"; do
+        for concurrency in "${concurrencies[@]}"; do
+            run_name="$engine-c$concurrency$rep_suffix"
+            make_commands "$engine" "$concurrency" "$run_name"
+            if (( dry_run )); then
+                printf '[%s] Server ' "$run_name"
+                printf '%q ' "${server[@]}"
+                printf '\n'
+                printf '[%s] Client ' "$run_name"
+                printf '%q ' "${client[@]}"
+                printf '\n'
+                continue
+            fi
+            run_dir="$out_dir/$run_name"
+            if is_complete "$run_dir"; then
+                echo "Skipping completed run $run_dir"
+                continue
+            fi
+            if curl --noproxy 127.0.0.1 -sS --max-time 1 -o /dev/null "$url/" 2>/dev/null; then
+                echo "Port $port is already serving." >&2
+                exit 1
+            fi
+            mkdir -p "$out_dir" "$log_dir"
+            server_log="$log_dir/$run_name.server.log"
+            client_log="$log_dir/$run_name.client.log"
+            launch_record="$log_dir/$run_name.command"
+            if [[ -e "$run_dir" || -e "$server_log" || -e "$client_log" || -e "$launch_record" ]]; then
+                mkdir -p "$out_dir/attempts"
+                attempt=$(mktemp -d "$out_dir/attempts/$run_name.XXXXXX")
+                for item in "$run_dir" "$server_log" "$client_log" "$launch_record"; do
+                    [[ ! -e "$item" ]] || mv -- "$item" "$attempt/"
+                done
+            fi
+            printf '%q ' "${server[@]}" >"$launch_record"
+            printf '\n' >>"$launch_record"
+            printf '[%s] Starting %s\n' "$(date -Is)" "$run_name"
+            setsid "${server[@]}" >"$server_log" 2>&1 </dev/null &
+            server_pid=$!
+            wait_for_server "$server_log"
+            setsid "${client[@]}" > >(tee "$client_log") 2>&1 &
+            client_pid=$!
+            wait "$client_pid"
+            client_pid=
+            if ! is_complete "$run_dir"; then
+                echo "Missing completed report or request history in $run_dir" >&2
+                exit 1
+            fi
+            stop_server
+        done
     done
 done
 
 if (( ! dry_run )) && [[ "${PLOT_AFTER_RUN:-0}" == 1 ]]; then
     runs=()
     for run in "$out_dir"/*-c[0-9]*; do
+        [[ "$(basename -- "$run")" =~ -c[0-9]+$ ]] || continue
         if is_complete "$run"; then
             runs+=("$run")
         fi

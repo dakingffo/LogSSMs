@@ -12,14 +12,14 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from logssms.cache import LogStateCacheConfig, MHALogStatePool
+from logssms.cache import LogStateCacheConfig, MHALogStatePool, NaiveCacheConfig
 from logssms.core import Batch, Request, SamplingParams
 from logssms.distributed import DistributedInfo
 from logssms.engine import Engine, EngineConfig
 from logssms.kernel.linear_attention.logstate import restore_log_state_chains
 from logssms.scheduler.prefill import PendingRequest, PrefillAdder, PrefillManager
 from logssms.scheduler.table import TableManager
-from logssms.utils import load_model_config
+from logssms.utils import align_ceil, load_model_config
 
 DEFAULT_OUT = Path("experiment/microbenchmark/results")
 METRICS = ("prefill", "parallel_construction")
@@ -43,12 +43,14 @@ class Workload:
         self.prefill_manager = PrefillManager(self.table.token_pool)
         self.rng = torch.Generator(device="cpu").manual_seed(521)
         self.uid = 0
-        pool = engine.linear_state
-        assert isinstance(pool, MHALogStatePool)
-        slots = pool.reserve(works=2)
-        if slots is None:
-            raise RuntimeError("Could not reserve two construction work states")
-        self.construction_slots = slots[2]
+        self.construction_slots: list[int] | None = None
+        if engine.config.cache_type == "logstate":
+            pool = engine.linear_state
+            assert isinstance(pool, MHALogStatePool)
+            slots = pool.reserve(works=2)
+            if slots is None:
+                raise RuntimeError("Could not reserve two construction work states")
+            self.construction_slots = slots[2]
 
     def prompt(self, length: int) -> torch.Tensor:
         vocab_size = self.engine.config.model_config.vocab_size
@@ -147,6 +149,17 @@ class Workload:
         self.prefill(continuation)
         return audit, samples[warmup:]
 
+    def run_pure_prefill_length(self, length: int, args: argparse.Namespace) -> list[float]:
+        prefills = []
+        for _ in range(args.warmup + args.iters):
+            req = self.admit(self.prompt(length))
+            if req.cached_len != 0:
+                raise RuntimeError("Expected a cold full-model pure prefill")
+            elapsed = self.prefill(req, measure=True)
+            assert elapsed is not None
+            prefills.append(elapsed)
+        return prefills[args.warmup:]
+
     def run_length(self, length: int, args: argparse.Namespace) -> tuple[dict, list[list[float]]]:
         audit, construction = self.construction(length, args.warmup, args.iters)
         prefills = []
@@ -180,6 +193,7 @@ def run_rank(rank: int, args: argparse.Namespace, rendezvous: str) -> None:
         tp_info=DistributedInfo(rank, args.tp_size),
         dtype=dtype,
         state_cache_dtype=state_dtype,
+        attention_backend="fi",
         cache_type="logstate",
         cache_config=LogStateCacheConfig(enable_hit_materialization=False),
         max_running_req=1,
@@ -190,13 +204,17 @@ def run_rank(rank: int, args: argparse.Namespace, rendezvous: str) -> None:
         rendezvous=rendezvous,
     )
     engine = Engine(config)
+    device_name = torch.cuda.get_device_name(engine.device)
+    model_dtype_name = str(engine.dtype).removeprefix("torch.")
+    state_dtype_name = str(engine.linear_state.state_dtype).removeprefix("torch.")
+    granularity = config.page_size
+    results: list[dict] = []
     try:
         if engine.max_seq_len < config.max_seq_len:
             raise RuntimeError(f"Cache supports {engine.max_seq_len} tokens; need {config.max_seq_len}")
         if args.state_cache_dtype == "auto" and config.state_dtype != torch.float32:
             raise RuntimeError(f"Expected auto state cache dtype to resolve to FP32, got {config.state_dtype}")
         workload = Workload(engine)
-        results = []
         for length in args.lengths:
             audit, samples = workload.run_length(length, args)
             # One observation per iteration, taking the slowest rank's interval.
@@ -205,29 +223,80 @@ def run_rank(rank: int, args: argparse.Namespace, rendezvous: str) -> None:
             row = {"context_length": length, "prefix_reuse": audit}
             row.update({name: latency_stats(values) for name, values in zip(METRICS, timings.tolist(), strict=True)})
             results.append(row)
-
-        if rank == 0:
-            args.out_dir.mkdir(parents=True, exist_ok=True)
-            path = args.out_dir / "kernel_microbench.json"
-            path.write_text(json.dumps({
-                "model": args.model_path,
-                "device": torch.cuda.get_device_name(engine.device),
-                "tp_size": args.tp_size,
-                "dummy_weight": args.dummy_weight,
-                "model_dtype": str(engine.dtype).removeprefix("torch."),
-                "state_cache_dtype_requested": args.state_cache_dtype,
-                "state_cache_dtype": str(engine.linear_state.state_dtype).removeprefix("torch."),
-                "granularity": config.page_size,
-                "prefill_bs": 1,
-                "construction_chains": 1,
-                "cuda_graphs": False,
-                "warmup": args.warmup,
-                "iters": args.iters,
-                "results": results,
-            }, indent=2) + "\n", encoding="utf-8")
-            print(path, flush=True)
     finally:
         engine.shutdown()
+
+    pure_page_size: int | None = None
+    if args.compare_pure_prefill:
+        torch.cuda.empty_cache()
+        pure_page_size = align_ceil(max(args.lengths), 64)
+        pure_config = BenchmarkConfig(
+            model_path=args.model_path,
+            tp_info=DistributedInfo(rank, args.tp_size),
+            dtype=dtype,
+            state_cache_dtype=state_dtype,
+            attention_backend="fi",
+            cache_type="naive",
+            cache_config=NaiveCacheConfig(page_size=pure_page_size),
+            max_running_req=1,
+            max_seq_len_override=max(args.lengths) + 3,
+            memory_ratio=args.memory_ratio,
+            use_dummy_weight=args.dummy_weight,
+            cuda_graph_bs=[],
+            rendezvous=f"{rendezvous}-pure",
+        )
+        pure_engine = Engine(pure_config)
+        try:
+            if pure_engine.max_seq_len < pure_config.max_seq_len:
+                raise RuntimeError(
+                    f"Naive cache supports {pure_engine.max_seq_len} tokens; need {pure_config.max_seq_len}"
+                )
+            pure_workload = Workload(pure_engine)
+            for row in results:
+                length = row["context_length"]
+                pure_samples = pure_workload.run_pure_prefill_length(length, args)
+                timings = torch.tensor(pure_samples, dtype=torch.float64, device="cpu")
+                dist.all_reduce(timings, op=dist.ReduceOp.MAX, group=pure_engine.tp_cpu_group)
+                pure_stats = latency_stats(timings.tolist())
+                row["prefill_pure"] = pure_stats
+                delta_ms = row["prefill"]["p50_ms"] - pure_stats["p50_ms"]
+                row["log_writeback_overhead_ms"] = delta_ms
+                row["log_writeback_overhead_pct"] = (
+                    100.0 * delta_ms / pure_stats["p50_ms"] if pure_stats["p50_ms"] > 0 else 0.0
+                )
+                if rank == 0:
+                    print(
+                        f"Context {length}: pure_prefill={pure_stats['p50_ms']:.2f}ms, "
+                        f"prefill_with_log={row['prefill']['p50_ms']:.2f}ms "
+                        f"({delta_ms:+.2f}ms / {row['log_writeback_overhead_pct']:+.2f}%), "
+                        f"construction={row['parallel_construction']['p50_ms']:.2f}ms",
+                        flush=True,
+                    )
+        finally:
+            pure_engine.shutdown()
+
+    if rank == 0:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        path = args.out_dir / "kernel_microbench.json"
+        path.write_text(json.dumps({
+            "model": args.model_path,
+            "device": device_name,
+            "tp_size": args.tp_size,
+            "dummy_weight": args.dummy_weight,
+            "model_dtype": model_dtype_name,
+            "state_cache_dtype_requested": args.state_cache_dtype,
+            "state_cache_dtype": state_dtype_name,
+            "granularity": granularity,
+            "pure_prefill_enabled": args.compare_pure_prefill,
+            "pure_prefill_page_size": pure_page_size,
+            "prefill_bs": 1,
+            "construction_chains": 1,
+            "cuda_graphs": False,
+            "warmup": args.warmup,
+            "iters": args.iters,
+            "results": results,
+        }, indent=2) + "\n", encoding="utf-8")
+        print(path, flush=True)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -237,6 +306,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--lengths", default="1024,2048,4096,8192")
     parser.add_argument("--state-cache-dtype", choices=("auto", "float32", "bfloat16", "float16"), default="auto")
     parser.add_argument("--dummy-weight", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--compare-pure-prefill",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Also measure pure prefill (naive cache, no Log writeback) for direct overhead comparison.",
+    )
     parser.add_argument("--memory-ratio", type=float, default=0.85)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=10)

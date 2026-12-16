@@ -1,4 +1,4 @@
-"""Replay recorded multiturn requests to compare LogState granularities."""
+"""Replay recorded OASST2 multiturn requests to compare LogState granularities."""
 
 from __future__ import annotations
 
@@ -13,20 +13,33 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+DEFAULT_HISTORY_DIR = ROOT / "experiment/multiturn/oassat/results/qwen36-27b-a800"
 GRANULARITIES = (16, 32, 64)
 CONCURRENCIES = (16, 32, 48, 64)
 
 
-def run_point(args, output, case, digest, granularity, concurrency):
+def resolve_history(args, concurrency: int) -> tuple[Path, int]:
+    if args.history is not None:
+        return args.history.resolve(), int(args.tree_count or concurrency)
+    path = (args.history_dir / f"logstate-c{concurrency}/history.json").resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing OASST2 history for concurrency {concurrency}: {path}")
+    return path, concurrency
+
+
+def run_point(args, output, base_case, granularity, concurrency):
+    history_path, tree_count = resolve_history(args, concurrency)
+    digest = hashlib.sha256(history_path.read_bytes()).hexdigest()
+    case = dict(base_case, granularity=granularity, tree_count=tree_count)
     name = f"g{granularity}-c{concurrency}"
     config = output / f"{name}-case.json"
-    config.write_text(json.dumps(dict(case, granularity=granularity), indent=2) + "\n")
+    config.write_text(json.dumps(case, indent=2) + "\n")
     result_path = output / f"{name}.json"
     log_path = output / f"{name}.log"
     with log_path.open("w") as log:
         result = subprocess.run([
             sys.executable, "-m", "experiment.utils.cpu_replay.replay",
-            "--case", str(config), "--history", str(args.history),
+            "--case", str(config), "--history", str(history_path),
             "--out", str(result_path), "--mode", "online",
             "--batch-size", str(case["max_running_requests"]),
             "--tree-concurrency", str(concurrency), "--hit-materialization", "--skip-layout-snapshots",
@@ -43,113 +56,105 @@ def summarize_point(result_path, case, digest, granularity, concurrency):
             or data["request_hit_rate"] is None
             or data["num_frames"] * data["frame_bytes"] > case["cache_bytes_per_rank"]):
         raise RuntimeError(f"Unexpected replay result for {result_path.stem}: {result_path}")
-    print(f"{result_path.stem}: history {data['historical_hit_rate']:.2%}, "
-          f"request {data['request_hit_rate']:.2%}", flush=True)
+    print(f"{result_path.stem}: request {data['request_hit_rate']:.2%}, "
+          f"history {data['historical_hit_rate']:.2%} "
+          f"(frames={data['num_frames']}, ckpt={data['checkpoint_frames']}, mat={data['materialize_log_count']})",
+          flush=True)
     return {key: data[key] for key in (
-        "granularity", "tree_concurrency", "historical_hit_rate", "request_hit_rate",
-        "requests", "num_frames", "frame_bytes",
+        "granularity", "tree_concurrency", "tree_count", "historical_hit_rate", "request_hit_rate",
+        "requests", "num_frames", "frame_bytes", "checkpoint_frames", "materialize_log_count",
+        "trace_sha256",
     )}
-
-
-def smooth_boundary(x, y, y_limits):
-    import numpy as np
-
-    widths = np.diff(y)
-    slopes = np.diff(x) / widths
-    tangent = np.empty_like(y)
-    tangent[0], tangent[-1] = slopes[0], slopes[-1]
-    left, right = slopes[:-1], slopes[1:]
-    shared = (left * right) > 0
-    interior = tangent[1:-1]
-    interior.fill(0)
-    interior[shared] = 2 * left[shared] * right[shared] / (left[shared] + right[shared])
-    # Cubic Hermite interpolation through the measured points.
-    t = np.linspace(0, 1, 40, endpoint=False)
-    ys = y[:-1, None] + widths[:, None] * t
-    xs = ((2 * t**3 - 3 * t**2 + 1) * x[:-1, None]
-          + (t**3 - 2 * t**2 + t) * (widths * tangent[:-1])[:, None]
-          + (-2 * t**3 + 3 * t**2) * x[1:, None]
-          + (t**3 - t**2) * (widths * tangent[1:])[:, None])
-    low, high = y_limits
-    left_edge = x[0] + tangent[0] * (low - y[0])
-    right_edge = x[-1] + tangent[-1] * (high - y[-1])
-    return (np.r_[left_edge, xs.ravel(), x[-1], right_edge],
-            np.r_[low, ys.ravel(), y[-1], high])
 
 
 def plot(points, output):
     import matplotlib
     matplotlib.use("Agg")
-    import numpy as np
     from matplotlib import pyplot as plt
-    from matplotlib.lines import Line2D
     from matplotlib.ticker import PercentFormatter
 
-    fig, ax = plt.subplots(figsize=(6, 4), layout="constrained")
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans",
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.titlesize": 11,
+        "axes.labelsize": 10.5,
+        "xtick.labelsize": 9.5,
+        "ytick.labelsize": 9.5,
+        "legend.fontsize": 9.5,
+    })
+
     colors = {16: "#863da0", 32: "#00875f", 64: "#d56500"}
-    markers = {16: "o", 32: "s", 48: "^", 64: "D"}
+    markers = {16: "o", 32: "s", 64: "^"}
     concurrencies = sorted({point["tree_concurrency"] for point in points})
     granularities = sorted({point["granularity"] for point in points})
 
-    def coordinates(point):
-        return point["request_hit_rate"], point["historical_hit_rate"]
+    fig, axes = plt.subplots(1, 2, figsize=(8.4, 3.25), layout="constrained", sharex=True)
+    panels = [
+        (axes[0], "request_hit_rate", "(a) Request-level prefix hit rate", (0.895, 1.002)),
+        (axes[1], "historical_hit_rate", "(b) Historical prefix hit rate", (0.935, 1.002)),
+    ]
 
-    for concurrency in concurrencies:
-        series = sorted(
-            (point for point in points if point["tree_concurrency"] == concurrency),
-            key=lambda point: point["granularity"],
-        )
-        x, y = zip(*(coordinates(point) for point in series), strict=True)
-        ax.plot(x, y, color="#687487", linewidth=1.25, alpha=0.65, zorder=3)
-        ax.scatter(x, y, c=[colors[point["granularity"]] for point in series],
-                   marker=markers[concurrency], s=45, edgecolors="white", linewidths=0.55, zorder=4)
+    for ax, metric, title, ylim in panels:
+        for g in granularities:
+            series = sorted(
+                (p for p in points if p["granularity"] == g),
+                key=lambda p: p["tree_concurrency"],
+            )
+            xs = [p["tree_concurrency"] for p in series]
+            ys = [p[metric] for p in series]
+            frame_kib = series[0]["frame_bytes"] // 1024
+            frame_lbl = f"{frame_kib} KiB" if frame_kib < 1024 else f"{frame_kib // 1024} MiB"
+            ax.plot(
+                xs, ys,
+                color=colors[g], marker=markers[g], markersize=6.0, linewidth=2.0,
+                markeredgecolor="white", markeredgewidth=0.7,
+                label=f"$g={g}$ ({frame_lbl}/frame)",
+                zorder=4,
+            )
+            for x, y in zip(xs, ys, strict=True):
+                offset = 9 if g == 16 else -12
+                ax.annotate(
+                    f"{y * 100:.2f}%",
+                    xy=(x, y), xytext=(0, offset), textcoords="offset points",
+                    ha="center", va="center", fontsize=8.2, color=colors[g],
+                    fontweight="bold" if g == 16 else "normal",
+                )
+        ax.set_title(title, pad=8)
+        ax.set_xlabel("Concurrency ($C$ trees)")
+        ax.set_xticks(concurrencies)
+        ax.set_xlim(min(concurrencies) - 6, max(concurrencies) + 7)
+        ax.set_ylim(*ylim)
+        ax.yaxis.set_major_formatter(PercentFormatter(1, decimals=0))
+        ax.grid(True, axis="y", linestyle="--", alpha=0.28, zorder=1)
+        ax.grid(True, axis="x", linestyle=":", alpha=0.18, zorder=1)
 
-    ax.set(xlabel="Request-level prefix hit rate", ylabel="Historical prefix hit rate")
-    ax.xaxis.set_major_formatter(PercentFormatter(1, decimals=1))
-    ax.yaxis.set_major_formatter(PercentFormatter(1, decimals=1))
-    ax.margins(x=0.12, y=0.12)
-    x_limits, y_limits = ax.get_xlim(), ax.get_ylim()
-    ax.set(xlim=x_limits, ylim=y_limits)
-
-    for granularity in granularities:
-        samples = sorted(
-            {coordinates(point) for point in points if point["granularity"] == granularity},
-            key=lambda xy: (xy[1], xy[0]),
-        )
-        if len(samples) < 2:
-            continue
-        x, y = np.array(samples).T
-        if not np.all(np.diff(y) > 0):
-            ax.plot(x, y, "--", color=colors[granularity], linewidth=1, zorder=2)
-            continue
-        ax.plot(*smooth_boundary(x, y, y_limits), "--",
-                color=colors[granularity], linewidth=1.05, zorder=2)
-
-    ax.grid(alpha=0.25)
-    concurrency_legend = ax.legend(
-        handles=[Line2D([], [], color="#465162", linestyle="None", marker=markers[c],
-                        label=str(c)) for c in concurrencies],
-        title="Concurrency", loc="upper left", ncol=2,
+    axes[0].set_ylabel("Prefix hit rate")
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(
+        handles, labels,
+        loc="upper center", bbox_to_anchor=(0.5, 1.11),
+        ncol=3, frameon=False, handlelength=2.2, columnspacing=1.6,
     )
-    ax.add_artist(concurrency_legend)
-    ax.legend(
-        handles=[Line2D([], [], color=colors[g], linestyle="--", label=str(g))
-                 for g in granularities],
-        title="Granularity", loc="upper left", bbox_to_anchor=(0, 0.79),
-    )
+
     for suffix in ("pdf", "png"):
-        fig.savefig(output / f"granularity.{suffix}", dpi=200)
+        fig.savefig(output / f"granularity.{suffix}", dpi=220, bbox_inches="tight")
     plt.close(fig)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--history", type=Path, default=HERE / "data/history.json")
+    parser.add_argument("--history-dir", type=Path, default=DEFAULT_HISTORY_DIR,
+                        help="Directory containing per-concurrency logstate-c{C}/history.json runs")
+    parser.add_argument("--history", type=Path, default=None,
+                        help="Optional single history.json to replay across all concurrencies")
+    parser.add_argument("--tree-count", type=int, default=None,
+                        help="Expected tree count when --history is supplied (default: case.tree_count)")
     parser.add_argument("--case", type=Path, default=HERE / "data/case.json")
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--granularity", nargs="+", type=int, choices=GRANULARITIES, default=GRANULARITIES)
     parser.add_argument("--concurrency", nargs="+", type=int, choices=CONCURRENCIES, default=CONCURRENCIES)
-    parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--plot-only", action="store_true", help="Regenerate the plot from reports in --out")
     args = parser.parse_args()
     if args.workers < 1:
@@ -157,22 +162,27 @@ def main():
     if args.plot_only and args.out is None:
         parser.error("--plot-only requires --out with existing reports")
     output = (args.out or HERE / "results" / datetime.now().strftime("%Y%m%d-%H%M%S")).resolve()
-    args.history = args.history.resolve()
-    case = json.loads(args.case.read_text())
-    digest = hashlib.sha256(args.history.read_bytes()).hexdigest()
+    base_case = json.loads(args.case.read_text())
+    if args.history is not None and args.tree_count is None:
+        args.tree_count = int(base_case["tree_count"])
     output.mkdir(parents=True, exist_ok=True)
-    matrix = [(g, c) for g in sorted(set(args.granularity)) for c in sorted(set(args.concurrency))]
+    matrix = [(g, c) for c in sorted(set(args.concurrency)) for g in sorted(set(args.granularity))]
     if args.plot_only:
-        points = [
-            summarize_point(output / f"g{g}-c{c}.json", case, digest, g, c)
-            for g, c in matrix
-        ]
+        points = []
+        for g, c in matrix:
+            history_path, tree_count = resolve_history(args, c)
+            digest = hashlib.sha256(history_path.read_bytes()).hexdigest()
+            case = dict(base_case, granularity=g, tree_count=tree_count)
+            points.append(summarize_point(output / f"g{g}-c{c}.json", case, digest, g, c))
     else:
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            points = list(pool.map(lambda point: run_point(args, output, case, digest, *point), matrix))
+            points = list(pool.map(lambda point: run_point(args, output, base_case, *point), matrix))
 
     (output / "summary.json").write_text(json.dumps(dict(
-        case=case, history_sha256=digest, points=points,
+        case=base_case,
+        history_dir=str(args.history_dir) if args.history is None else None,
+        history=str(args.history) if args.history is not None else None,
+        points=points,
     ), indent=2) + "\n")
     plot(points, output)
     print(output / "granularity.pdf")

@@ -21,7 +21,11 @@ IDs with a suffix. The harness checks the exact token prefix and requires
 admission to hit `L` cached tokens, including the first generated token.
 The JSON records the hit and the number of log segments and tokens replayed.
 
-- **Prefill** clocks a full cold forward of `L` new tokens at batch size 1.
+- **Pure Prefill** clocks a full cold forward of `L` new tokens at batch size 1
+  using the `naive` cache (standard chunked prefill without Log writeback or
+  intermediate Checkpoints; enabled by default via `--compare-pure-prefill`).
+- **Prefill (+ Log)** clocks the same full cold forward of `L` new tokens under
+  `logstate` with fused Log writeback enabled.
 - **ParallelConstructionKernel** clocks one call to `restore_log_state_chains`
   on the verified recovery chain, followed by one `copy_states` call into a
   second work slot. Both work slots are reserved during setup. The interval

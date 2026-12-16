@@ -7,10 +7,21 @@ import math
 from pathlib import Path
 
 DEFAULT_OUT = Path("experiment/microbenchmark/results")
-SERIES = (
+SERIES_2 = (
     ("prefill", "Prefill", "#28638c"),
     ("parallel_construction", "ParallelConstructionKernel", "#287d66"),
 )
+SERIES_3 = (
+    ("prefill_pure", "Pure Prefill", "#5b8db8"),
+    ("prefill", "Prefill (+ Log)", "#28638c"),
+    ("parallel_construction", "ParallelConstructionKernel", "#287d66"),
+)
+
+
+def active_series(results: list[dict]) -> tuple[tuple[str, str, str], ...]:
+    if results and all("prefill_pure" in row for row in results):
+        return SERIES_3
+    return SERIES_2
 GPU_BAR_COLOR = "#7062a3"
 CPU_BAR_COLOR = "#c46d2d"
 CPU_PANEL = {
@@ -60,12 +71,22 @@ def tabular(headers: list[str], rows: list[list[str]]) -> tuple[str, str]:
 
 
 def write_tables(out_dir: Path, results: list[dict], overhead: dict | None) -> None:
-    columns = ["Context"] + [f"{label} {tail} (ms)" for _, label, _ in SERIES for tail in ("P50", "P99")]
-    rows = [
-        [context_label(row["context_length"])] +
-        [number(row[key][tail]) for key, _, _ in SERIES for tail in ("p50_ms", "p99_ms")]
-        for row in results
-    ]
+    series = active_series(results)
+    has_pure = any(key == "prefill_pure" for key, _, _ in series)
+    columns = ["Context"] + [f"{label} {tail} (ms)" for _, label, _ in series for tail in ("P50", "P99")]
+    if has_pure:
+        columns.append("Log Writeback P50 Overhead")
+    rows = []
+    for row in results:
+        cells = [context_label(row["context_length"])] + [
+            number(row[key][tail]) for key, _, _ in series for tail in ("p50_ms", "p99_ms")
+        ]
+        if has_pure:
+            pure_p50 = row["prefill_pure"]["p50_ms"]
+            delta_ms = row["prefill"]["p50_ms"] - pure_p50
+            pct = 100.0 * delta_ms / pure_p50 if pure_p50 > 0 else 0.0
+            cells.append(f"{delta_ms:+.2f} ms ({pct:+.1f}%)")
+        rows.append(cells)
     markdown, latex = tabular(columns, rows)
     if overhead is not None:
         serving_rows = []
@@ -98,23 +119,25 @@ def write_tables(out_dir: Path, results: list[dict], overhead: dict | None) -> N
 
 
 def plot_kernel(axis, results: list[dict]) -> None:
-    width = 0.30
-    values = [row[key]["p50_ms"] for row in results for key, _, _ in SERIES]
+    series = active_series(results)
+    width = 0.25 if len(series) == 3 else 0.30
+    values = [row[key]["p50_ms"] for row in results for key, _, _ in series]
     if any(not math.isfinite(value) or value <= 0 for value in values):
         raise ValueError("Kernel medians must be finite and positive for the log-scale plot")
     bottom = min(values) / 1.8
-    for index, (key, label, color) in enumerate(SERIES):
-        offset = index - (len(SERIES) - 1) / 2
+    for index, (key, label, color) in enumerate(series):
+        offset = index - (len(series) - 1) / 2
         heights = [row[key]["p50_ms"] for row in results]
         bars = axis.bar(
             [i + offset * width for i in range(len(results))],
             [value - bottom for value in heights], width * 0.9, bottom=bottom, color=color,
             label=label,
         )
-        axis.bar_label(bars, labels=[number(value) for value in heights], padding=2, fontsize=8)
-    axis.set(yscale="log", ylim=(bottom, max(values) * 2.1), ylabel="P50 latency (ms)", xlabel="Context length")
+        axis.bar_label(bars, labels=[number(value) for value in heights], padding=2, fontsize=7 if len(series) == 3 else 8)
+    axis.set(yscale="log", ylim=(bottom, max(values) * 2.3), ylabel="P50 latency (ms)", xlabel="Context length")
     axis.set_xticks(range(len(results)), [context_label(row["context_length"]) for row in results])
-    axis.legend(ncols=len(SERIES), loc="lower center", bbox_to_anchor=(0.5, 1), borderpad=0, borderaxespad=0.15)
+    axis.legend(ncols=len(series), loc="lower center", bbox_to_anchor=(0.5, 1), borderpad=0, borderaxespad=0.15,
+                fontsize=7.5 if len(series) == 3 else None, columnspacing=0.8)
 
 
 def plot_stage_times(axis, samples: dict, labels: dict, color: str) -> None:

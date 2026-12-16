@@ -78,6 +78,7 @@ class ReuseModelCore {
   bool enable_exponent_fitting = true;
   const double prior_exposure, prior_tail_alpha;
   int64_t query_count = 0, model_version = 0;
+  int64_t flush_count = 0, auto_flush_count = 0, refit_count = 0;
 
   ReuseModelCore(int32_t granularity, int32_t min_sampling_len, int32_t hit_half_life,
                  double max_density_exponent, bool enable_merge_adjustment,
@@ -98,6 +99,7 @@ class ReuseModelCore {
   void reset() {
     chains_.assign(1, HitChain(prior_tail_alpha / prior_exposure));
     query_count = 0;
+    flush_count = auto_flush_count = refit_count = 0;
     geometry_topology_rev_ = fit_epoch_ = -1;
     descendants_.clear();
     rates_.clear();
@@ -220,6 +222,7 @@ class ReuseModelCore {
     fit_epoch_ = query_count;
     density_cache_.clear();
     ++model_version;
+    ++refit_count;
   }
 
   const DensityModel& density_for_node(const LogRadixTree& tree, int32_t node_id) {
@@ -349,10 +352,14 @@ class ReuseModelCore {
       it->second.first = it->second.first * weight_(query_count - it->second.second) + 1.0;
       it->second.second = query_count;
     }
-    if (events_.size() >= 1024) flush_();
+    if (events_.size() >= 1024) {
+      ++auto_flush_count;
+      flush_();
+    }
   }
 
   void flush_() {
+    if (!events_.empty()) ++flush_count;
     for (const auto& [key, val] : events_) {
       double share = val.first * weight_(query_count - val.second) / static_cast<double>(key.targets.size());
       for (const auto& [cid, tail] : key.targets) {
